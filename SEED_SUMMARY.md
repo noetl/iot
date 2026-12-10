@@ -18,7 +18,7 @@ been tested against real devices. `python3 tests/check_repo.py` → OK.
 | 008 | Energy Metering | Circuit-level usage, per-room/occupancy cost, anomaly alerts | M2 Comfort & HVAC | `use-case/energy` |
 | 009 | Video Cameras | Common/exterior cameras only, motion clips, privacy masks, 30-day retention | M4 Security & cameras | `use-case/cameras` |
 | 010 | Observability & Alerting | Metrics pipeline, device health, severity-routed alerts with ack/escalation | M0 Spec & inventory | `use-case/observability` |
-| 011 | Guest Self-Registration | QR/tablet check-in with consent, house-rules ack, preferences and code issuance | M3 Guest self-registration | `use-case/checkin`, `mvp` |
+| 011 | Guest Self-Registration | QR/tablet check-in with consent, house-rules ack, preferences and code issuance | M3 Guest self-registration | `use-case/guest-registration`, `mvp` |
 | 012 | Guest Comfort Automations | Preferences, welcome scene, quiet hours, checkout reset | M2 Comfort & HVAC | `use-case/comfort` |
 | 013 | Concierge Robot | `noetl serve` agent for ranch FAQ and Mount Shasta outdoor options, with escalation to staff; hardware TBD | M5 Concierge robot | `use-case/concierge` |
 | 014 | Owner Control Plane Dashboard | Live map, alerts, rooms, reservations, device controls and audit (gui + gateway) | M0 (skeleton) → later | `use-case/dashboard` |
@@ -29,7 +29,7 @@ The milestones are as briefed, with no changes. Spec 014 starts as a skeleton in
 
 - **Governance**: `.specify/memory/constitution.md` (v1.0.0), `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md`,
   `.gitignore`, `SEED_SUMMARY.md`
-- **GitHub**: `.github/workflows/check.yml`, `.github/ISSUE_TEMPLATE/feature.md`, `.github/ISSUE_TEMPLATE/safety.md`,
+- **GitHub**: `ci/check.yml` (the check workflow, kept here until #15 moves it to `.github/workflows/check.yml`; the seeding tokens lacked the `workflow` scope), `ci/README.md`, `.github/ISSUE_TEMPLATE/feature.md`, `.github/ISSUE_TEMPLATE/safety.md`,
   `.github/pull_request_template.md`
 - **Specs**: `specs/0NN-*/spec.md` ×14. Plans for 001, 002, 005, 006 and 011. Tasks for 005 and 006.
 - **Docs**: `docs/architecture.md`

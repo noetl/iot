@@ -84,4 +84,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 Tracking: development in [GitHub Issues](https://github.com/noetl/iot/issues) (one issue per user story,
 labels `use-case/<short>`, `mvp`, `safety-critical`); documentation in the [wiki](https://github.com/noetl/iot/wiki)
-(seeded from `wiki-seed/`).
+(seeded from `wiki-seed/`; pending first page in the web UI, see [wiki/_new](https://github.com/noetl/iot/wiki/_new)).
