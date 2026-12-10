@@ -1,0 +1,87 @@
+# noetl/iot — Mount Shasta Ranch control plane
+
+Local-first IoT control plane for the Mount Shasta Ranch bed & breakfast, built on the
+[NoETL](https://noetl.dev) ecosystem. It collects device data (MRCOOL mini-splits, Wi-Fi locks, motion,
+propane/water leak sensors, windows, energy, cameras), maps devices onto the network topology, runs safety and
+comfort automations as NoETL playbooks, lets guests self-register, and powers a concierge for ranch and
+Mount Shasta outdoor guidance.
+
+> **Safety disclaimer.** This software is a supplementary orchestration, audit and notification layer. It does
+> **not** replace certified gas/smoke/CO detectors, hardware interlocks, code-compliant installations or
+> emergency services. In an emergency: leave the area and **call 911** (for gas, also the propane supplier).
+> All playbooks are **DRAFT** until verified against real devices.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Devices
+    Z["Zigbee / Z-Wave sensors"] --- W["Wi-Fi devices (MRCOOL, locks, energy)"] --- C["PoE cameras"]
+  end
+  Z --> HA["Home Assistant + Zigbee2MQTT"]
+  W --> HA
+  C --> F["Frigate NVR"]
+  HA -->|MQTT| N["NATS JetStream IOT_EVENTS"]
+  F -->|MQTT| N
+  N --> S["noetl subscribe"]
+  S --> P["NoETL playbooks"]
+  P --> PG[("Postgres state")]
+  P --> E[("EHDB event log")]
+  P -->|"REST / MQTT commands"| HA
+  PG --> G["NoETL gateway + gui dashboard"]
+  SV["noetl serve (MCP / agents)"] --> P
+  K["Guest tablet / concierge robot"] --> SV
+  HA -. "HA-local safety automations (no NoETL dependency)" .-> HA
+```
+
+Details: [docs/architecture.md](docs/architecture.md). Principles: [constitution](.specify/memory/constitution.md).
+
+## Repo layout
+
+| Path | Contents |
+|------|----------|
+| `.specify/` | spec-kit scaffold + `memory/constitution.md` |
+| `specs/NNN-name/` | feature specs (and plans/tasks for MVP features) |
+| `playbooks/` | NoETL playbooks (DRAFT): ingest, safety, hvac, guest, inventory, concierge |
+| `subscriptions/` | `noetl subscribe` specs (NATS → playbooks) |
+| `config/` | `devices.example.yaml` inventory template, credential alias table (no values) |
+| `db/schema.sql` | DRAFT Postgres schema `iot` |
+| `docs/` | architecture |
+| `tests/` | strategy, acceptance tables, event fixtures, `check_repo.py` |
+| `wiki-seed/` | seed pages for the GitHub wiki |
+
+## Quick start (spec-kit)
+
+```bash
+python3 -m pip install pyyaml && python3 tests/check_repo.py   # must print OK
+# In Claude Code:
+/speckit-specify <feature description>   # new specs/NNN-name/spec.md
+/speckit-clarify → /speckit-plan → /speckit-tasks → /speckit-analyze → /speckit-implement
+# Run a playbook locally against a fixture (DRAFT):
+noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payload='{"water_leak": true}'
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+
+## Specs
+
+| # | Spec | Milestone |
+|---|------|-----------|
+| 001 | [Device inventory & network topology](specs/001-device-inventory-topology/spec.md) | M0 |
+| 002 | [MRCOOL HVAC](specs/002-mrcool-hvac/spec.md) | M2 |
+| 003 | [Smart locks & guest access](specs/003-smart-locks-guest-access/spec.md) | M4 |
+| 004 | [Motion & occupancy](specs/004-motion-occupancy/spec.md) | M2 |
+| 005 | [Propane leak safety](specs/005-propane-leak-safety/spec.md) | M1 |
+| 006 | [Water leak safety](specs/006-water-leak-safety/spec.md) | M1 |
+| 007 | [Window control](specs/007-window-control/spec.md) | M2 |
+| 008 | [Energy metering](specs/008-energy-metering/spec.md) | M2 |
+| 009 | [Video cameras](specs/009-video-cameras/spec.md) | M4 |
+| 010 | [Observability & alerting](specs/010-observability-alerting/spec.md) | M0 |
+| 011 | [Guest self-registration](specs/011-guest-self-registration/spec.md) | M3 |
+| 012 | [Guest comfort automations](specs/012-guest-comfort-automations/spec.md) | M2 |
+| 013 | [Concierge robot](specs/013-concierge-robot/spec.md) | M5 |
+| 014 | [Owner control plane dashboard](specs/014-owner-control-plane-dashboard/spec.md) | M0 (skeleton) |
+
+Tracking: development in [GitHub Issues](https://github.com/noetl/iot/issues) (one issue per user story,
+labels `use-case/<short>`, `mvp`, `safety-critical`); documentation in the [wiki](https://github.com/noetl/iot/wiki)
+(seeded from `wiki-seed/`).

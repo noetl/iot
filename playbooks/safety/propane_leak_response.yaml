@@ -1,0 +1,118 @@
+# DRAFT — not yet executed against real devices
+# Propane leak response (spec 005). Detector + motorized gas shutoff are interlocked in hardware/HA-local first.
+# This playbook re-asserts shutoff, starts ventilation (non-sparking path only), sounds alarms, notifies staff and,
+# for critical levels, pages the owner with "call 911 / propane supplier" guidance. Never re-opens gas.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: propane_leak_response
+  path: iot/safety/propane_leak_response
+  description: Shut off propane, ventilate, alarm, notify and escalate; record incident.
+workload:
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  gas_valve_entity: "valve.<PROPANE_SHUTOFF_VALVE_ID>"
+  vent_script: "script.<PROPANE_VENTILATION_SCRIPT>"
+  siren_entity: "siren.<INDOOR_SIREN_ID>"
+  notify_service: "notify.<STAFF_NOTIFY_GROUP>"
+  warn_ppm: 500
+  critical_ppm: 1000
+  device_id: "<PROPANE_DETECTOR_ID>"
+  correlation_id: ""
+  payload: {}
+workflow:
+  - step: start
+    tool:
+      kind: python
+      input:
+        ppm: "{{ workload.payload.ppm | default(0) }}"
+        warn: "{{ workload.warn_ppm }}"
+        critical: "{{ workload.critical_ppm }}"
+      code: |
+        ppm = float(input_data.get("ppm") or 0)
+        level = "ok"
+        if ppm >= float(input_data["warn"]):
+            level = "warning"
+        if ppm >= float(input_data["critical"]):
+            level = "critical"
+        result = {"ppm": ppm, "level": level}
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: close_gas
+          when: "{{ start.level in ['warning', 'critical'] }}"
+        - step: end
+
+  - step: close_gas
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/valve/close_valve"
+      auth: ha_token
+      body: { entity_id: "{{ workload.gas_valve_entity }}" }
+    next:
+      - step: ventilate
+
+  - step: ventilate
+    # DRAFT: ventilation must use intrinsically safe / remote fans; never switch indoor electrics in the leak zone.
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/script/turn_on"
+      auth: ha_token
+      body: { entity_id: "{{ workload.vent_script }}" }
+    next:
+      - step: alarm
+
+  - step: alarm
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/siren/turn_on"
+      auth: ha_token
+      body: { entity_id: "{{ workload.siren_entity }}" }
+    next:
+      - step: record
+
+  - step: record
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.safety_incident (incident_type, trigger_device_id, correlation_id, status, details)
+        VALUES ('propane_leak', '{{ workload.device_id }}', '{{ workload.correlation_id }}', 'open',
+                jsonb_build_object('ppm', {{ start.ppm }}, 'level', '{{ start.level }}'));
+    next:
+      - step: notify_staff
+
+  - step: notify_staff
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/{{ workload.notify_service | replace('.', '/') }}"
+      auth: ha_token
+      body:
+        title: "PROPANE {{ start.level | upper }}: {{ workload.device_id }}"
+        message: "Evacuate area. Call 911 and the propane supplier. Gas valve closed; manual reset only. ref={{ workload.correlation_id }}"
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: escalate_owner
+          when: "{{ start.level == 'critical' }}"
+        - step: end
+
+  - step: escalate_owner
+    # DRAFT: SMS/voice provider TBD; credential alias notify_sms → gsm://<GCP_PROJECT>/iot-notify-sms
+    tool:
+      kind: http
+      method: POST
+      url: "<NOTIFY_SMS_API_URL>"
+      auth: notify_sms
+      body:
+        to: "<OWNER_ONCALL_HANDLE>"
+        message: "CRITICAL propane alarm at ranch. Call 911 / propane supplier. ref={{ workload.correlation_id }}"
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

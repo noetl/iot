@@ -1,0 +1,93 @@
+# DRAFT — not yet executed against real devices
+# Water leak response (spec 006). The HA-local automation closes the main valve on its own (defense in depth);
+# this playbook re-asserts the close, verifies valve state, records the incident and notifies staff.
+# It NEVER re-opens the valve: re-open needs a recorded human acknowledgement (constitution I, spec 006).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: water_leak_response
+  path: iot/safety/water_leak_response
+  description: Close water main on confirmed leak, verify, record safety incident, notify owner/staff.
+workload:
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  valve_entity: "valve.<WATER_MAIN_VALVE_ID>"
+  notify_service: "notify.<STAFF_NOTIFY_GROUP>"
+  device_id: "<LEAK_SENSOR_ID>"
+  correlation_id: ""
+  payload: {}
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: close_valve
+          when: "{{ workload.payload.water_leak | default(false) }}"
+        - step: log_only
+
+  - step: close_valve
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/valve/close_valve"
+      auth: ha_token
+      body: { entity_id: "{{ workload.valve_entity }}" }
+    next:
+      - step: verify_valve
+
+  - step: verify_valve
+    tool:
+      kind: http
+      method: GET
+      url: "{{ workload.ha_url }}/api/states/{{ workload.valve_entity }}"
+      auth: ha_token
+    next:
+      - step: evaluate
+
+  - step: evaluate
+    tool:
+      kind: python
+      input: { state: "{{ verify_valve.data.state | default('unknown') }}" }
+      code: |
+        state = (input_data.get("state") or "unknown").lower()
+        result = {"valve_closed": state == "closed", "valve_state": state}
+    next:
+      - step: record
+
+  - step: record
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.safety_incident (incident_type, trigger_device_id, correlation_id, status, details)
+        VALUES ('water_leak', '{{ workload.device_id }}', '{{ workload.correlation_id }}',
+                '{{ "contained" if evaluate.valve_closed else "valve_unverified" }}',
+                jsonb_build_object('valve_state', '{{ evaluate.valve_state }}'));
+    next:
+      - step: notify
+
+  - step: notify
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/{{ workload.notify_service | replace('.', '/') }}"
+      auth: ha_token
+      body:
+        title: "Water leak: {{ workload.device_id }}"
+        message: "Main valve {{ evaluate.valve_state }}. Ack required on site before re-open. ref={{ workload.correlation_id }}"
+    next:
+      - step: end
+
+  - step: log_only
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        VALUES ('{{ workload.device_id }}', 'leak_cleared', 'info', '{{ workload.correlation_id }}', now(), '{}'::jsonb);
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

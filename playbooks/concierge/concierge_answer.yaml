@@ -1,0 +1,89 @@
+# DRAFT — not yet executed against real devices
+# Concierge answer (spec 013), exposed via `noetl serve` as MCP tool / agent for the concierge robot or tablet.
+# Answers ranch FAQ + Mount Shasta outdoor options by season/weather from a curated knowledge base; escalates to
+# staff when unsure or on safety keywords. It has NO access to locks, valves or safety devices.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: concierge_answer
+  path: iot/concierge/concierge_answer
+  description: Answer guest questions about the ranch and Mount Shasta outdoors; escalate to staff when needed.
+  expose:
+    mcp: true
+    agent: true
+    description: "Ask the ranch concierge a question (ranch info, amenities, Mount Shasta outdoor options)."
+workload:
+  pg_auth: pg_iot
+  question: ""
+  room_id: ""
+  language: en
+  correlation_id: ""
+workflow:
+  - step: start
+    tool:
+      kind: python
+      input: { q: "{{ workload.question }}" }
+      code: |
+        q = (input_data.get("q") or "").lower()
+        urgent = any(w in q for w in ("gas", "propane", "smell", "fire", "smoke", "flood", "leak", "injur", "emergency"))
+        result = {"urgent": urgent, "empty": not q.strip()}
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: escalate
+          when: "{{ start.urgent }}"
+        - step: end
+          when: "{{ start.empty }}"
+        - step: retrieve
+
+  - step: retrieve
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        -- DRAFT: knowledge base table to be defined in spec 013 plan (curated FAQ + seasonal outdoor options).
+        SELECT 'kb' AS source, NULL::text AS answer LIMIT 0;
+    next:
+      - step: answer
+
+  - step: answer
+    # DRAFT: agent tool kind with LLM credential alias llm_api; fallback to canned FAQ when offline (Local-First).
+    tool:
+      kind: agent
+      auth: llm_api
+      instructions: |
+        You are the Mount Shasta Ranch concierge. Answer only from the provided context about the ranch and
+        Mount Shasta outdoor options for the current season and weather. If unsure, say so and offer to call staff.
+        Never give instructions about locks, gas, water valves or security systems.
+      input:
+        question: "{{ workload.question }}"
+        context: "{{ retrieve.rows | default([]) }}"
+        language: "{{ workload.language }}"
+    next:
+      - step: record
+
+  - step: escalate
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url | default('http://10.0.X.Y:8123') }}/api/services/notify/<STAFF_NOTIFY_GROUP>"
+      auth: ha_token
+      body:
+        title: "Concierge escalation (room {{ workload.room_id }})"
+        message: "Guest reported a possible urgent issue. If gas/fire: evacuate and call 911. ref={{ workload.correlation_id }}"
+    next:
+      - step: record
+
+  - step: record
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        VALUES ('concierge', 'concierge_query', '{{ "critical" if start.urgent else "info" }}',
+                '{{ workload.correlation_id }}', now(), jsonb_build_object('room', '{{ workload.room_id }}'));
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

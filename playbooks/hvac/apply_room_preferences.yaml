@@ -1,0 +1,102 @@
+# DRAFT — not yet executed against real devices
+# Apply a guest's comfort preferences to the room's MRCOOL mini-split (specs 002, 012).
+# MRCOOL control path is [NEEDS CLARIFICATION]: HA climate entity (via local/IR bridge or unofficial cloud
+# integration) is assumed here. Window-open interlock (spec 007) suppresses heating/cooling.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: apply_room_preferences
+  path: iot/hvac/apply_room_preferences
+  description: Read stored room preferences and set HVAC mode/setpoint, respecting window interlock and limits.
+workload:
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  room_id: "room-1"
+  min_setpoint_f: 62
+  max_setpoint_f: 78
+  correlation_id: ""
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      - step: read_context
+
+  - step: read_context
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        SELECT p.target_temp_f, p.hvac_mode, d.ha_entity_id AS climate_entity,
+               EXISTS (SELECT 1 FROM iot.device w
+                        WHERE w.room_id = r.room_id AND w.device_type = 'window_contact'
+                          AND w.last_state->>'contact' = 'open') AS window_open
+          FROM iot.room r
+          JOIN iot.device d ON d.room_id = r.room_id AND d.device_type = 'hvac'
+          LEFT JOIN iot.preference p ON p.room_id = r.room_id AND p.active
+         WHERE r.room_id = '{{ workload.room_id }}'
+         LIMIT 1;
+    next:
+      - step: decide
+
+  - step: decide
+    tool:
+      kind: python
+      input:
+        rows: "{{ read_context.rows | default([]) }}"
+        lo: "{{ workload.min_setpoint_f }}"
+        hi: "{{ workload.max_setpoint_f }}"
+      code: |
+        rows = input_data.get("rows") or []
+        row = rows[0] if rows else {}
+        lo, hi = float(input_data["lo"]), float(input_data["hi"])
+        target = float(row.get("target_temp_f") or 70)
+        target = max(lo, min(hi, target))
+        mode = row.get("hvac_mode") or "heat_cool"
+        if row.get("window_open"):
+            mode = "off"
+        result = {"apply": bool(row.get("climate_entity")), "entity": row.get("climate_entity"),
+                  "target": target, "mode": mode}
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: set_mode
+          when: "{{ decide.apply }}"
+        - step: end
+
+  - step: set_mode
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/climate/set_hvac_mode"
+      auth: ha_token
+      body: { entity_id: "{{ decide.entity }}", hvac_mode: "{{ decide.mode }}" }
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: set_temperature
+          when: "{{ decide.mode != 'off' }}"
+        - step: record
+
+  - step: set_temperature
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/climate/set_temperature"
+      auth: ha_token
+      body: { entity_id: "{{ decide.entity }}", temperature: "{{ decide.target }}" }
+    next:
+      - step: record
+
+  - step: record
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        VALUES ('{{ decide.entity }}', 'hvac_command', 'info', '{{ workload.correlation_id }}', now(),
+                jsonb_build_object('room', '{{ workload.room_id }}', 'mode', '{{ decide.mode }}', 'target_f', {{ decide.target }}));
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

@@ -1,0 +1,14 @@
+{
+  "kind": "checkin",
+  "ts": "2026-12-09T16:00:00Z",
+  "correlation_id": "test-corr-0006",
+  "reservation_ref": "<RESERVATION_REF>",
+  "room_id": "room-1",
+  "consent_data_use": true,
+  "house_rules_ack": true,
+  "preferences": {
+    "target_temp_f": 69,
+    "hvac_mode": "heat",
+    "quiet_hours": "22:00-07:00"
+  }
+}

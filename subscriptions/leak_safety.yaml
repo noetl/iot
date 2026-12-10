@@ -1,0 +1,19 @@
+# DRAFT — not yet executed against real devices
+# Dedicated low-latency consumer for water leak events (spec 006). Separate consumer so ingest backlog
+# never delays safety handling. Propane uses a sibling consumer (iot.events.propane.>) — see spec 005 tasks.
+apiVersion: noetl.io/v1
+kind: Subscription
+metadata:
+  name: iot_leak_events
+spec:
+  source: nats
+  url: nats://<NATS_HOST>:4222
+  auth: nats_iot
+  stream: IOT_EVENTS
+  consumer: leak-safety
+  filter_subject: "iot.events.leak.>"   # DRAFT: confirm consumer filter key name
+  runtime: { batch: 1, timeout_ms: 500 }
+  dispatch:
+    playbook: ../playbooks/safety/water_leak_response.yaml
+    payload_from: message.json
+    execution_pool: local

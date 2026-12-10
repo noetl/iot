@@ -1,0 +1,12 @@
+{
+  "device_id": "motion_common_01",
+  "kind": "motion",
+  "ts": "2026-12-09T23:40:00Z",
+  "correlation_id": "test-corr-0004",
+  "subject": "iot.events.motion.motion_common_01",
+  "payload": {
+    "occupancy": true,
+    "sensor_type": "pir",
+    "room_id": "common-room"
+  }
+}

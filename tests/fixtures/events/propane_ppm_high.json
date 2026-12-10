@@ -1,0 +1,12 @@
+{
+  "device_id": "propane_utility_01",
+  "kind": "propane",
+  "ts": "2026-12-09T03:15:00Z",
+  "correlation_id": "test-corr-0002",
+  "subject": "iot.events.propane.propane_utility_01",
+  "payload": {
+    "ppm": 1250,
+    "alarm_ppm": 1000,
+    "room_id": "utility"
+  }
+}

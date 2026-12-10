@@ -1,0 +1,11 @@
+{
+  "device_id": "window_room1_01",
+  "kind": "contact",
+  "ts": "2026-12-09T09:30:00Z",
+  "correlation_id": "test-corr-0007",
+  "subject": "iot.events.contact.window_room1_01",
+  "payload": {
+    "contact": "open",
+    "room_id": "room-1"
+  }
+}

@@ -1,0 +1,102 @@
+# DRAFT — not yet executed against real devices
+# Normalizes a raw device event (from NATS IOT_EVENTS via subscriptions/iot_events.yaml),
+# upserts current device state in Postgres and appends the event to the event log (EHDB mirror table).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: device_event_ingest
+  path: iot/ingest/device_event_ingest
+  description: Normalize a device event, upsert device state, append event log row, fan out safety events.
+workload:
+  pg_auth: pg_iot
+  # Fields below are overwritten by the subscription payload (message.json merged into workload).
+  device_id: "<DEVICE_ID>"
+  kind: heartbeat
+  ts: "1970-01-01T00:00:00Z"
+  correlation_id: ""
+  payload: {}
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      - step: normalize
+
+  - step: normalize
+    tool:
+      kind: python
+      input:
+        device_id: "{{ workload.device_id }}"
+        kind: "{{ workload.kind }}"
+        ts: "{{ workload.ts }}"
+        correlation_id: "{{ workload.correlation_id }}"
+        payload: "{{ workload.payload }}"
+      code: |
+        import uuid
+        allowed = {"leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"}
+        kind = (input_data.get("kind") or "").lower()
+        payload = input_data.get("payload") or {}
+        severity = "info"
+        if kind == "leak" and payload.get("water_leak"):
+            severity = "critical"
+        if kind == "propane" and float(payload.get("ppm", 0) or 0) >= float(payload.get("alarm_ppm", 1000) or 1000):
+            severity = "critical"
+        result = {
+            "valid": kind in allowed and bool(input_data.get("device_id")),
+            "device_id": input_data.get("device_id"),
+            "kind": kind,
+            "ts": input_data.get("ts"),
+            "severity": severity,
+            "correlation_id": input_data.get("correlation_id") or str(uuid.uuid4()),
+            "payload": payload,
+        }
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: upsert_state
+          when: "{{ normalize.valid }}"
+        - step: reject
+
+  - step: upsert_state
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        VALUES ('{{ normalize.device_id }}', '{{ normalize.kind }}', '{{ normalize.severity }}',
+                '{{ normalize.correlation_id }}', '{{ normalize.ts }}', '{{ normalize.payload | tojson }}'::jsonb);
+        UPDATE iot.device
+           SET last_seen_at = '{{ normalize.ts }}',
+               last_state   = '{{ normalize.payload | tojson }}'::jsonb
+         WHERE device_id = '{{ normalize.device_id }}';
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: dispatch_safety
+          when: "{{ normalize.severity == 'critical' }}"
+        - step: end
+
+  - step: dispatch_safety
+    # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
+    tool:
+      kind: playbook
+      path: "{{ 'iot/safety/water_leak_response' if normalize.kind == 'leak' else 'iot/safety/propane_leak_response' }}"
+      input:
+        device_id: "{{ normalize.device_id }}"
+        correlation_id: "{{ normalize.correlation_id }}"
+        payload: "{{ normalize.payload }}"
+    next:
+      - step: end
+
+  - step: reject
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        VALUES ('{{ workload.device_id }}', 'rejected', 'warning', '{{ normalize.correlation_id }}', now(),
+                '{{ workload.payload | tojson }}'::jsonb);
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

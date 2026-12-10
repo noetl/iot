@@ -1,0 +1,131 @@
+# DRAFT — not yet executed against real devices
+# Guest self check-in (spec 011), exposed via `noetl serve` (MCP / agents API) for the lobby tablet / QR page.
+# Validates a reservation reference, records consent + house-rules ack, stores minimal PII, issues a time-boxed
+# lock code (hash only stored here; the plain code is delivered once to the guest via the lock provider), and
+# triggers the welcome scene. Reservation source is [NEEDS CLARIFICATION: PMS/booking platform].
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: self_checkin
+  path: iot/guest/self_checkin
+  description: Guest self check-in - validate reservation, record consent, issue time-boxed access, apply preferences.
+  expose:
+    mcp: true
+    agent: true
+    description: "Check a guest in using a reservation reference; requires consent and house-rules acknowledgement."
+workload:
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  reservation_ref: ""
+  room_id: ""
+  consent_data_use: false
+  house_rules_ack: false
+  preferences: {}
+  correlation_id: ""
+workflow:
+  - step: start
+    tool:
+      kind: python
+      input:
+        ref: "{{ workload.reservation_ref }}"
+        consent: "{{ workload.consent_data_use }}"
+        rules: "{{ workload.house_rules_ack }}"
+      code: |
+        def truthy(v):
+            return str(v).lower() in ("true", "1", "yes")
+        errors = []
+        if not input_data.get("ref"):
+            errors.append("reservation_ref required")
+        if not truthy(input_data.get("rules")):
+            errors.append("house rules must be acknowledged")
+        result = {"ok": not errors, "errors": errors, "consent": truthy(input_data.get("consent"))}
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: lookup_stay
+          when: "{{ start.ok }}"
+        - step: refuse
+
+  - step: lookup_stay
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        SELECT stay_id, room_id, checkin_at, checkout_at
+          FROM iot.guest_stay
+         WHERE reservation_ref = '{{ workload.reservation_ref }}'
+           AND status = 'booked'
+           AND now() BETWEEN checkin_at - interval '4 hours' AND checkout_at
+         LIMIT 1;
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: mark_checked_in
+          when: "{{ (lookup_stay.rows | default([])) | length > 0 }}"
+        - step: refuse
+
+  - step: mark_checked_in
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        UPDATE iot.guest_stay
+           SET status = 'checked_in', consent_data_use = {{ start.consent }}, house_rules_ack_at = now()
+         WHERE stay_id = '{{ lookup_stay.rows[0].stay_id }}';
+        INSERT INTO iot.preference (room_id, stay_id, target_temp_f, hvac_mode, quiet_hours, active)
+        VALUES ('{{ lookup_stay.rows[0].room_id }}', '{{ lookup_stay.rows[0].stay_id }}',
+                {{ workload.preferences.target_temp_f | default(70) }},
+                '{{ workload.preferences.hvac_mode | default("heat_cool") }}',
+                '{{ workload.preferences.quiet_hours | default("22:00-07:00") }}', true);
+    next:
+      - step: issue_code
+
+  - step: issue_code
+    # DRAFT: lock vendor TBD (spec 003). Provider generates the code, returns only a hash + delivery status.
+    tool:
+      kind: http
+      method: POST
+      url: "<LOCK_PROVIDER_API_URL>/access-codes"
+      auth: lock_api
+      body:
+        lock_id: "<LOCK_ROOM_DOOR_ID>"
+        valid_from: "{{ lookup_stay.rows[0].checkin_at }}"
+        valid_until: "{{ lookup_stay.rows[0].checkout_at }}"
+        deliver_to: guest_contact_on_file
+    next:
+      - step: store_code_hash
+
+  - step: store_code_hash
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.access_code (stay_id, lock_device_id, code_hash, valid_from, valid_until)
+        VALUES ('{{ lookup_stay.rows[0].stay_id }}', '<LOCK_ROOM_DOOR_ID>', '{{ issue_code.data.code_hash }}',
+                '{{ lookup_stay.rows[0].checkin_at }}', '{{ lookup_stay.rows[0].checkout_at }}');
+    next:
+      - step: welcome
+
+  - step: welcome
+    tool:
+      kind: playbook
+      path: iot/hvac/apply_room_preferences
+      input:
+        room_id: "{{ lookup_stay.rows[0].room_id }}"
+        correlation_id: "{{ workload.correlation_id }}"
+    next:
+      - step: end
+
+  - step: refuse
+    tool:
+      kind: python
+      input: { errors: "{{ start.errors | default([]) }}" }
+      code: |
+        result = {"checked_in": False,
+                  "errors": input_data.get("errors") or ["reservation not found or outside check-in window"],
+                  "next_action": "contact staff"}
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

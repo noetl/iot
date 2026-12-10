@@ -1,0 +1,25 @@
+{
+  "device_id": "energy_main_01",
+  "kind": "energy",
+  "ts": "2026-12-09T10:00:00Z",
+  "correlation_id": "test-corr-0008",
+  "subject": "iot.events.energy.energy_main_01",
+  "payload": {
+    "circuits": [
+      {
+        "circuit": "room-1",
+        "watts": 1220
+      },
+      {
+        "circuit": "kitchen",
+        "watts": 340
+      },
+      {
+        "circuit": "well-pump",
+        "watts": 0
+      }
+    ],
+    "total_watts": 1560,
+    "kwh_today": 18.4
+  }
+}

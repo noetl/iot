@@ -1,0 +1,18 @@
+# DRAFT — not yet executed against real devices
+# All device events (iot.events.>) → device_event_ingest playbook.
+apiVersion: noetl.io/v1
+kind: Subscription
+metadata:
+  name: iot_events
+spec:
+  source: nats
+  url: nats://<NATS_HOST>:4222
+  auth: nats_iot
+  stream: IOT_EVENTS
+  consumer: ingest-all
+  filter_subject: "iot.events.>"   # DRAFT: confirm consumer filter key name
+  runtime: { batch: 50, timeout_ms: 3000 }
+  dispatch:
+    playbook: ../playbooks/ingest/device_event_ingest.yaml
+    payload_from: message.json
+    execution_pool: local

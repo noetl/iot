@@ -1,0 +1,81 @@
+# DRAFT — not yet executed against real devices
+# Periodic device health sweep (specs 001, 010): find devices with missing heartbeats or low battery,
+# record health events and alert staff. Safety devices use a tighter threshold.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: device_health_sweep
+  path: iot/inventory/device_health_sweep
+  description: Detect stale/low-battery devices and raise health alerts.
+workload:
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  notify_service: "notify.<STAFF_NOTIFY_GROUP>"
+  stale_minutes_default: 60
+  stale_minutes_safety: 15
+  low_battery_pct: 20
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      - step: read_rows
+
+  - step: read_rows
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        SELECT device_id, device_type, safety_critical, last_seen_at,
+               (last_state->>'battery')::int AS battery
+          FROM iot.device
+         WHERE active
+           AND ( last_seen_at IS NULL
+              OR last_seen_at < now() - make_interval(mins =>
+                   CASE WHEN safety_critical THEN {{ workload.stale_minutes_safety }}
+                        ELSE {{ workload.stale_minutes_default }} END)
+              OR (last_state->>'battery')::int < {{ workload.low_battery_pct }} );
+    next:
+      - step: summarize
+
+  - step: summarize
+    tool:
+      kind: python
+      input: { rows: "{{ read_rows.rows | default([]) }}" }
+      code: |
+        rows = input_data.get("rows") or []
+        critical = [r["device_id"] for r in rows if r.get("safety_critical")]
+        result = {"count": len(rows), "critical": critical,
+                  "severity": "critical" if critical else ("warning" if rows else "ok"),
+                  "device_ids": [r["device_id"] for r in rows]}
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: record
+          when: "{{ summarize.count > 0 }}"
+        - step: end
+
+  - step: record
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
+        SELECT unnest(ARRAY{{ summarize.device_ids | tojson | replace('"', "'") }}::text[]),
+               'health', '{{ summarize.severity }}', gen_random_uuid()::text, now(), '{}'::jsonb;
+    next:
+      - step: notify
+
+  - step: notify
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/{{ workload.notify_service | replace('.', '/') }}"
+      auth: ha_token
+      body:
+        title: "Device health: {{ summarize.count }} device(s) need attention"
+        message: "Safety-critical: {{ summarize.critical | join(', ') }}"
+    next:
+      - step: end
+
+  - step: end
+    tool: { kind: noop }

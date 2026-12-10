@@ -1,0 +1,108 @@
+# DRAFT inventory template (spec 001). Copy to config/devices.yaml (git-ignored) and fill locally.
+# Placeholders only: never commit real IPs, MACs, serials, SSIDs or credentials.
+# IPs: use 192.0.2.x (RFC 5737) or 10.0.X.Y in examples. MACs: aa:bb:cc:xx:xx:xx.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: exterior, name: Exterior / grounds }
+  - { zone_id: utility, name: Utility room / tank area }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: room-2, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: common-room, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - device_id: hvac_room1_01
+    device_type: hvac
+    vendor: MRCOOL            # DRAFT: DIY mini-split, SmartHVAC Wi-Fi module
+    model: "<MODEL>"
+    room_id: room-1
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.33
+    mac: "aa:bb:cc:00:00:01"
+    ha_entity_id: climate.room1_minisplit
+    credential_alias: mrcool_api
+    safety_critical: false
+  - device_id: lock_room1_01
+    device_type: lock
+    vendor: "<LOCK_VENDOR>"   # DRAFT: Wyze/August/Yale/Schlage Encode — choose later
+    room_id: room-1
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.34
+    mac: "aa:bb:cc:00:00:02"
+    vendor_device_ref: "<LOCK_ROOM_DOOR_ID>"
+    credential_alias: lock_api
+    safety_critical: true
+  - device_id: leak_kitchen_01
+    device_type: water_leak
+    room_id: kitchen
+    protocol: zigbee
+    ieee: "<ZIGBEE_IEEE_ADDR>"
+    ha_entity_id: binary_sensor.leak_kitchen_sink
+    safety_critical: true
+  - device_id: valve_water_main_01
+    device_type: water_valve
+    room_id: utility
+    protocol: zwave          # DRAFT: e.g. Zooz/Dome motorized valve or Moen Flo
+    ha_entity_id: "valve.<WATER_MAIN_VALVE_ID>"
+    safety_critical: true
+  - device_id: propane_utility_01
+    device_type: propane_detector
+    room_id: utility
+    protocol: wired_relay    # DRAFT: detector relay hard-wired to gas valve + HA input
+    ha_entity_id: sensor.propane_utility_ppm
+    safety_critical: true
+  - device_id: valve_propane_01
+    device_type: gas_valve
+    room_id: utility
+    protocol: wired_relay
+    ha_entity_id: "valve.<PROPANE_SHUTOFF_VALVE_ID>"
+    safety_critical: true
+  - device_id: motion_common_01
+    device_type: motion
+    room_id: common-room
+    protocol: zigbee         # PIR or mmWave
+    ha_entity_id: binary_sensor.motion_common_room
+    safety_critical: false
+  - device_id: window_room1_01
+    device_type: window_contact
+    room_id: room-1
+    protocol: zigbee
+    ha_entity_id: binary_sensor.window_room1
+    safety_critical: false
+  - device_id: energy_main_01
+    device_type: energy_monitor
+    room_id: utility
+    protocol: wifi           # DRAFT: Emporia Vue / Sense / Shelly EM
+    vlan: iot
+    ip: 192.0.2.40
+    mac: "aa:bb:cc:00:00:10"
+    safety_critical: false
+  - device_id: cam_exterior_01
+    device_type: camera
+    room_id: exterior
+    protocol: poe
+    vlan: cameras
+    ip: 192.0.2.65
+    mac: "aa:bb:cc:00:00:20"
+    stream_url: "<CAMERA_STREAM_URL>"
+    credential_alias: frigate_api
+    fov_tags: [faces_guest_windows]       # spec 009: tagged cameras MUST define privacy masks
+    privacy_masks: ["<MASK_POLYGON_GUEST_WING_WINDOWS>"]
+    retention_days: 30
+    safety_critical: false
+network_links:
+  - { from: edge-box, to: core-switch, medium: ethernet }
+  - { from: core-switch, to: poe-switch-cameras, medium: ethernet, vlan: cameras }
+  - { from: core-switch, to: ap-guest-wing, medium: ethernet, vlans: [iot, guest] }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }

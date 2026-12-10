@@ -1,0 +1,16 @@
+{
+  "device_id": "hvac_room1_01",
+  "kind": "hvac",
+  "ts": "2026-12-09T08:00:00Z",
+  "correlation_id": "test-corr-0005",
+  "subject": "iot.events.hvac.hvac_room1_01",
+  "payload": {
+    "room_id": "room-1",
+    "mode": "heat",
+    "setpoint_f": 70,
+    "current_temp_f": 64.5,
+    "fan": "auto",
+    "power_w": 850,
+    "online": true
+  }
+}

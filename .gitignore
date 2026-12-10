@@ -1,0 +1,25 @@
+# Local, real-data files — never commit
+config/devices.yaml
+config/*.local.*
+*.env
+.env*
+secrets/
+*.pem
+*.key
+credentials.json
+.claude/settings.local.json
+
+# Runtime / data
+*.db
+*.duckdb
+*.sqlite
+clips/
+recordings/
+logs/
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.DS_Store
