@@ -84,3 +84,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 Tracking: development in [GitHub Issues](https://github.com/noetl/iot/issues) (one issue per user story,
 labels `use-case/<short>`, `mvp`, `safety-critical`); documentation in the [wiki](https://github.com/noetl/iot/wiki)
 (operator/owner-facing guide).
+
+## License
+
+This project is licensed under the [Apache License, Version 2.0](LICENSE). The license text is the standard Apache-2.0
+text, the same as in [noetl/cli](https://github.com/noetl/cli/blob/main/LICENSE).
