@@ -34,7 +34,7 @@ Single repo root: `playbooks/`, `subscriptions/`, `config/`, `db/`, `tests/`.
 
 - [ ] T004 Confirm `iot.safety_incident`, `iot.event` and the `device.tags` (`ignition_risk`) columns in db/schema.sql
 - [ ] T005 Document and export the HA-local automation "propane alarm → close gas valve" to config/ha/propane_close.yaml (DRAFT); it must not depend on NoETL
-- [ ] T006 [P] Verify the hardware interlock wiring between the detector and the valve (installer checklist in wiki-seed/Safety-Runbook.md)
+- [ ] T006 [P] Verify the hardware interlock wiring between the detector and the valve (installer checklist on the [Safety Runbook wiki page](https://github.com/noetl/iot/wiki/Safety-Runbook))
 - [ ] T007 Add subscriptions/propane_safety.yaml (sibling of the water-only subscriptions/leak_safety.yaml) filtering `iot.events.propane.>` to playbooks/safety/propane_leak_response.yaml
 
 **Checkpoint**: The local shutoff path works without NoETL. The NoETL path can now be built.
@@ -109,7 +109,7 @@ Single repo root: `playbooks/`, `subscriptions/`, `config/`, `db/`, `tests/`.
 ## Phase 7: Polish & Cross-Cutting Concerns
 
 - [ ] T027 [P] Run the full drill set (sensor offline, internet down, NATS down, false positive, valve stuck, power loss) and record the results in tests/drills/
-- [ ] T028 [P] Update wiki-seed/Safety-Runbook.md with the propane steps (evacuate, call 911 / propane supplier first)
+- [ ] T028 [P] Update the [Safety Runbook wiki page](https://github.com/noetl/iot/wiki/Safety-Runbook) with the propane steps (evacuate, call 911 / propane supplier first)
 - [ ] T029 Owner review and sign-off (Constitution I: safety change)
 
 ---

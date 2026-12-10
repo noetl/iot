@@ -102,7 +102,7 @@ Single repo root: `playbooks/`, `subscriptions/`, `config/`, `db/`, `tests/`.
 ## Phase 7: Polish & Cross-Cutting Concerns
 
 - [ ] T024 [P] Run all drills (sensor offline, internet down, NATS down, false positive, valve stuck, power loss) and record them in tests/drills/
-- [ ] T025 [P] Add the water steps to wiki-seed/Safety-Runbook.md (manual shutoff location placeholder)
+- [ ] T025 [P] Add the water steps to the [Safety Runbook wiki page](https://github.com/noetl/iot/wiki/Safety-Runbook) (manual shutoff location placeholder)
 - [ ] T026 Schedule the quarterly valve exercise (FR-009)
 - [ ] T027 Owner review and sign-off (safety change)
 

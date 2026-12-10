@@ -48,7 +48,6 @@ Details: [docs/architecture.md](docs/architecture.md). Principles: [constitution
 | `db/schema.sql` | DRAFT Postgres schema `iot` |
 | `docs/` | architecture |
 | `tests/` | strategy, acceptance tables, event fixtures, `check_repo.py` |
-| `wiki-seed/` | seed pages for the GitHub wiki |
 
 ## Quick start (spec-kit)
 
@@ -84,4 +83,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 Tracking: development in [GitHub Issues](https://github.com/noetl/iot/issues) (one issue per user story,
 labels `use-case/<short>`, `mvp`, `safety-critical`); documentation in the [wiki](https://github.com/noetl/iot/wiki)
-(seeded from `wiki-seed/`; pending first page in the web UI, see [wiki/_new](https://github.com/noetl/iot/wiki/_new)).
+(operator/owner-facing guide).

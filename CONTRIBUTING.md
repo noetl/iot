@@ -26,4 +26,4 @@
 
 - Issues: one per user story (`use-case/<short>`, `mvp`, `safety-critical`, milestone M0–M5). Templates in
   `.github/ISSUE_TEMPLATE/`.
-- Wiki: [github.com/noetl/iot/wiki](https://github.com/noetl/iot/wiki). `wiki-seed/` in this repo is the source copy; edit it via PR, and it is pushed to `noetl/iot.wiki.git` separately. Until the wiki's first page is created in the web UI ([wiki/_new](https://github.com/noetl/iot/wiki/_new)), the wiki git repo does not exist.
+- Wiki: [github.com/noetl/iot/wiki](https://github.com/noetl/iot/wiki). Edit it in the web UI or via `noetl/iot.wiki.git` (a separate git repo). Keep requirements in `specs/` in this repo.

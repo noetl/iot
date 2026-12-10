@@ -41,7 +41,7 @@ The milestones are as briefed, with no changes. Spec 014 starts as a skeleton in
 - **Config / DB**: `config/devices.example.yaml`, `config/credentials.example.md`, `db/schema.sql`
 - **Tests**: `tests/README.md`, `tests/check_repo.py`, `tests/acceptance/0NN-*.md` ×14,
   `tests/fixtures/events/{water_leak_detected,propane_ppm_high,sensor_heartbeat_missing,motion_detected,hvac_telemetry,checkin_request,window_contact_open,energy_reading}.json`
-- **Wiki seed**: `wiki-seed/{Home,Architecture,Device-Inventory,Use-Cases,Testing,Spec-Kit-Workflow,Safety-Runbook,_Sidebar}.md`
+- **Wiki**: [noetl/iot/wiki](https://github.com/noetl/iot/wiki) seeded with Home, Architecture, Device-Inventory, Use-Cases, Testing, Spec-Kit-Workflow, Safety-Runbook, _Sidebar (the in-repo `wiki-seed/` copy was removed after the wiki was seeded)
 
 ## Open items for the owner
 
