@@ -9,9 +9,9 @@ Statuses (FR-006 plus two edge-case states from the spec):
                           failed, the parent's alert carries the affected devices
   unmonitored             infrastructure without a heartbeat source yet (`monitored: false`)
 
-Heartbeat windows are configurable (`health_policy` in the inventory, or HealthPolicy). Defaults follow the spec's
-proposal and are [NEEDS CLARIFICATION] (FR-007): 15 min for leak/propane and other safety-critical devices,
-60 min for everything else.
+Heartbeat windows are configurable (`health_policy` in the inventory, or HealthPolicy). Defaults are the owner
+decision of 2026-12-10 (FR-007): 15 min for leak/propane and other safety-critical devices, 60 min for everything
+else. The two extra states above are kept by the same decision.
 
 This module never actuates anything: it only classifies, raises/resolves alerts and opens maintenance tasks.
 """

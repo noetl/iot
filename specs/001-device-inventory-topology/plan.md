@@ -28,11 +28,17 @@ Single source of truth for devices, rooms, zones and network links. Inventory YA
 
 **Scale/Scope**: ~50–200 devices, ~10 rooms, 4 VLANs
 
+**Resolved decisions** (owner, 2026-12-10; see spec.md Clarifications): heartbeat windows 15 min safety-critical /
+60 min otherwise (configurable); health states include `unreachable-via-parent` and `unmonitored`; removed devices
+are deactivated, never deleted; safety-critical-on-guest-VLAN alerts staff without blocking the load, a camera in a
+guest room rejects the load; cloud-dependent devices are assumed to be MRCOOL and the lock vendor only (revisit with
+the real inventory, #18).
+
 ## Constitution Check
 
 | Principle | Status | Note |
 |-----------|--------|------|
-| I Safety-First | Pass | Safety class per device; offline safety-critical devices alert (FR-007) |
+| I Safety-First | Pass | Safety class per device; offline safety-critical devices alert after 15 min (FR-007) |
 | II Local-First | Pass | Postgres/NATS/noetl on edge box; cloud-unreachable is a distinct state |
 | III Guest Privacy | Pass | No guest data in this feature; cameras only mapped, never in guest rooms |
 | IV Least Privilege & Secrets | Pass | Only credential aliases (`gsm://<GCP_PROJECT>/iot-...`) stored; validator rejects literals |

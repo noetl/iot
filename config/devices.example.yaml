@@ -35,11 +35,13 @@ credentials:
   lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"
   frigate_api: "gsm://<GCP_PROJECT>/iot-frigate-api"
 # Optional vendor clouds (Constitution II: devices that depend on them become `cloud-unreachable` when offline).
+# Owner decision 2026-12-10: assume only MRCOOL and the lock vendor are cloud-dependent; revisit with the real
+# inventory (#18).
 cloud_services:
   - { service_id: mrcool-cloud, name: MRCOOL SmartHVAC cloud (DRAFT) }
   - { service_id: lock-vendor-cloud, name: "<LOCK_VENDOR> cloud (DRAFT)" }
-# FR-007 heartbeat windows in minutes. [NEEDS CLARIFICATION: default window per device class; 15 min for
-# leak/propane is the proposal in the spec, 60 min default for everything else.]
+# FR-007 heartbeat windows in minutes (owner decision 2026-12-10): 15 min for safety-critical devices (leak,
+# propane, etc.), 60 min for everything else. Per-device override: `heartbeat_window_minutes`.
 health_policy:
   default_window_minutes: 60
   safety_critical_window_minutes: 15

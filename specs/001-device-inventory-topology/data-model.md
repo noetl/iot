@@ -15,8 +15,8 @@ false`.
 | `vlans` | `[{name, vlan_id, subnet, isolated?}]` | `name` ∈ mgmt, iot, cameras, guest (all four expected); unique `vlan_id` 1..4094; subnet RFC 5737 in git |
 | `vlan_routes` | `[{from, to}]` | inter-VLAN **allow-list** (default deny) over VLAN names + `internet` |
 | `credentials` | `{alias: gsm-ref}` | alias `[a-z][a-z0-9_]*`; value `gsm://<GCP_PROJECT>/<secret>` (git) or `gsm://<project>/<secret>` (edge) — never a secret value |
-| `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices |
-| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct}` | positive numbers; FR-007 [NEEDS CLARIFICATION] |
+| `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices. Assumed set (2026-12-10): MRCOOL and the lock vendor only, revisit with #18 |
+| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct}` | positive numbers; FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise |
 | `devices` | see below | exactly one `device_type: edge_box` |
 | `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links |
 
@@ -26,7 +26,7 @@ false`.
 |-------|----------|-------|
 | `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
 | `device_type` | yes | e.g. edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera |
-| `room_id` | yes | declared room; zone is derived from the room. Cameras/microphones never in a `guest_room` (Constitution III) |
+| `room_id` | yes | declared room; zone is derived from the room. Cameras/microphones never in a `guest_room` (Constitution III): validation error, the load is rejected |
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
 | `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
@@ -56,7 +56,7 @@ the value.
 |------|----------|-----------|
 | `NO_PATH_TO_EDGE` | warning | device not connected to the edge box |
 | `NO_VLAN` | warning | no own or inherited VLAN |
-| `SAFETY_CRITICAL_ON_GUEST_VLAN` | critical | `safety_critical` device on guest (FR-005) |
+| `SAFETY_CRITICAL_ON_GUEST_VLAN` | critical | `safety_critical` device on guest (FR-005); alerts staff, does not block the load (owner decision 2026-12-10) |
 | `CAMERA_ON_GUEST_VLAN` | critical | camera/doorbell camera/microphone on guest (FR-005) |
 | `GUEST_BRIDGED` | critical | non-switching device attached to guest **and** mgmt/iot/cameras |
 | `GUEST_NOT_ISOLATED` | critical | guest VLAN lacks `isolated: true` |
@@ -79,7 +79,8 @@ the value.
 | `online` | otherwise (heartbeat within window, battery OK or unknown) |
 
 Window = device `heartbeat_window_minutes` → `window_minutes_by_type` (default water_leak/propane_detector 15) →
-`safety_critical_window_minutes` (15) → `default_window_minutes` (60). [NEEDS CLARIFICATION: FR-007.]
+`safety_critical_window_minutes` (15) → `default_window_minutes` (60). Defaults are the owner decision of 2026-12-10
+(FR-007); `unreachable-via-parent` and `unmonitored` are kept as states by the same decision.
 
 Alerts: `device_offline` raised once per open alert (critical if the device or any device behind it is
 safety-critical, else warning; children behind an offline parent get no alert of their own — the parent's alert
@@ -96,7 +97,7 @@ missing` is a watchdog report and does not count as seen.
 | Table | Purpose | Key / idempotency |
 |-------|---------|-------------------|
 | `zone`, `room` | rooms & zones (FR-003) | PK upsert |
-| `device` | asset register (+ `trunk_vlans`, `install_date`, `cloud_dependency`, `monitored`, `heartbeat_window_minutes`, `power_source`, `attributes`) | upsert by `device_id`; missing devices → `active = false` |
+| `device` | asset register (+ `trunk_vlans`, `install_date`, `cloud_dependency`, `monitored`, `heartbeat_window_minutes`, `power_source`, `attributes`) | upsert by `device_id`; missing devices → `active = false` (deactivated, never deleted; owner decision 2026-12-10) |
 | `device_room_history` | room assignments over time (edge case: device moved) | one open row per device (partial unique index) |
 | `network_link` | declared (`source = 'inventory'`) and later discovered links with `vlan`/`vlans` | declared set replaced per load |
 | `device_health` | current status, since, reasons, via, battery, last seen | PK upsert; `since` kept while status unchanged |

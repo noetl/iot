@@ -5,7 +5,8 @@
 # auto-resolve alerts when heartbeats return (FR-006/FR-008). Children of an offline coordinator are reported on the
 # coordinator's alert, not individually. Read/notify only: this playbook never actuates valves, locks or HVAC.
 # DRAFT / [NEEDS CLARIFICATION]: schedule every 5 min so detection stays within window + 5 min (SC-002) — confirm
-# the NoETL scheduling mechanism; heartbeat windows per device class (FR-007, proposed 15 min leak/propane);
+# the NoETL scheduling mechanism (T034). Heartbeat windows are decided (FR-007, owner 2026-12-10): 15 min
+# safety-critical, 60 min otherwise;
 # `unreachable_clouds` should come from the 010 WAN/cloud probe; repo_root as in inventory_load.yaml.
 # DRAFT notes (spec 001 review, tasks.md T041-T043):
 # - `state`, `policy`, `unreachable_clouds` are passed as "{{ ... }}"; the evaluate step accepts native values or
@@ -28,7 +29,7 @@ workload:
   notify_service: "notify.<STAFF_NOTIFY_GROUP>"
   correlation_id: ""
   unreachable_clouds: []
-  policy:                               # authoritative for the sweep (see header); [NEEDS CLARIFICATION] FR-007
+  policy:                               # authoritative for the sweep (see header); FR-007 decided 2026-12-10
     default_window_minutes: 60
     safety_critical_window_minutes: 15
     window_minutes_by_type: { water_leak: 15, propane_detector: 15 }

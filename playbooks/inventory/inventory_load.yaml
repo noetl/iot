@@ -97,7 +97,8 @@ workflow:
         - step: end
 
   - step: notify_violations
-    # Segmentation violations do not block the load (the inventory describes reality) but staff must fix them.
+    # Segmentation violations do not block the load (the inventory describes reality) but staff must fix them
+    # (owner decision 2026-12-10). A camera in a guest room is a validation error instead and rejects the load.
     tool:
       kind: http
       method: POST

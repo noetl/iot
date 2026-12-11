@@ -116,7 +116,7 @@ safety-critical devices; battery tasks; auto-resolve.
 - [ ] T032 [US1] L1: load the example twice and with a moved device; assert event counts and `device_room_history` (TC-001-03/17/19). *Open: same as T031.*
 - [ ] T033 [US3] L1: sweep with fixtures via ingest + `noetl run ... --runtime local`, HA notify mocked; record runs for safety-critical TCs (TC-001-06..09/16/22). *Open: same as T031.*
 - [ ] T034 [US3] Schedule the sweep every 5 min (SC-002: window + 5 min). *Open: confirm the NoETL scheduling mechanism.*
-- [ ] T035 [US3] Owner decision on heartbeat windows per device class (FR-007 [NEEDS CLARIFICATION]; implemented default 15 min leak/propane/safety-critical, 60 min otherwise, all configurable).
+- [X] T035 [US3] Owner decision on heartbeat windows per device class (FR-007). *Decided 2026-12-10: 15 min for safety-critical devices (leak, propane, etc.), 60 min otherwise, all configurable — matches the implemented defaults; no code change.*
 - [ ] T036 [US3] Feed `unreachable_clouds` from the spec 010 WAN/cloud probe. *Open: depends on 010.*
 
 **Checkpoint**: All user stories work at L0+; L1 pending.
@@ -147,10 +147,22 @@ safety-critical devices; battery tasks; auto-resolve.
 ### Open DRAFT notes from the review
 
 - [ ] T041 (review P3 #8) DRAFT: `device_health_sweep.yaml` passes `state`, `policy`, `unreachable_clouds` as `"{{ ... }}"`. If NoETL renders them as Python-repr strings, `json.loads` fails and the sweep crashes without alerting. Confirm NoETL keeps native types for python-step inputs, otherwise switch to `| tojson`. *Open: needs the NoETL runtime (L1, with T033).*
-- [ ] T042 (review P3 #9) DRAFT: the inventory `health_policy` is used only by the CLI; the sweep playbook's `workload.policy` is authoritative (documented in the playbook header). Decide whether the load should store the policy in the DB and `read_state` should read it, so the thresholds live in one place. *Open: owner decision with T035.*
+- [ ] T042 (review P3 #9) DRAFT: the inventory `health_policy` is used only by the CLI; the sweep playbook's `workload.policy` is authoritative (documented in the playbook header). Decide whether the load should store the policy in the DB and `read_state` should read it, so the thresholds live in one place. *Open: T035 fixed the values (15/60), but where the policy lives is still undecided.*
 - [ ] T043 (review P3 #12) DRAFT: a newly added device has no heartbeat, so its first sweep reports it `offline` ("never seen") and the first sweep after a load raises a burst of alerts (critical for safety-critical devices). Consider a grace period from the `device_added` event / `install_date`, or accept the burst as a commissioning check. *Open: owner decision.*
 
 ---
+
+---
+
+## Owner decisions (2026-12-10, PR #23 open questions)
+
+Recorded in spec.md → Clarifications. Code, config and tests already matched all five; only docs/comments changed.
+
+- [X] D1 Heartbeat windows: 15 min safety-critical (leak, propane, etc.), 60 min otherwise → T035.
+- [X] D2 Keep `unreachable-via-parent` and `unmonitored` health states (T029).
+- [X] D3 Devices removed from the inventory are deactivated, never deleted (T014, R10).
+- [X] D4 Safety-critical device on the guest VLAN: alert, load not blocked (T015, T023); camera in a guest room: load rejected (T013, TC-001-20).
+- [X] D5 Cloud-dependent devices: assume MRCOOL and the lock vendor only; revisit when the real inventory is filled in (#18, T040).
 
 ## Dependencies & Execution Order
 
