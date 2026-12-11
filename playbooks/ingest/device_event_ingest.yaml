@@ -51,7 +51,10 @@ workflow:
           for c in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') { return false; } }
           true
         }
-        let allowed = ["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
+        // SQL literals are built here (single quotes doubled), not with `'{{ x | tojson }}'` in the SQL template
+        fn lit(v) { if type_of(v) == "()" { return "NULL"; } let s = "" + v; s.replace("'", "''"); "'" + s + "'" }
+        fn jlit(v) { lit(to_json(v)) + "::jsonb" }
+        let allowed =["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
         let kind = if type_of(workload.kind) == "string" { workload.kind.to_lower() } else { "" };
         let payload = workload.payload;
         if type_of(payload) == "string" { payload = parse_json(payload); }
@@ -72,10 +75,16 @@ workflow:
         let patch = #{}; let remove = [];
         if missing { if "cloud_reachable" in payload { patch.cloud_reachable = payload.cloud_reachable; } }
         else { patch = payload; if !("cloud_reachable" in payload) { remove = ["cloud_reachable"]; } }
+        let dev = if id_ok { workload.device_id } else { "invalid-device-id" };
+        let knd = if allowed.contains(kind) { kind } else { "unknown" };
+        let ts = if ts_ok { workload.ts } else { () };
+        let raw = workload.payload;
         #{ seen: !missing, valid: allowed.contains(kind) && id_ok && ts_ok,
-           device_id: if id_ok { workload.device_id } else { "invalid-device-id" },
-           kind: if allowed.contains(kind) { kind } else { "unknown" }, ts: if ts_ok { workload.ts } else { () },
-           severity: severity, correlation_id: corr, payload: payload, state_patch: patch, state_remove: remove }
+           device_id: dev, kind: knd, ts: ts,
+           severity: severity, correlation_id: corr, payload: payload, state_patch: patch, state_remove: remove,
+           sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
+                   ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
+                   raw_payload: jlit(#{ raw: if type_of(raw) == "string" { raw } else { to_json(raw) } }) } }
     next:
       arcs:
         - { step: upsert_state, when: "{{ workload.apply == 'true' and normalize.valid }}" }
@@ -88,15 +97,15 @@ workflow:
       auth: "{{ workload.pg_auth }}"
       command: |
         INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        VALUES ('{{ normalize.device_id }}', '{{ normalize.kind }}', '{{ normalize.severity }}',
-                '{{ normalize.correlation_id }}', '{{ normalize.ts }}', '{{ normalize.payload | tojson }}'::jsonb);
+        VALUES ({{ normalize.sql.device_id }}, {{ normalize.sql.kind }}, {{ normalize.sql.severity }},
+                {{ normalize.sql.correlation_id }}, {{ normalize.sql.ts }}, {{ normalize.sql.payload }});
         -- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is
-        -- removed (state_remove) and the payload merged (state_patch).
+        -- removed (state_remove) and the payload merged (state_patch). All literals were escaped in `normalize`.
         UPDATE iot.device
-           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, '{{ normalize.ts }}'::timestamptz){% else %}last_seen_at{% endif %},
-               last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text('{{ normalize.state_remove | tojson }}'::jsonb)))
-                              || '{{ normalize.state_patch | tojson }}'::jsonb
-         WHERE device_id = '{{ normalize.device_id }}';
+           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, {{ normalize.sql.ts }}){% else %}last_seen_at{% endif %},
+               last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text({{ normalize.sql.state_remove }})))
+                              || {{ normalize.sql.state_patch }}
+         WHERE device_id = {{ normalize.sql.device_id }};
     next:
       arcs:
         - { step: dispatch_safety, when: "{{ normalize.severity == 'critical' }}" }
@@ -119,8 +128,8 @@ workflow:
       auth: "{{ workload.pg_auth }}"
       command: |
         INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        VALUES ('{{ normalize.device_id }}', 'rejected', 'warning', '{{ normalize.correlation_id }}', now(),
-                '{{ workload.payload | tojson }}'::jsonb);
+        VALUES ({{ normalize.sql.device_id }}, 'rejected', 'warning', {{ normalize.sql.correlation_id }}, now(),
+                {{ normalize.sql.raw_payload }});
     next: { arcs: [ { step: end } ] }
 
   - step: end

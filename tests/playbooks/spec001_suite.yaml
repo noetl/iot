@@ -4,7 +4,10 @@
 #   bash tests/run_local.sh                                             # same + dsl validate + PASS/FAIL per case
 #
 # Runs the spec 001 playbooks with `kind: playbook` against tests/fixtures/{inventory,events}, then the `check` step
-# (rhai) asserts the expected outcome of every case and returns {cases: [{id, tc, pass, detail}], passed, failed}.
+# (rhai) asserts the expected outcome of every case and returns {cases: [{id, tc, ok, detail}], passed, failed}.
+# The `nested` step starts separate `noetl run` processes for what kind: playbook cannot observe: the exit code of a
+# rejected load (fail_on_invalid=true) and, through an argv probe in front of `bash`, the largest argument any shell
+# step receives while loading a generated ~60-device inventory (must stay far below Linux's 128 KiB per argument).
 # Any failed case routes to `fail`, which stops the run with a non-zero exit and the list of failed cases.
 # Case ids map to the TCs in tests/acceptance/001-device-inventory-topology.md.
 # Real-looking network values are never committed: `prep` builds them at run time (shell arithmetic) into
@@ -38,6 +41,63 @@ workflow:
         sed -e "s/@@REAL_LOOKING_IP@@/$priv/" -e "s/@@REAL_LOOKING_PUBLIC_IP@@/$pub/" -e "s/@@REAL_LOOKING_MAC@@/$mac/" \
           "{{ workload.fx }}/invalid_real_network_data.yaml" > "{{ workload.out }}/real_network.yaml"
         printf '{"priv":"%s","pub":"%s","mac":"%s"}\n' "$priv" "$pub" "$mac"
+    next: { arcs: [ { step: nested } ] }
+
+  # ---------------- separate `noetl run` processes (exit codes, argv size) ----------------
+  # 1. ~60-device inventory generated here (never committed) -> inventory_load in a child `noetl run` whose PATH puts
+  #    an argv probe in front of `bash`: every shell step the runtime starts goes through it and logs the length of its
+  #    largest argument. Linux caps one argument at 128 KiB (MAX_ARG_STRLEN), so no shell step may receive the SQL /
+  #    topology JSON in its command line (review round 3, P2-1).
+  # 2. fail_on_invalid=true (the default): an invalid inventory fails the run (non-zero exit), writes nothing.
+  - step: nested
+    tool:
+      kind: shell
+      command: |
+        o="{{ workload.out }}"
+        nb="${NOETL:-noetl}"
+        n=60
+        f="$o/big_inventory.yaml"
+        {
+          printf 'version: 1\nzones:\n  - { zone_id: main-house, name: Main house }\n  - { zone_id: utility, name: Utility }\n'
+          printf 'rooms:\n  - { room_id: utility, zone_id: utility, kind: utility }\n  - { room_id: kitchen, zone_id: main-house, kind: common }\n'
+          printf 'vlans:\n  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }\n  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }\n'
+          printf '  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }\n  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }\n'
+          printf 'devices:\n  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt, ip: "192.0.2.2", mac: "aa:bb:cc:00:01:01", safety_critical: true }\n'
+          i=1
+          while [ $i -le $n ]; do
+            printf '  - { device_id: sensor_%03d, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: "192.0.2.%d", mac: "aa:bb:cc:00:02:%02x", vendor: "<VENDOR>", model: "<MODEL>", ha_entity_id: "binary_sensor.sensor_%03d", power: battery, tags: [bulk, generated], safety_critical: false }\n' $i $((100 + i)) $i $i
+            i=$((i + 1))
+          done
+          printf 'network_links:\n'
+          i=1
+          while [ $i -le $n ]; do printf '  - { from: sensor_%03d, to: edge-box, medium: wifi, vlan: iot }\n' $i; i=$((i + 1)); done
+        } > "$f"
+        real_bash="$(command -v bash)"
+        probe="$o/argv_probe"; log="$o/argv_probe.log"
+        mkdir -p "$probe"; : > "$log"
+        printf '#!/bin/sh\nLC_ALL=C; export LC_ALL\nmax=0\nfor a in "$@"; do l=$(printf %%s "$a" | wc -c); [ $l -gt $max ] && max=$l; done\necho $max >> "$NOETL_ARGV_PROBE_LOG"\nexec "%s" "$@"\n' "$real_bash" > "$probe/bash"
+        chmod +x "$probe/bash"
+        PATH="$probe:$PATH" NOETL_ARGV_PROBE_LOG="$log" "$nb" run playbooks/inventory/inventory_load.yaml --runtime local \
+          --set inventory="$f" --set out_dir="$o/l_big" --set correlation_id=test-big-001 > "$o/l_big.log" 2>&1
+        big_rc=$?
+        sql="$o/l_big/inventory_load.sql"
+        if [ -f "$sql" ]; then
+          bytes=$(wc -c < "$sql" | tr -d ' ')
+          upserts=$(grep -c '^INSERT INTO iot.device (device_id' "$sql")
+          begins=$(grep -c '^BEGIN;$' "$sql"); commits=$(grep -c '^COMMIT;$' "$sql")
+          second=$(sed -n 2p "$sql"); last=$(tail -n 1 "$sql")
+        else bytes=0; upserts=0; begins=0; commits=0; second=""; last=""; fi
+        tbytes=$(wc -c < "$o/l_big/topology.json" 2>/dev/null | tr -d ' '); tbytes=${tbytes:-0}
+        calls=$(wc -l < "$log" | tr -d ' ')
+        max_arg=$(sort -n "$log" | tail -n 1); max_arg=${max_arg:-0}
+        "$nb" run playbooks/inventory/inventory_load.yaml --runtime local \
+          --set inventory=tests/fixtures/inventory/invalid_missing_room.yaml --set out_dir="$o/l_reject" > "$o/l_reject.log" 2>&1
+        rej_rc=$?
+        rej_msg=false; grep -q 'inventory rejected (nothing written)' "$o/l_reject.log" && rej_msg=true
+        rej_room=false; grep -q "room_id (room assignment) is required" "$o/l_reject.log" && rej_room=true
+        rej_files=false; [ -e "$o/l_reject/inventory_load.sql" ] || [ -e "$o/l_reject/topology.json" ] && rej_files=true
+        printf '{"n":%d,"big_rc":%d,"big_bytes":%d,"big_upserts":%d,"big_begins":%d,"big_commits":%d,"big_second":"%s","big_last":"%s","big_topology_bytes":%d,"probe_calls":%d,"max_arg":%d,"rej_rc":%d,"rej_msg":%s,"rej_room":%s,"rej_files":%s}\n' \
+          $n $big_rc $bytes $upserts $begins $commits "$second" "$last" $tbytes $calls $max_arg $rej_rc $rej_msg $rej_room $rej_files
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -96,6 +156,19 @@ workflow:
   - step: l_bad_corr
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
             args: { inventory: "{{ workload.fx }}/health_small.yaml", correlation_id: "bad'; DROP TABLE iot.device;--", fail_on_invalid: "false", write_files: "false" } }
+    next: { arcs: [ { step: l_routes_ctrl } ] }
+  - step: l_routes_ctrl
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_routes_policy_control.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_routes_ctrl" } }
+    next: { arcs: [ { step: x_inject_quote } ] }
+  # shell metacharacters in the inventory path must never reach a shell (rejected by the rhai guard)
+  - step: x_inject_quote
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: '{{ workload.out }}/x"; touch {{ workload.out }}/pwned_quote; echo "' } }
+    next: { arcs: [ { step: x_inject_subst } ] }
+  - step: x_inject_subst
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: '$(touch {{ workload.out }}/pwned_subst)' } }
     next: { arcs: [ { step: t_example } ] }
 
   # ---------------- topology ----------------
@@ -144,6 +217,12 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
             args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", unreachable_clouds: mrcool-cloud,
                     event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
+    next: { arcs: [ { step: h_cloud_cleared } ] }
+  - step: h_cloud_cleared
+    # cloud_unreachable (04:00, watchdog, cloud_reachable=false) then a real heartbeat (04:10) without the flag
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/cloud_unreachable.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
     next: { arcs: [ { step: h_parent } ] }
   - step: h_parent
     tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
@@ -179,6 +258,11 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
             args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "x'; DROP TABLE iot.event;--",
                     payload: '{"status":"ok","battery_pct":87}' } }
+    next: { arcs: [ { step: i_quote } ] }
+  - step: i_quote
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:12:00Z", correlation_id: "test-corr-0004",
+                    payload: '{"status":"ok","note":"owner''s test'');--"}' } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -193,13 +277,20 @@ workflow:
                  l_dup_id/inventory_load.sql l_dup_mac/inventory_load.sql l_refs/inventory_load.sql \
                  l_cam_room/inventory_load.sql l_real_git/inventory_load.sql l_real_git/topology.json \
                  t_example/topology.mmd t_example/topology.json h_offline/health_sweep.sql h_recover/health_sweep.sql \
-                 s_sweep/health_sweep.sql; do
-          if [ -s "$o/$f" ]; then v=true; else v=false; fi
+                 s_sweep/health_sweep.sql l_routes_ctrl/inventory_load.sql pwned_quote pwned_subst; do
+          if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
         printf ',"mmd_head":"%s"' "$(head -1 "$o/t_example/topology.mmd" 2>/dev/null)"
         printf ',"h_offline_alert_sql":%s' "$(grep -q "INSERT INTO iot.alert" "$o/h_offline/health_sweep.sql" 2>/dev/null && echo true || echo false)"
+        # the SQL file is byte-identical to the plan result (written by kind: sink, not through a shell)
+        printf ',"h_recover_sql_tail":"%s"' "$(tail -n 1 "$o/h_recover/health_sweep.sql" 2>/dev/null)"
+        printf ',"t_example_json_valid":%s' "$(yq -p=json '.valid' "$o/t_example/topology.json" 2>/dev/null || echo false)"
         printf '}\n'
+    next: { arcs: [ { step: cwd } ] }
+
+  - step: cwd
+    tool: { kind: shell, command: pwd }
     next: { arcs: [ { step: check } ] }
 
   - step: check
@@ -207,7 +298,13 @@ workflow:
       kind: rhai
       args:
         j_prep: "{{ prep.data }}"
+        j_nested: "{{ nested.data }}"
         j_files: "{{ files.data }}"
+        j_l_routes_ctrl: "{{ l_routes_ctrl.data }}"
+        j_x_inject_quote: "{{ x_inject_quote.data }}"
+        j_x_inject_subst: "{{ x_inject_subst.data }}"
+        j_h_cloud_cleared: "{{ h_cloud_cleared.data }}"
+        j_i_quote: "{{ i_quote.data }}"
         j_l_example: "{{ l_example.data }}"
         j_l_example2: "{{ l_example2.data }}"
         j_l_minimal: "{{ l_minimal.data }}"
@@ -243,7 +340,7 @@ workflow:
         fn count(list, sub) { let n = 0; if type_of(list) != "array" { return 0; } for x in list { if type_of(x) == "string" && x.contains(sub) { n += 1; } } n }
         fn codes(list) { let o = []; for x in list { o.push(x.code); } o }
         fn ids_of(list) { let o = []; for x in list { o.push(x.device_id); } o }
-        fn tc_case(id, tc, ok, detail) { #{ id: id, tc: tc, pass: ok, detail: if ok { "" } else { detail } } }
+        fn tc_case(id, tc, ok, detail) { #{ id: id, tc: tc, ok: ok, detail: if ok { "" } else { detail } } }
         fn rejected(r, needles) {
           if r.ok != false || r.sql != "" { return false; }
           for n in needles { if !has(r.errors, n) { return false; } }
@@ -266,6 +363,18 @@ workflow:
         c.push(tc_case("reject-literal-secret", "TC-001-02", rejected(r, ["'lock_room1_01': credential_alias", "'hvac_room1_01': field 'wifi_psk' looks like a literal secret"]) && !to_json(r).contains("Hunter2") && !to_json(r).contains("correct-horse") && fx["l_secret/inventory_load.sql"] == false, to_json(r.errors)));
         r = p(j_l_secret_keys);
         c.push(tc_case("reject-secret-keys-camel-unknown-section", "TC-001-02", rejected(r, ["field 'wifiPassword'", "field 'adminPw'", "field 'apiToken'", "field 'wifi_passphrase'", "field 'doorPin'", "extras: field 'extras.router_admin_pass'"]) && !has(r.errors, "ping_ms") && !has(r.errors, "spin_rate") && !has(r.errors, "bypass_mode") && !to_json(r).contains("DUMMY_VALUE"), to_json(r.errors)));
+        let fp = false; for k in ["ping_target", "spinner", "compass", "passive", "bypass_mode", "ping_ms", "spin_rate"] { if has(r.errors, "'" + k + "'") { fp = true; } }
+        c.push(tc_case("reject-secret-keys-run-together-pass-and-radio-keys", "TC-001-02 review r3 P2-2", rejected(r, ["field 'adminpass' looks like a literal secret", "field 'wifipass' looks like a literal secret", "field 'rootPass' looks like a literal secret", "field 'network_key' looks like a literal secret", "field 'encryptionKey' looks like a literal secret", "field 'install_code' looks like a literal secret", "field 'linkKey' looks like a literal secret"]) && !fp, if fp { "false positive: " + to_json(r.errors) } else { to_json(r.errors) }));
+        r = p(j_l_routes_ctrl);
+        c.push(tc_case("reject-secrets-in-routes-and-health-policy", "TC-001-02 review r3 P3-5", rejected(r, ["vlan_routes[1]: field 'admin_pass' looks like a literal secret", "health_policy: field 'notify_token' looks like a literal secret"]) && !to_json(r).contains("DUMMY_VALUE") && fx["l_routes_ctrl/inventory_load.sql"] == false, to_json(r.errors)));
+        c.push(tc_case("reject-control-characters", "TC-001-02 review r3 P3-3", rejected(r, ["inventory: field 'rooms[1].name' contains control characters", "inventory: field 'devices[1].notes' contains control characters"]) && !to_json(r).contains("DROP TABLE"), to_json(r.errors)));
+        let xq = p(j_x_inject_quote); let xs = p(j_x_inject_subst);
+        c.push(tc_case("inventory-path-shell-metacharacters-rejected", "review r3 P3-4", xq.ok == false && xs.ok == false && has(xq.errors, "inventory path must match") && has(xs.errors, "inventory path must match") && fx["pwned_quote"] == false && fx["pwned_subst"] == false, to_json(xq.errors) + " " + to_json(xs.errors)));
+        // --- large inventory through a separate `noetl run` with the argv probe ---
+        let nz = p(j_nested);
+        c.push(tc_case("load-large-inventory-sql-not-via-argv", "FR-008 review r3 P2-1", nz.big_rc == 0 && nz.n == 60 && nz.big_upserts == 61 && nz.big_begins == 1 && nz.big_commits == 1 && nz.big_second == "BEGIN;" && nz.big_last == "COMMIT;" && nz.big_bytes > 131072 && nz.big_topology_bytes > 0, to_json(nz)));
+        c.push(tc_case("no-shell-argument-over-100KiB", "review r3 P2-1", nz.probe_calls > 0 && nz.max_arg > 0 && nz.max_arg < 102400, "argv probe: calls=" + nz.probe_calls + " max_arg=" + nz.max_arg));
+        c.push(tc_case("fail-on-invalid-exits-nonzero-writes-nothing", "TC-001-02 review r3 P3-6", nz.rej_rc != 0 && nz.rej_msg == true && nz.rej_room == true && nz.rej_files == false, to_json(nz)));
         r = p(j_l_dup_id);
         c.push(tc_case("reject-duplicate-id", "TC-001-10", rejected(r, ["devices[3] 'leak_kitchen_01': duplicate device_id (first defined at devices[2])"]), to_json(r.errors)));
         r = p(j_l_dup_mac);
@@ -281,6 +390,10 @@ workflow:
         c.push(tc_case("accept-real-network-data-edge-mode", "TC-001-12", r.ok == true, to_json(r.errors)));
         r = p(j_l_guest_vlan);
         c.push(tc_case("guest-vlan-safety-critical-alerts-not-blocks", "TC-001-05/14", r.ok == true && codes(r.violations).contains("SAFETY_CRITICAL_ON_GUEST_VLAN") && codes(r.violations).contains("CAMERA_ON_GUEST_VLAN") && r.critical_violations == 2 && r.sql.contains("'segmentation_violation'") && r.sql.contains("INSERT INTO iot.alert") && fx["l_guest_vlan/inventory_load.sql"] == true, to_json(r.violations)));
+        let gsql = r.sql;
+        let ex = p(j_l_example).sql;
+        let stale = "resolution = 'auto: segmentation violation no longer present'";
+        c.push(tc_case("segmentation-alerts-auto-resolved-when-gone", "TC-001-05 review r3 P3-7", gsql.contains(stale) && gsql.contains("(device_id, COALESCE(details->>'code', '')) IN (VALUES (") && gsql.contains("'SAFETY_CRITICAL_ON_GUEST_VLAN')") && gsql.index_of(stale) < gsql.index_of("INSERT INTO iot.alert") && ex.contains(stale) && ex.contains("kind = 'segmentation_violation' AND status <> 'resolved' AND TRUE"), "stale segmentation alerts not resolved"));
         r = p(j_l_bad_corr);
         c.push(tc_case("correlation-id-sanitized-and-sql-escaped", "FR-008", r.ok == true && r.correlation_id.starts_with("load-") && !r.sql.contains("DROP TABLE") && r.sql.contains("'Main house (owner''s wing)'"), "correlation id " + r.correlation_id));
         // --- US2 topology ---
@@ -289,7 +402,7 @@ workflow:
         let leak_inh = false;
         for n in t.nodes { if n.kind == "device" { if n.reachable != true || type_of(n.vlan) != "string" || n.path[n.path.len() - 1] != "edge-box" { all_ok = false; } if n.id == "leak_kitchen_01" && n.vlan == "iot" && n.vlan_inherited { leak_inh = true; } } }
         c.push(tc_case("topology-path-and-one-vlan", "TC-001-04", all_ok && leak_inh && t.edge_box == "edge-box", to_json(t.violations)));
-        c.push(tc_case("topology-mermaid-json-files", "TC-001-18", fx["t_example/topology.mmd"] == true && fx["t_example/topology.json"] == true && fx.mmd_head == "flowchart TD" && t.mermaid.contains("subgraph vlan_iot") && t.mermaid.contains("class ") , "mermaid/json output missing"));
+        c.push(tc_case("topology-mermaid-json-files", "TC-001-18", fx["t_example/topology.mmd"] == true && fx["t_example/topology.json"] == true && fx.t_example_json_valid == true && fx.mmd_head == "flowchart TD" && t.mermaid.contains("subgraph vlan_iot") && t.mermaid.contains("class ") , "mermaid/json output missing"));
         t = p(j_t_guest_mgmt);
         let gm = 0; let gi = 0;
         for v in t.violations { if v.code == "GUEST_REACHES_VLAN" && v.vlan == "mgmt" && v.message.contains("guest -> iot -> mgmt") { gm += 1; } if v.code == "GUEST_REACHES_VLAN" && v.vlan == "iot" { gi += 1; } }
@@ -308,17 +421,19 @@ workflow:
         h = p(j_h_override);
         c.push(tc_case("health-window-configurable", "TC-001-21", h.status["window_room1_01"] == "offline" && h.policy.default_window_minutes == 20.0, to_json(h.status)));
         h = p(j_h_dup_alert);
-        c.push(tc_case("health-open-alert-not-duplicated", "TC-001-06", h.status["leak_kitchen_01"] == "offline" && !ids_of(h.alerts_raise).contains("leak_kitchen_01") && h.transitions.len() >= 0 && !ids_of(h.transitions).contains("leak_kitchen_01"), to_json(h.alerts_raise)));
+        c.push(tc_case("health-open-alert-not-duplicated", "TC-001-06", h.status["leak_kitchen_01"] == "offline" && !ids_of(h.alerts_raise).contains("leak_kitchen_01") && !ids_of(h.transitions).contains("leak_kitchen_01"), to_json(h.alerts_raise)));
         h = p(j_h_cloud);
         c.push(tc_case("health-cloud-unreachable-not-offline", "TC-001-09", h.status["hvac_room1_01"] == "cloud-unreachable" && !ids_of(h.alerts_raise).contains("hvac_room1_01"), to_json(h.status)));
         h = p(j_h_cloud_list);
         c.push(tc_case("health-cloud-unreachable-from-list", "TC-001-09", h.status["hvac_room1_01"] == "cloud-unreachable", to_json(h.status)));
+        h = p(j_h_cloud_cleared);
+        c.push(tc_case("health-sign-of-life-clears-cloud-unreachable", "TC-001-09/22 review r3 P3-6", h.status["hvac_room1_01"] == "online" && h.states["hvac_room1_01"].last_seen_at == "2026-12-09T04:10:00Z" && !ids_of(h.alerts_raise).contains("hvac_room1_01"), to_json(h.states["hvac_room1_01"])));
         h = p(j_h_parent);
         let coord = (); for a in h.alerts_raise { if a.device_id == "zigbee-coordinator" { coord = a; } }
         c.push(tc_case("health-unreachable-via-parent", "TC-001-16", h.status["zigbee-coordinator"] == "offline" && h.status["leak_kitchen_01"] == "unreachable-via-parent" && h.status["motion_common_01"] == "unreachable-via-parent" && h.alerts_raise.len() == 1 && type_of(coord) == "map" && coord.severity == "critical" && coord.details.affected_safety_critical == ["leak_kitchen_01"] && h.states["leak_kitchen_01"].via == "zigbee-coordinator", to_json(h.alerts_raise)));
         h = p(j_h_recover);
         let lt = false; for x in h.transitions { if x.device_id == "leak_kitchen_01" && x.from == "offline" && x.to == "online" { lt = true; } }
-        c.push(tc_case("health-recovery-auto-resolve", "TC-001-08", h.status["leak_kitchen_01"] == "online" && lt && ids_of(h.alerts_resolve) == ["leak_kitchen_01"] && h.alerts_resolve[0].resolution.starts_with("auto") && ids_of(h.tasks_resolve) == ["motion_common_01"] && h.sql.contains("UPDATE iot.alert SET status = 'resolved'") && fx["h_recover/health_sweep.sql"] == true, to_json(h.alerts_resolve)));
+        c.push(tc_case("health-recovery-auto-resolve", "TC-001-08", h.status["leak_kitchen_01"] == "online" && lt && ids_of(h.alerts_resolve) == ["leak_kitchen_01"] && h.alerts_resolve[0].resolution.starts_with("auto") && ids_of(h.tasks_resolve) == ["motion_common_01"] && h.sql.contains("UPDATE iot.alert SET status = 'resolved'") && fx["h_recover/health_sweep.sql"] == true && fx.h_recover_sql_tail == "COMMIT;", to_json(h.alerts_resolve)));
         h = p(j_h_watchdog);
         c.push(tc_case("health-watchdog-missing-does-not-refresh", "TC-001-22", h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:30:00Z", to_json(h.states["leak_kitchen_01"])));
         h = p(j_s_sweep);
@@ -326,19 +441,19 @@ workflow:
         let im = p(j_i_missing); let io = p(j_i_ok);
         c.push(tc_case("ingest-watchdog-missing-not-seen", "TC-001-22", im.valid == true && im.seen == false && im.state_patch == #{ cloud_reachable: false } && im.state_remove.len() == 0, to_json(im)));
         c.push(tc_case("ingest-sign-of-life-clears-cloud-flag", "TC-001-22 / FR-008", io.valid == true && io.seen == true && io.state_remove == ["cloud_reachable"] && io.correlation_id.starts_with("ingest-"), to_json(io)));
-        let failed = []; for x in c { if !x.pass { failed.push(x.id); } }
-        let lines = []; for x in c { lines.push((if x.pass { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.pass { "" } else { " :: " + x.detail })); }
+        let iq = p(j_i_quote);
+        let qs = if type_of(iq.sql) == "map" { iq.sql } else { #{ payload: "", state_patch: "", state_remove: "", device_id: "" } };
+        let os = if type_of(io.sql) == "map" { io.sql } else { #{ state_remove: "" } };
+        c.push(tc_case("ingest-sql-literals-escaped-in-rhai", "FR-008 review r3 P3-8", iq.valid == true && qs.payload.contains("owner''s test'');--") && qs.payload.starts_with("'") && qs.payload.ends_with("'::jsonb") && qs.state_patch.contains("owner''s") && qs.state_remove == "'[\"cloud_reachable\"]'::jsonb" && os.state_remove == "'[\"cloud_reachable\"]'::jsonb" && qs.device_id == "'leak_kitchen_01'", to_json(iq.sql)));
+        let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
+        let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }
     next: { arcs: [ { step: report } ] }
 
   - step: report
     # Written before the verdict so tests/run_local.sh can print PASS/FAIL per case even when the run fails.
-    tool:
-      kind: shell
-      command: |
-        cat > "{{ workload.out }}/report.json" <<'NOETL_REPORT_EOF'
-        {{ check.data }}
-        NOETL_REPORT_EOF
+    # kind: sink writes the result of the step that just completed (`check`) to the file, without a shell.
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ cwd.result }}/{{ workload.out }}/report.json" } }
     next:
       arcs:
         # the local condition evaluator supports ==, != and `in` (no relational operators)

@@ -12,7 +12,9 @@ Single source of truth for devices, rooms, zones and network links. Inventory YA
 
 **Language/Version**: NoETL playbook DSL (`noetl.io/v2`) only — logic in `kind: rhai` steps (pure rhai: no regex,
 clock or I/O; JSON via `parse_json`/`to_json`), glue in `kind: shell` (mikefarah `yq` v4 turns YAML/JSON files into
-JSON, heredocs write output files), `kind: playbook` for composition, SQL (PostgreSQL 16) generated as text. No
+JSON; only small, charset-checked paths are rendered into a command), `kind: sink` writes output files (SQL, JSON,
+Mermaid never pass through a shell argument: Linux caps one at 128 KiB), `kind: playbook` for composition, SQL
+(PostgreSQL 16) generated as text. No
 Python package (owner direction 2026-12-11: "use noetl playbooks — in local run mode in the beginning").
 
 **Primary Dependencies**: noetl CLI >= 9.19 (`noetl run --runtime local`, `noetl dsl validate --strict`,

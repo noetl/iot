@@ -70,7 +70,7 @@ tables, `tests/fixtures/` = inputs). Local output: `.noetl/out/` and `.noetl/tes
 
 - [X] T013 [US1] playbooks/inventory/inventory_validate.yaml: shell(yq) → rhai; errors name `section[i] 'id'` and never echo values that are not plain ids; `mode: git|edge`
 - [X] T014 [US1] playbooks/inventory/inventory_load.yaml `plan` (rhai): zones, rooms, devices by `device_id`, room-change events + history before overwrite, deactivate (never delete) missing devices incl. closing their history/alerts/tasks, replace declared links, violation + alert + load events; no SQL when invalid; correlation id sanitized
-- [X] T015 [US1] inventory_load.yaml flow: topology_check (→ validate) → plan → write_sql (`.noetl/out/inventory_load.sql`) → reject (fails the run when invalid) / apply (`kind: postgres`, `auth: pg_iot`, only `apply=true`) → notify (HA, only `apply=true` with critical violations)
+- [X] T015 [US1] inventory_load.yaml flow: topology_check (→ validate) → plan → sql_text + write_sql (`kind: sink`, `.noetl/out/inventory_load.sql`) → reject (fails the run when invalid) / apply (`kind: postgres`, `auth: pg_iot`, only `apply=true`) → notify (HA, only `apply=true` with critical violations)
 - [ ] T016a [US1] `inventory_load_rejected` audit event in the DB on rejection. *Open: the local path only fails the run; writing the audit row needs the DB apply path (T031).*
 - [ ] T017 [US1] research.md: Home Assistant device-registry export → inventory draft. *Open: needs a running HA instance and owner input; real device data is issue #18.*
 
@@ -128,7 +128,7 @@ safety-critical devices; battery tasks; auto-resolve.
 - [X] T035 [US3] Owner decision on heartbeat windows per device class (FR-007). *Decided 2026-12-10: 15 min safety-critical, 60 min otherwise, configurable — implemented as the defaults.*
 - [ ] T036 [US3] Feed `unreachable_clouds` from the spec 010 WAN/cloud probe. *Open: depends on 010.*
 
-**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 32/32); DB runs pending.
+**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 42/42 after review round 3); DB runs pending.
 
 ---
 
@@ -158,12 +158,24 @@ review fixes of that round are preserved in the playbooks and covered by suite c
 - [X] R10 Deactivation closes history rows, resolves alerts, cancels tasks in the same transaction → `load-deactivate-never-delete`
 - [X] R11 db/schema.sql upgrade path (`ADD COLUMN IF NOT EXISTS`) — unchanged
 
+### Review round 3 (playbook version, 2026-12-11)
+
+- [X] R12 (P2) Large SQL/JSON/Mermaid never goes through a shell argument (Linux: 128 KiB per argument). Output files are written by `kind: sink` (writes the previous step's result verbatim; `sql_text`/`mermaid_text` rhai steps return the text), with `out_dir` made absolute (`cwd` + `paths` steps, sink resolves relative paths against the playbook dir). check_repo flags `{{ step.sql|data|mermaid|result }}` inside any shell command → `load-large-inventory-sql-not-via-argv` (60 generated devices, 216 KB SQL), `no-shell-argument-over-100KiB` (argv probe in front of `bash` in a child `noetl run`: largest argument 380 bytes, was 215 627)
+- [X] R13 (P2) Secret keys: run-together `*pass` tokens (`adminpass`, `wifipass`, `rootPass`; not `bypass`/`compass`) and radio key material (`network_key`, `encryption_key`, `install_code`, `link_key`); same rule in check_repo → `reject-secret-keys-run-together-pass-and-radio-keys` (no false positives for `ping_target`, `spinner`, `compass`, `passive`, `bypass_mode`)
+- [X] R14 Control characters in any inventory key/string are rejected → `reject-control-characters`
+- [X] R15 Shell-bound paths (`inventory`, `events_dir`, `event_files`) and `out_dir` limited to `[A-Za-z0-9_./-]` in rhai before any shell step → `inventory-path-shell-metacharacters-rejected`
+- [X] R16 `vlan_routes` and `health_policy` scanned for secrets / real network data → `reject-secrets-in-routes-and-health-policy`
+- [X] R17 Always-true assertion removed; `fail-on-invalid-exits-nonzero-writes-nothing` (child `noetl run`, exit 1, nothing written) and `health-sign-of-life-clears-cloud-unreachable` added
+- [X] R18 Open `segmentation_violation` alerts whose (node, code) is no longer violated are auto-resolved (event + update) before the current set is raised → `segmentation-alerts-auto-resolved-when-gone`
+- [X] R19 Ingest SQL literals are built and quote-escaped in rhai (`normalize.sql.*`) instead of `'{{ x | tojson }}'` → `ingest-sql-literals-escaped-in-rhai`
+
 ### Open DRAFT notes
 
 - [X] T041 (was: python-step input rendering) Obsolete: no python steps; structured inputs are JSON strings parsed in rhai.
 - [ ] T042 Where the heartbeat policy lives for the DB-backed sweep: the playbooks use the inventory `health_policy` (overridable per run); the DB has no policy table. *Open: decide whether the load stores it.*
 - [ ] T043 A newly added device has no heartbeat, so its first sweep reports it `offline` ("never seen") and raises a burst of alerts. *Open: owner decision (grace period vs. commissioning check).*
 - [ ] T044 DB-backed sweep inputs: previous statuses, open alerts/tasks and last_seen/battery are not read from Postgres yet (the old `read_state` SQL depended on the Python bridge). Locally they are workload JSON / event files. *Open: add a guarded `kind: postgres` read step and map its rows to the health inputs (with T033).*
+- [ ] T045 DRAFT — before the first `apply=true` run: confirm how the noetl template engine renders the pre-escaped SQL literals into `kind: postgres` commands (no autoescape / HTML-escaping of `'`, `"`, `<`, `&`), for `inventory_load` (`{{ plan.sql }}`), `device_health_sweep` and `device_event_ingest` (`{{ normalize.sql.* }}`, which replaced `'{{ x | tojson }}'`, whose single-quote handling was never confirmed). Prefer bound parameters if `kind: postgres` in the target runtime supports them. *Open: needs the staging DB (T031/T033).*
 
 ---
 

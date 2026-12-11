@@ -63,9 +63,12 @@ noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payloa
 
 ### Device inventory & topology (spec 001)
 
-Implemented directly as NoETL playbooks (`kind: rhai` logic + `kind: shell`/`yq` glue) that run with the local
-runtime; no Python package. Requires the **noetl CLI >= 9.19** and mikefarah `yq` v4. Output goes to `.noetl/out/`
-(git-ignored); nothing touches a database unless `--set apply=true` is passed on the edge box.
+Implemented directly as NoETL playbooks (`kind: rhai` logic, `kind: shell`/`yq` to read YAML/JSON, `kind: sink` to
+write output files) that run with the local runtime; no Python package. Requires the **noetl CLI >= 9.19** and
+mikefarah `yq` v4. Output goes to `.noetl/out/` (git-ignored); nothing touches a database unless `--set apply=true` is
+passed on the edge box. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
+`[A-Za-z0-9_./-]`.
 
 ```bash
 # validate + segmentation + idempotent upsert SQL (.noetl/out/inventory_load.sql) + topology.{json,mmd}

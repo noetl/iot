@@ -11,7 +11,11 @@
 #   - required sections/fields, unique ids (zones, rooms, vlans, cloud services, devices), unique MACs
 #   - valid protocol / VLAN / room / zone / safety class / power / link medium references
 #   - credentials only as gsm://<GCP_PROJECT>/... aliases; no secret-like keys (camelCase, passphrase, pw, token, psk,
-#     pin, ...) or token-shaped values anywhere, unknown top-level sections included
+#     pin, run-together *pass like adminpass/wifipass but not bypass/compass, network_key, encryption_key,
+#     install_code, link_key, ...) or token-shaped values anywhere: every section is scanned, vlan_routes,
+#     health_policy and unknown top-level sections included
+#   - no control characters (newline, tab, CR, NUL, DEL, ...) in any key or string
+#   - the inventory path itself must match [A-Za-z0-9_./-] (it is rendered into the yq shell command)
 #   - mode "git" (default, anything committed): placeholder-only network data (RFC 5737 192.0.2.x / 198.51.100.x /
 #     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts)
 #     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
@@ -30,13 +34,29 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    # The inventory path is rendered into the yq shell command below: only [A-Za-z0-9_./-] (no quotes, spaces, `$`,
+    # backticks, globs, control characters) may reach it. Anything else becomes "" and a validation error.
+    tool:
+      kind: rhai
+      code: |
+        fn safe_path(p) {
+          if type_of(p) != "string" || p.len() == 0 || p.len() > 512 || p.starts_with("-") { return false; }
+          for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
+          true
+        }
+        let p = workload.inventory;
+        if safe_path(p) { #{ ok: true, path: p } } else { #{ ok: false, path: "" } }
     next: { arcs: [ { step: load_yaml } ] }
 
   - step: load_yaml
     tool:
       kind: shell
       command: |
-        f="{{ workload.inventory }}"
+        f="{{ guard.path }}"
+        if [ -z "$f" ]; then echo '{"__load_error__":"inventory path must match [A-Za-z0-9_./-]{1,512} (no spaces, quotes or shell metacharacters)"}'; exit 0; fi
         if [ ! -r "$f" ]; then echo '{"__load_error__":"inventory file not readable"}'; exit 0; fi
         yq -o=json -I=0 '.' "$f" 2>/dev/null || echo '{"__load_error__":"inventory file is not valid YAML"}'
     next: { arcs: [ { step: validate } ] }
@@ -154,11 +174,16 @@ workflow:
           if s == "credential_alias" { return false; }
           for frag in ["passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key",
                        "accesskey", "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code",
-                       "lockcode", "credential", "otp_seed", "client_key"] {
+                       "lockcode", "credential", "otp_seed", "client_key",
+                       // Zigbee / Z-Wave / Thread / BLE key material
+                       "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode",
+                       "link_key", "linkkey"] {
             if s.contains(frag) { return true; }
           }
           for part in s.split("_") {
-            if ["pass", "pw", "pin", "pincode", "passwd"].contains(part) { return true; }
+            if ["pw", "pin", "pincode", "passwd"].contains(part) { return true; }
+            // run-together `*pass` tokens: pass, adminpass, wifipass, rootpass (but not bypass / compass)
+            if part.ends_with("pass") && part != "bypass" && part != "compass" { return true; }
           }
           false
         }
@@ -254,6 +279,25 @@ workflow:
           }
           errs
         }
+        // control characters (newline, tab, CR, NUL, DEL, ...) in any key or string value: rejected everywhere so they
+        // can never reach SQL comments, Mermaid labels, log lines or a shell; the path names the field, never the value
+        fn has_ctrl(s) { for c in s.chars() { if c < ' ' || c == '\x7f' { return true; } } false }
+        fn ctrl_scan(value, path) {
+          let errs = [];
+          let t = type_of(value);
+          if t == "map" {
+            for k in value.keys() {
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              if has_ctrl(k) { errs.push(["inventory", "key '" + sub + "' contains control characters"]); }
+              errs += ctrl_scan(value[k], sub);
+            }
+          } else if t == "array" {
+            for (v, i) in value { errs += ctrl_scan(v, path + "[" + i + "]"); }
+          } else if t == "string" && has_ctrl(value) {
+            errs.push(["inventory", "field '" + path + "' contains control characters (newline/tab/...); use single-line values"]);
+          }
+          errs
+        }
         // rhai passes arguments by value: helpers return [result, new_errors]
         fn entries(inv, name, required) {
           let v = inv[name];
@@ -303,6 +347,7 @@ workflow:
         } else if type_of(inv) != "map" {
           errs.push(["inventory", "top level must be a mapping"]);
         } else {
+          errs += ctrl_scan(inv, "");
           if inv.version != 1 { errs.push(["version", "must be 1"]); }
           // zones
           let r = entries(inv, "zones", true); let zents = r[0]; errs += r[1];
@@ -356,6 +401,7 @@ workflow:
             let l = "vlan_routes[" + pair[0] + "]";
             for end in ["from", "to"] { if !ROUTE_TARGETS.contains(r[end]) { errs.push([l, end + " " + show(r[end]) + " must be one of " + join(ROUTE_TARGETS, ", ")]); } }
             if r["from"] == r["to"] { errs.push([l, "from and to must differ"]); }
+            errs += scan(l, r, "", strict, []);
           }
           // credentials
           let creds = [];
@@ -487,6 +533,7 @@ workflow:
               if !bad { for t in bt.keys() { if !is_pos_num(bt[t]) { bad = true; } } }
               if bad { errs.push(["health_policy", "window_minutes_by_type must map device_type -> positive minutes"]); }
             }
+            errs += scan("health_policy", pol, "", strict, []);
           } else if type_of(pol) != "()" { errs.push(["health_policy", "must be a mapping"]); }
           // unknown sections: warned AND scanned (must not smuggle secrets / real network data into git)
           for key in inv.keys() {

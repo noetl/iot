@@ -3,8 +3,9 @@
 #
 #   noetl run playbooks/inventory/topology_check.yaml --runtime local --set inventory=config/devices.example.yaml
 #
-# Steps: `validate_inv` (kind: playbook -> inventory_validate.yaml) -> `topology` (rhai) -> `write_files` (shell:
-# writes <out_dir>/topology.json and <out_dir>/topology.mmd; out_dir defaults to .noetl/out, git-ignored).
+# Steps: `cwd`/`paths` (absolute out_dir) -> `validate_inv` (kind: playbook -> inventory_validate.yaml) -> `topology`
+# (rhai) -> `write_json` / `write_mmd` (kind: sink, no shell: <out_dir>/topology.json and <out_dir>/topology.mmd;
+# out_dir defaults to .noetl/out, git-ignored).
 # Result of `topology`: { ok, valid, edge_box, nodes, links, violations, warnings, alerts, blocking, mermaid, errors }
 #   - every device needs a path to the edge box (NO_PATH_TO_EDGE) and exactly one VLAN, own or inherited from its
 #     parent coordinator/IO module (NO_VLAN)
@@ -27,6 +28,23 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: cwd } ] }
+
+  - step: cwd
+    tool: { kind: shell, command: pwd }
+    next: { arcs: [ { step: paths } ] }
+
+  - step: paths
+    # kind: sink resolves relative paths against the playbook's directory, so out_dir (relative to where `noetl run`
+    # was started) is made absolute here. out_dir never reaches a shell; it is still limited to [A-Za-z0-9_./-].
+    tool:
+      kind: rhai
+      code: |
+        let d = workload.out_dir;
+        let ok = type_of(d) == "string" && d.len() > 0 && d.len() <= 512;
+        if ok { for c in d.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { ok = false; } } }
+        if !ok { throw "out_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        #{ out_dir: if d.starts_with("/") { d } else { cwd.result + "/" + d } }
     next: { arcs: [ { step: validate_inv } ] }
 
   - step: validate_inv
@@ -255,22 +273,22 @@ workflow:
            violations: viol, warnings: warns, alerts: alerts, blocking: false, mermaid: join(m, "\n") + "\n" }
     next:
       arcs:
-        - { step: write_files, when: "{{ workload.write_files == 'true' and topology.valid }}" }
+        - { step: write_json, when: "{{ workload.write_files == 'true' and topology.valid }}" }
         - { step: end, when: "{{ not (workload.write_files == 'true' and topology.valid) }}" }
 
-  - step: write_files
-    tool:
-      kind: shell
-      command: |
-        set -e
-        mkdir -p "{{ workload.out_dir }}"
-        cat > "{{ workload.out_dir }}/topology.mmd" <<'NOETL_MERMAID_EOF'
-        {{ topology.mermaid }}
-        NOETL_MERMAID_EOF
-        cat > "{{ workload.out_dir }}/topology.json" <<'NOETL_JSON_EOF'
-        {{ topology.data }}
-        NOETL_JSON_EOF
-        echo "wrote {{ workload.out_dir }}/topology.mmd and topology.json"
+  # Files are written with `kind: sink` (the runtime writes the result of the step that just completed, creating
+  # parent directories): the JSON / Mermaid text never goes through a shell command line (Linux caps a single
+  # argument at 128 KiB; a large inventory's topology exceeds it).
+  - step: write_json
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/topology.json" } }
+    next: { arcs: [ { step: mermaid_text } ] }
+
+  - step: mermaid_text
+    tool: { kind: rhai, code: "topology.mermaid" }
+    next: { arcs: [ { step: write_mmd } ] }
+
+  - step: write_mmd
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/topology.mmd" } }
     next: { arcs: [ { step: end } ] }
 
   - step: end

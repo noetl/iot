@@ -11,10 +11,12 @@
 #               `device_updated` events and iot.device_room_history rows (computed before the row is overwritten),
 #               devices missing from the file are DEACTIVATED, never deleted (owner decision 2026-12-10; their open
 #               room assignment, alerts and tasks are closed in the same transaction), declared links replaced,
-#               segmentation violations as events + open iot.alert rows (alert, do not block), one inventory_load
+#               segmentation violations as events + open iot.alert rows (alert, do not block); open segmentation
+#               alerts whose (node, code) is no longer violated are auto-resolved first; one inventory_load
 #               event. Literals are SQL-escaped; the correlation id must match ^[A-Za-z0-9_.:-]{1,128}$ (anything
 #               else is replaced by a derived id, never echoed).
-#   write_sql   shell: <out_dir>/inventory_load.sql (out_dir defaults to .noetl/out, git-ignored)
+#   sql_text +  rhai returns plan.sql, then kind: sink writes it to <out_dir>/inventory_load.sql (out_dir defaults to
+#   write_sql   .noetl/out, git-ignored). The SQL never goes through a shell command line (Linux 128 KiB/argument).
 #   reject      rhai: when invalid and fail_on_invalid == "true" (default), fails the run with the error list
 #   apply       kind: postgres (auth pg_iot) — ONLY when apply == "true"; never run in tests (no database here)
 #   notify      kind: http to Home Assistant — ONLY when apply == "true" and there are critical segmentation alerts
@@ -39,6 +41,22 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: cwd } ] }
+
+  - step: cwd
+    tool: { kind: shell, command: pwd }
+    next: { arcs: [ { step: paths } ] }
+
+  - step: paths
+    # absolute out_dir for kind: sink (which resolves relative paths against the playbook directory); never a shell arg
+    tool:
+      kind: rhai
+      code: |
+        let d = workload.out_dir;
+        let ok = type_of(d) == "string" && d.len() > 0 && d.len() <= 512;
+        if ok { for c in d.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { ok = false; } } }
+        if !ok { throw "out_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        #{ out_dir: if d.starts_with("/") { d } else { cwd.result + "/" + d } }
     next: { arcs: [ { step: topo } ] }
 
   - step: topo
@@ -175,6 +193,14 @@ workflow:
           let node = if type_of(x.node) == "string" { x.node } else { "network" };
           out.push(ev(node, "segmentation_violation", x.severity, c, #{ code: x.code, message: x.message, vlan: x.vlan }));
         }
+        // open segmentation alerts whose (node, code) is no longer violated are resolved before the current set is raised
+        let cur_pairs = [];
+        for a in topo.alerts { cur_pairs.push("(" + lit(a.device_id) + ", " + lit(a.code) + ")"); }
+        let still = if cur_pairs.len() == 0 { "TRUE" } else { "NOT ((device_id, COALESCE(details->>'code', '')) IN (VALUES " + join(cur_pairs, ", ") + "))" };
+        let stale = "kind = 'segmentation_violation' AND status <> 'resolved' AND " + still;
+        out.push("-- segmentation alerts whose violation is gone are resolved (current violations are re-raised below)");
+        out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_resolved', 'info', " + c + ", now(), jsonb_build_object('kind', kind, 'code', details->>'code', 'resolution', 'auto: segmentation violation no longer present')\nFROM iot.alert WHERE " + stale + ";");
+        out.push("UPDATE iot.alert SET status = 'resolved', resolved_at = now(), resolution = 'auto: segmentation violation no longer present'\nWHERE " + stale + ";");
         for a in topo.alerts {
           out.push("INSERT INTO iot.alert (device_id, kind, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + lit(a.device_id) + ", " + lit(a.kind) + ", 'critical', 'open', " + c + ", now(), " + lit(a.message) + ", " + jlit(#{ code: a.code }) + ")\nON CONFLICT (device_id, kind) WHERE status <> 'resolved' DO NOTHING;");
           out.push(ev(a.device_id, "alert_raised", "critical", c, #{ kind: a.kind, code: a.code, message: a.message }));
@@ -188,19 +214,17 @@ workflow:
            warnings: topo.warnings, sql: join(out, "\n") + "\n" }
     next:
       arcs:
-        - { step: write_sql, when: "{{ plan.ok and workload.write_files == 'true' }}" }
+        - { step: sql_text, when: "{{ plan.ok and workload.write_files == 'true' }}" }
         - { step: route, when: "{{ not (plan.ok and workload.write_files == 'true') }}" }
 
+  # The SQL is never put on a shell command line (Linux caps one argument at 128 KiB; ~60 devices already exceed it):
+  # `sql_text` returns it as the step result and `write_sql` (kind: sink) writes that result to the file verbatim.
+  - step: sql_text
+    tool: { kind: rhai, code: "plan.sql" }
+    next: { arcs: [ { step: write_sql } ] }
+
   - step: write_sql
-    tool:
-      kind: shell
-      command: |
-        set -e
-        mkdir -p "{{ workload.out_dir }}"
-        cat > "{{ workload.out_dir }}/inventory_load.sql" <<'NOETL_SQL_EOF'
-        {{ plan.sql }}
-        NOETL_SQL_EOF
-        echo "wrote {{ workload.out_dir }}/inventory_load.sql"
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/inventory_load.sql" } }
     next: { arcs: [ { step: route } ] }
 
   - step: route

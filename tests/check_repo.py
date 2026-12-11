@@ -148,15 +148,22 @@ def check_subscriptions() -> int:
 
 # --- secret / real-data scan -------------------------------------------------
 PLACEHOLDER = re.compile(r"^(<[^>]*>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
-# The key may carry a prefix/suffix (wifiPassword, wifi_password, wifi_passphrase, admin_passcode, apiKey).
+# The key may carry a prefix/suffix (wifiPassword, wifi_password, wifi_passphrase, admin_passcode, apiKey) or be a
+# run-together `*pass` (adminpass, wifipass, rootPass) or radio key material (network_key, encryption_key,
+# install_code, link_key). Same rule as playbooks/inventory/inventory_validate.yaml `is_secret_key`.
 SECRET_KV = re.compile(
-    r"""(?ix)\b([a-z0-9_-]*?(?:password|passwd|passphrase|passcode|pwd|secret|api[_-]?key|access[_-]?key|token|bearer)
+    r"""(?ix)\b([a-z0-9_-]*?(?:password|passwd|passphrase|passcode|pwd|secret|api[_-]?key|access[_-]?key|token|bearer
+    |pass|network[_-]?key|encryption[_-]?key|install[_-]?code|link[_-]?key)
     [a-z0-9_-]*)["']?\s*[:=]\s*["']?([^\s"',}]+)""")
-PASSWORD_KEY = re.compile(r"passw|passphrase|passcode|pwd", re.I)
+PASSWORD_KEY = re.compile(r"passw|passphrase|passcode|pwd|network_?key|encryption_?key|install_?code|link_?key", re.I)
+NOT_PASS = ("bypass", "compass")
 
 
 def is_password_key(key: str) -> bool:
-    return PASSWORD_KEY.search(key) is not None
+    if PASSWORD_KEY.search(key.replace("-", "_")):
+        return True
+    # tokens of the (already lower-cased) key: a token ending in "pass" is a password field, bypass/compass are not
+    return any(t.endswith("pass") and t not in NOT_PASS for t in re.split(r"[_\-]", key))
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
@@ -291,6 +298,26 @@ def check_no_python_package() -> None:
     for f in ("tests/playbooks/spec001_suite.yaml", "tests/run_local.sh"):
         if not (ROOT / f).is_file():
             errors.append(f"{f}: missing spec 001 test entry point")
+    check_shell_args()
+
+
+# A shell step's command is one argv entry of `bash -c` (Linux: max 128 KiB per argument). Step results that grow
+# with the inventory (SQL, JSON, Mermaid) must be written with `kind: sink`, never rendered into a shell command.
+BIG_IN_SHELL = re.compile(r"\{\{\s*[a-z_]+\.(sql|data|mermaid|result)\b")
+
+
+def check_shell_args() -> None:
+    for path in sorted((ROOT / "playbooks").rglob("*.yaml")):
+        doc = load_yaml(path)
+        if not isinstance(doc, dict):
+            continue
+        for step in doc.get("workflow") or []:
+            tool = step.get("tool") if isinstance(step, dict) else None
+            if isinstance(tool, dict) and tool.get("kind") == "shell":
+                m = BIG_IN_SHELL.search(str(tool.get("command") or ""))
+                if m:
+                    err(path, f"step {step.get('step')!r}: shell command renders step output `{m.group(0)}...`; "
+                              "write it with kind: sink instead (argv size limit)")
 
 
 def main() -> int:

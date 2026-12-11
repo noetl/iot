@@ -5,8 +5,9 @@
 #     --set inventory=tests/fixtures/inventory/valid_minimal.yaml --set events_dir=tests/fixtures/events \
 #     --set now=2026-12-09T04:15:00Z
 #
-# Steps: `topo` (kind: playbook -> topology_check.yaml, gives BFS paths) -> `load_events` (shell: yq folds the event
-# JSON files into one array) -> `evaluate` (rhai) -> `write_sql` (shell: <out_dir>/health_sweep.sql).
+# Steps: `cwd`/`paths` (path checks, absolute out_dir) -> `topo` (kind: playbook -> topology_check.yaml, gives BFS
+# paths) -> `load_events` (shell: yq folds the event JSON files into one array) -> `evaluate` (rhai) -> `sql_text` +
+# `write_sql` (kind: sink, no shell: <out_dir>/health_sweep.sql).
 # Statuses: online | degraded (battery < low_battery_pct -> replace_battery task) | offline (no heartbeat within the
 # window: 15 min safety-critical, 60 min others, owner decision 2026-12-10; per-type and per-device overrides) |
 # cloud-unreachable (only devices with a cloud_dependency: MRCOOL + lock vendor) | unreachable-via-parent (an
@@ -46,6 +47,37 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: cwd } ] }
+
+  - step: cwd
+    tool: { kind: shell, command: pwd }
+    next: { arcs: [ { step: paths } ] }
+
+  - step: paths
+    # Paths that reach the `load_events` shell (events_dir, event_files) and the sink target (out_dir, made absolute:
+    # kind: sink resolves relative paths against the playbook directory) are limited to [A-Za-z0-9_./-].
+    tool:
+      kind: rhai
+      code: |
+        fn safe_path(p) {
+          if type_of(p) != "string" || p.len() == 0 || p.len() > 512 || p.starts_with("-") { return false; }
+          for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
+          true
+        }
+        let d = workload.out_dir;
+        if !safe_path(d) { throw "out_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        let files = [];
+        if type_of(workload.event_files) == "string" && workload.event_files != "" {
+          for f in workload.event_files.split(",") {
+            if !safe_path(f) { throw "event_files entries must match [A-Za-z0-9_./-]{1,512}"; }
+            files.push(f);
+          }
+        }
+        let dir = workload.events_dir;
+        if files.len() == 0 && !safe_path(dir) { throw "events_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        let list = ""; for (f, i) in files { if i > 0 { list += " "; } list += f; }
+        #{ out_dir: if d.starts_with("/") { d } else { cwd.result + "/" + d }, event_files: list,
+           events_dir: if files.len() == 0 { dir } else { "" } }
     next: { arcs: [ { step: topo } ] }
 
   - step: topo
@@ -61,11 +93,12 @@ workflow:
     tool:
       kind: shell
       command: |
+        # paths were checked in `paths` (only [A-Za-z0-9_./-], space-separated list)
         files=()
-        if [ -n "{{ workload.event_files }}" ]; then
-          IFS=',' read -r -a files <<< "{{ workload.event_files }}"
+        if [ -n "{{ paths.event_files }}" ]; then
+          read -r -a files <<< "{{ paths.event_files }}"
         else
-          for f in "{{ workload.events_dir }}"/*.json; do [ -r "$f" ] && files+=("$f"); done
+          for f in "{{ paths.events_dir }}"/*.json; do [ -r "$f" ] && files+=("$f"); done
         fi
         if [ ${#files[@]} -eq 0 ]; then echo '[]'; exit 0; fi
         yq ea -p=json -o=json -I=0 '[.]' "${files[@]}"
@@ -305,19 +338,16 @@ workflow:
            summary: #{ counts: counts, critical: critical, severity: severity }, sql: join(sql, "\n") + "\n" }
     next:
       arcs:
-        - { step: write_sql, when: "{{ workload.write_files == 'true' and evaluate.valid }}" }
+        - { step: sql_text, when: "{{ workload.write_files == 'true' and evaluate.valid }}" }
         - { step: end, when: "{{ not (workload.write_files == 'true' and evaluate.valid) }}" }
 
+  # SQL file via kind: sink (writes the result of the step that just completed): never on a shell command line.
+  - step: sql_text
+    tool: { kind: rhai, code: "evaluate.sql" }
+    next: { arcs: [ { step: write_sql } ] }
+
   - step: write_sql
-    tool:
-      kind: shell
-      command: |
-        set -e
-        mkdir -p "{{ workload.out_dir }}"
-        cat > "{{ workload.out_dir }}/health_sweep.sql" <<'NOETL_SQL_EOF'
-        {{ evaluate.sql }}
-        NOETL_SQL_EOF
-        echo "wrote {{ workload.out_dir }}/health_sweep.sql"
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/health_sweep.sql" } }
     next: { arcs: [ { step: end } ] }
 
   - step: end
