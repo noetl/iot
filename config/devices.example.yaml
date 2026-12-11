@@ -1,6 +1,9 @@
 # DRAFT inventory template (spec 001). Copy to config/devices.yaml (git-ignored) and fill locally.
 # Placeholders only: never commit real IPs, MACs, serials, SSIDs or credentials.
-# IPs: use 192.0.2.x (RFC 5737) or 10.0.X.Y in examples. MACs: aa:bb:cc:xx:xx:xx.
+# IPs: use 192.0.2.x / 198.51.100.x / 203.0.113.x (RFC 5737) or 10.0.X.Y in examples. MACs: aa:bb:cc:xx:xx:xx.
+# Format: specs/001-device-inventory-topology/data-model.md. Validate locally:
+#   python3 -m iot.inventory validate config/devices.example.yaml          # placeholder-only (git) mode
+#   python3 -m iot.inventory validate config/devices.yaml --edge           # real config on the edge box
 version: 1
 zones:
   - { zone_id: main-house, name: Main house }
@@ -10,6 +13,7 @@ zones:
 rooms:
   - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
   - { room_id: room-2, zone_id: guest-wing, kind: guest_room }
+  - { room_id: guest-wing-hall, zone_id: guest-wing, kind: common }
   - { room_id: kitchen, zone_id: main-house, kind: common }
   - { room_id: common-room, zone_id: main-house, kind: common }
   - { room_id: utility, zone_id: utility, kind: utility }
@@ -19,7 +23,110 @@ vlans:
   - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
   - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
   - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+# Inter-VLAN allow-list enforced on gateway-fw (default deny). Guest may only reach the internet (FR-005).
+vlan_routes:
+  - { from: mgmt, to: iot }
+  - { from: mgmt, to: cameras }
+  - { from: iot, to: internet }        # DRAFT: vendor clouds (MRCOOL, lock) — only if the cloud path is used
+  - { from: guest, to: internet }
+# Credential aliases -> Google Secret Manager references. Never secret values (Constitution IV).
+credentials:
+  mrcool_api: "gsm://<GCP_PROJECT>/iot-mrcool-api"
+  lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"
+  frigate_api: "gsm://<GCP_PROJECT>/iot-frigate-api"
+# Optional vendor clouds (Constitution II: devices that depend on them become `cloud-unreachable` when offline).
+cloud_services:
+  - { service_id: mrcool-cloud, name: MRCOOL SmartHVAC cloud (DRAFT) }
+  - { service_id: lock-vendor-cloud, name: "<LOCK_VENDOR> cloud (DRAFT)" }
+# FR-007 heartbeat windows in minutes. [NEEDS CLARIFICATION: default window per device class; 15 min for
+# leak/propane is the proposal in the spec, 60 min default for everything else.]
+health_policy:
+  default_window_minutes: 60
+  safety_critical_window_minutes: 15
+  window_minutes_by_type: { water_leak: 15, propane_detector: 15 }
+  low_battery_pct: 20
 devices:
+  # --- network / edge infrastructure (devices too: FR-001 includes the edge box) ---------------------------
+  - device_id: edge-box
+    device_type: edge_box           # DRAFT: mini PC class on UPS; runs NATS, HA, Postgres, noetl worker
+    room_id: utility
+    protocol: ethernet
+    vlan: mgmt
+    trunk_vlans: [mgmt, iot, cameras]
+    ip: 192.0.2.2
+    mac: "aa:bb:cc:00:00:f0"
+    safety_critical: true           # hosts the HA-local safety automations
+  - device_id: gateway-fw
+    device_type: router             # DRAFT: router/firewall enforcing vlan_routes
+    room_id: utility
+    protocol: ethernet
+    vlan: mgmt
+    trunk_vlans: [mgmt, iot, cameras, guest]
+    ip: 192.0.2.1
+    mac: "aa:bb:cc:00:00:f1"
+    monitored: false                # no heartbeat source yet (010)
+    safety_critical: false
+  - device_id: core-switch
+    device_type: switch
+    room_id: utility
+    protocol: ethernet
+    vlan: mgmt
+    trunk_vlans: [mgmt, iot, cameras, guest]
+    ip: 192.0.2.3
+    mac: "aa:bb:cc:00:00:f2"
+    monitored: false
+    safety_critical: false
+  - device_id: poe-switch-cameras
+    device_type: switch
+    room_id: utility
+    protocol: ethernet
+    vlan: mgmt
+    trunk_vlans: [cameras]
+    ip: 192.0.2.4
+    mac: "aa:bb:cc:00:00:f3"
+    monitored: false
+    safety_critical: false
+  - device_id: ap-guest-wing
+    device_type: access_point
+    room_id: guest-wing-hall
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.5
+    mac: "aa:bb:cc:00:00:f4"
+    ssid_guest: "<GUEST_SSID>"
+    ssid_iot: "<IOT_SSID>"
+    safety_critical: false
+  - device_id: ap-main-house
+    device_type: access_point
+    room_id: common-room
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.6
+    mac: "aa:bb:cc:00:00:f5"
+    safety_critical: false
+  - device_id: zigbee-coordinator
+    device_type: zigbee_coordinator # DRAFT: USB dongle on the edge box (Zigbee2MQTT)
+    room_id: utility
+    protocol: usb
+    vlan: iot                       # logical segment for everything behind the coordinator
+    safety_critical: false
+  - device_id: zwave-controller
+    device_type: zwave_controller   # DRAFT: USB stick on the edge box (Z-Wave JS)
+    room_id: utility
+    protocol: usb
+    vlan: iot
+    safety_critical: false
+  - device_id: io-module-utility
+    device_type: io_module          # DRAFT: relay/input module bridging hard-wired detectors into HA
+    room_id: utility
+    protocol: ethernet
+    vlan: iot
+    ip: 192.0.2.41
+    mac: "aa:bb:cc:00:00:11"
+    safety_critical: true
+  # --- endpoints -------------------------------------------------------------------------------------------
   - device_id: hvac_room1_01
     device_type: hvac
     vendor: MRCOOL            # DRAFT: DIY mini-split, SmartHVAC Wi-Fi module
@@ -31,6 +138,8 @@ devices:
     mac: "aa:bb:cc:00:00:01"
     ha_entity_id: climate.room1_minisplit
     credential_alias: mrcool_api
+    cloud_dependency: mrcool-cloud  # DRAFT: only if the cloud path is used
+    install_date: "<INSTALL_DATE>"
     safety_critical: false
   - device_id: lock_room1_01
     device_type: lock
@@ -42,6 +151,8 @@ devices:
     mac: "aa:bb:cc:00:00:02"
     vendor_device_ref: "<LOCK_ROOM_DOOR_ID>"
     credential_alias: lock_api
+    cloud_dependency: lock-vendor-cloud
+    power: battery
     safety_critical: true
   - device_id: leak_kitchen_01
     device_type: water_leak
@@ -49,6 +160,7 @@ devices:
     protocol: zigbee
     ieee: "<ZIGBEE_IEEE_ADDR>"
     ha_entity_id: binary_sensor.leak_kitchen_sink
+    power: battery
     safety_critical: true
   - device_id: valve_water_main_01
     device_type: water_valve
@@ -73,12 +185,14 @@ devices:
     room_id: common-room
     protocol: zigbee         # PIR or mmWave
     ha_entity_id: binary_sensor.motion_common_room
+    power: battery
     safety_critical: false
   - device_id: window_room1_01
     device_type: window_contact
     room_id: room-1
     protocol: zigbee
     ha_entity_id: binary_sensor.window_room1
+    power: battery
     safety_critical: false
   - device_id: energy_main_01
     device_type: energy_monitor
@@ -101,8 +215,25 @@ devices:
     privacy_masks: ["<MASK_POLYGON_GUEST_WING_WINDOWS>"]
     retention_days: 30
     safety_critical: false
+# Links point from child to parent (towards the edge box). Trunks list `vlans`, access links a single `vlan`.
 network_links:
-  - { from: edge-box, to: core-switch, medium: ethernet }
-  - { from: core-switch, to: poe-switch-cameras, medium: ethernet, vlan: cameras }
-  - { from: core-switch, to: ap-guest-wing, medium: ethernet, vlans: [iot, guest] }
+  - { from: core-switch, to: edge-box, medium: ethernet, vlans: [mgmt, iot, cameras] }
+  - { from: gateway-fw, to: core-switch, medium: ethernet, vlans: [mgmt, iot, cameras, guest] }
+  - { from: poe-switch-cameras, to: core-switch, medium: ethernet, vlans: [mgmt, cameras] }
+  - { from: ap-guest-wing, to: core-switch, medium: poe, vlans: [mgmt, iot, guest] }
+  - { from: ap-main-house, to: core-switch, medium: poe, vlans: [mgmt, iot, guest] }
   - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: zwave-controller, to: edge-box, medium: usb }
+  - { from: io-module-utility, to: core-switch, medium: ethernet, vlan: iot }
+  - { from: hvac_room1_01, to: ap-guest-wing, medium: wifi, vlan: iot }
+  - { from: lock_room1_01, to: ap-guest-wing, medium: wifi, vlan: iot }
+  - { from: energy_main_01, to: ap-main-house, medium: wifi, vlan: iot }
+  - { from: cam_exterior_01, to: poe-switch-cameras, medium: poe, vlan: cameras }
+  - { from: leak_kitchen_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_common_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: window_room1_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: valve_water_main_01, to: zwave-controller, medium: zwave }
+  - { from: propane_utility_01, to: io-module-utility, medium: wired }
+  - { from: valve_propane_01, to: io-module-utility, medium: wired }
+  - { from: mrcool-cloud, to: gateway-fw, medium: wan }
+  - { from: lock-vendor-cloud, to: gateway-fw, medium: wan }

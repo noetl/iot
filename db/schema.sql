@@ -1,4 +1,4 @@
--- DRAFT — iot schema for the Mount Shasta Ranch control plane (Postgres 15+).
+-- DRAFT — iot schema for the Mount Shasta Ranch control plane (PostgreSQL 16; 15+ compatible).
 -- State lives here; the append-only event log is mirrored to EHDB (Constitution V).
 -- Guest data is minimal and purged after checkout (Constitution III, retention [NEEDS CLARIFICATION]).
 
@@ -32,17 +32,88 @@ CREATE TABLE IF NOT EXISTS iot.device (
   tags             text[] NOT NULL DEFAULT '{}',   -- e.g. ignition_risk, faces_guest_windows
   active          boolean NOT NULL DEFAULT true,
   last_seen_at     timestamptz,
-  last_state       jsonb NOT NULL DEFAULT '{}'::jsonb
+  last_state       jsonb NOT NULL DEFAULT '{}'::jsonb,
+  -- spec 001 (FR-001/FR-004/FR-006); written by playbooks/inventory/inventory_load.yaml
+  trunk_vlans      text[] NOT NULL DEFAULT '{}',   -- tagged VLANs carried (switches, APs, edge box)
+  install_date     date,
+  cloud_dependency text,                -- vendor cloud service id; health becomes cloud-unreachable without it
+  monitored        boolean NOT NULL DEFAULT true,  -- false: no heartbeat source yet (health = unmonitored)
+  heartbeat_window_minutes integer CHECK (heartbeat_window_minutes > 0),  -- per-device override (FR-007)
+  power_source     text CHECK (power_source IN ('battery','mains','poe','usb')),
+  attributes       jsonb NOT NULL DEFAULT '{}'::jsonb  -- vendor-specific, non-secret fields from the inventory
 );
 
 CREATE TABLE IF NOT EXISTS iot.network_link (
   link_id     bigserial PRIMARY KEY,
-  from_node   text NOT NULL,
-  to_node     text NOT NULL,
-  medium      text NOT NULL,            -- ethernet, wifi, zigbee, zwave, usb, poe
-  vlan        text,
+  from_node   text NOT NULL,            -- child (device id or cloud service id)
+  to_node     text NOT NULL,            -- parent, towards the edge box
+  medium      text NOT NULL,            -- ethernet, poe, wifi, zigbee, zwave, usb, wired, wan
+  vlan        text,                     -- access VLAN
+  vlans       text[] NOT NULL DEFAULT '{}',  -- tagged VLANs on a trunk
+  source      text NOT NULL DEFAULT 'inventory' CHECK (source IN ('inventory','discovered')),
   observed_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS network_link_source_idx ON iot.network_link (source);
+
+-- Spec 001 FR-003: room assignment history (one open row per device: valid_to IS NULL).
+CREATE TABLE IF NOT EXISTS iot.device_room_history (
+  history_id     bigserial PRIMARY KEY,
+  device_id      text NOT NULL REFERENCES iot.device(device_id),
+  room_id        text NOT NULL REFERENCES iot.room(room_id),
+  valid_from     timestamptz NOT NULL DEFAULT now(),
+  valid_to       timestamptz,
+  correlation_id text NOT NULL,
+  CHECK (valid_to IS NULL OR valid_to >= valid_from)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS device_room_history_open_uniq
+  ON iot.device_room_history (device_id) WHERE valid_to IS NULL;
+
+-- Spec 001 FR-006: current health per device (transitions are iot.event rows, kind = 'health_transition').
+CREATE TABLE IF NOT EXISTS iot.device_health (
+  device_id      text PRIMARY KEY REFERENCES iot.device(device_id),
+  status         text NOT NULL CHECK (status IN ('online','degraded','offline','cloud-unreachable',
+                                                 'unreachable-via-parent','unmonitored')),
+  since          timestamptz NOT NULL,  -- when the current status began
+  reasons        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  via_device_id  text,                  -- offline upstream node for 'unreachable-via-parent'
+  battery_pct    double precision,
+  last_seen_at   timestamptz,
+  evaluated_at   timestamptz NOT NULL,
+  correlation_id text NOT NULL
+);
+
+-- Spec 001 FR-007 / spec 010: staff alerts with acknowledgement and auto-resolve. One open alert per device+kind.
+CREATE TABLE IF NOT EXISTS iot.alert (
+  alert_id        bigserial PRIMARY KEY,
+  device_id       text NOT NULL,
+  kind            text NOT NULL,        -- device_offline, ...
+  severity        text NOT NULL CHECK (severity IN ('info','warning','critical')),
+  status          text NOT NULL DEFAULT 'open' CHECK (status IN ('open','acknowledged','resolved')),
+  correlation_id  text NOT NULL,
+  opened_at       timestamptz NOT NULL DEFAULT now(),
+  acknowledged_by text,                 -- staff handle, not guest PII
+  acknowledged_at timestamptz,
+  resolved_at     timestamptz,
+  resolution      text,                 -- e.g. 'auto: heartbeat received'
+  message         text NOT NULL,
+  details         jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS alert_open_uniq ON iot.alert (device_id, kind) WHERE status <> 'resolved';
+
+-- Spec 001 US3-AS2: maintenance tasks (e.g. replace battery). One open task per device+kind.
+CREATE TABLE IF NOT EXISTS iot.maintenance_task (
+  task_id        bigserial PRIMARY KEY,
+  device_id      text NOT NULL,
+  kind           text NOT NULL,         -- replace_battery, ...
+  status         text NOT NULL DEFAULT 'open' CHECK (status IN ('open','done','auto_closed','cancelled')),
+  correlation_id text NOT NULL,
+  opened_at      timestamptz NOT NULL DEFAULT now(),
+  closed_at      timestamptz,
+  resolution     text,
+  details        jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS maintenance_task_open_uniq ON iot.maintenance_task (device_id, kind)
+  WHERE status = 'open';
 
 CREATE TABLE IF NOT EXISTS iot.reading (
   device_id   text NOT NULL REFERENCES iot.device(device_id),

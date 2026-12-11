@@ -40,7 +40,10 @@ workflow:
             severity = "critical"
         if kind == "propane" and float(payload.get("ppm", 0) or 0) >= float(payload.get("alarm_ppm", 1000) or 1000):
             severity = "critical"
+        # A watchdog "heartbeat missing" report is not a sign of life: it must not refresh last_seen_at (spec 001).
+        missing = kind == "heartbeat" and str(payload.get("status", "")).lower() == "missing"
         result = {
+            "seen": not missing,
             "valid": kind in allowed and bool(input_data.get("device_id")),
             "device_id": input_data.get("device_id"),
             "kind": kind,
@@ -65,9 +68,9 @@ workflow:
         VALUES ('{{ normalize.device_id }}', '{{ normalize.kind }}', '{{ normalize.severity }}',
                 '{{ normalize.correlation_id }}', '{{ normalize.ts }}', '{{ normalize.payload | tojson }}'::jsonb);
         UPDATE iot.device
-           SET last_seen_at = '{{ normalize.ts }}',
-               last_state   = '{{ normalize.payload | tojson }}'::jsonb
-         WHERE device_id = '{{ normalize.device_id }}';
+           SET last_seen_at = GREATEST(last_seen_at, '{{ normalize.ts }}'::timestamptz),
+               last_state   = last_state || '{{ normalize.payload | tojson }}'::jsonb
+         WHERE device_id = '{{ normalize.device_id }}' AND {{ 'TRUE' if normalize.seen else 'FALSE' }};
     next:
       spec: { mode: exclusive }
       arcs:

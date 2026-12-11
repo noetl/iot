@@ -1,69 +1,128 @@
 # DRAFT — not yet executed against real devices
-# Periodic device health sweep (specs 001, 010): find devices with missing heartbeats or low battery,
-# record health events and alert staff. Safety devices use a tighter threshold.
+# Periodic device health sweep (specs 001 US3, 010): classify every active device as online / degraded / offline /
+# cloud-unreachable / unreachable-via-parent / unmonitored with iot.inventory.health, record health transitions,
+# raise alerts for silent devices (critical for safety-critical ones, FR-007), open "replace battery" tasks and
+# auto-resolve alerts when heartbeats return (FR-006/FR-008). Children of an offline coordinator are reported on the
+# coordinator's alert, not individually. Read/notify only: this playbook never actuates valves, locks or HVAC.
+# DRAFT / [NEEDS CLARIFICATION]: schedule every 5 min so detection stays within window + 5 min (SC-002) — confirm
+# the NoETL scheduling mechanism; heartbeat windows per device class (FR-007, proposed 15 min leak/propane);
+# `unreachable_clouds` should come from the 010 WAN/cloud probe; repo_root as in inventory_load.yaml.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: device_health_sweep
   path: iot/inventory/device_health_sweep
-  description: Detect stale/low-battery devices and raise health alerts.
+  description: Classify device health, record transitions, raise/auto-resolve alerts and battery tasks.
 workload:
   pg_auth: pg_iot
+  repo_root: "<IOT_REPO_CHECKOUT_PATH>"
   ha_url: "http://10.0.X.Y:8123"
   notify_service: "notify.<STAFF_NOTIFY_GROUP>"
-  stale_minutes_default: 60
-  stale_minutes_safety: 15
-  low_battery_pct: 20
+  correlation_id: ""
+  unreachable_clouds: []
+  policy:                               # [NEEDS CLARIFICATION] FR-007 windows (minutes)
+    default_window_minutes: 60
+    safety_critical_window_minutes: 15
+    window_minutes_by_type: { water_leak: 15, propane_detector: 15 }
+    low_battery_pct: 20
 workflow:
   - step: start
     tool: { kind: noop }
     next:
-      - step: read_rows
+      - step: read_state
 
-  - step: read_rows
+  - step: read_state
+    # One row of JSON aggregates: devices (with heartbeat/battery from last_state), links, last health, open
+    # alerts and open tasks. Shape documented in specs/001-device-inventory-topology/data-model.md.
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"
       command: |
-        SELECT device_id, device_type, safety_critical, last_seen_at,
-               (last_state->>'battery')::int AS battery
-          FROM iot.device
-         WHERE active
-           AND ( last_seen_at IS NULL
-              OR last_seen_at < now() - make_interval(mins =>
-                   CASE WHEN safety_critical THEN {{ workload.stale_minutes_safety }}
-                        ELSE {{ workload.stale_minutes_default }} END)
-              OR (last_state->>'battery')::int < {{ workload.low_battery_pct }} );
+        SELECT now() AS now,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                     'device_id', d.device_id, 'device_type', d.device_type, 'room_id', d.room_id,
+                     'vlan', d.vlan, 'safety_critical', d.safety_critical, 'monitored', d.monitored,
+                     'heartbeat_window_minutes', d.heartbeat_window_minutes,
+                     'cloud_dependency', d.cloud_dependency, 'last_seen_at', d.last_seen_at,
+                     'battery_pct', COALESCE(d.last_state->>'battery_pct', d.last_state->>'battery'),
+                     'cloud_reachable', d.last_state->'cloud_reachable') ORDER BY d.device_id)
+                    FROM iot.device d WHERE d.active), '[]'::jsonb) AS devices,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('from_node', l.from_node, 'to_node', l.to_node,
+                     'medium', l.medium, 'vlan', l.vlan) ORDER BY l.link_id)
+                    FROM iot.network_link l), '[]'::jsonb) AS links,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('device_id', h.device_id, 'status', h.status))
+                    FROM iot.device_health h), '[]'::jsonb) AS health,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('device_id', a.device_id, 'kind', a.kind))
+                    FROM iot.alert a WHERE a.status <> 'resolved'), '[]'::jsonb) AS open_alerts,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('device_id', t.device_id, 'kind', t.kind))
+                    FROM iot.maintenance_task t WHERE t.status = 'open'), '[]'::jsonb) AS open_tasks;
     next:
-      - step: summarize
+      - step: evaluate
 
-  - step: summarize
+  - step: evaluate
     tool:
       kind: python
-      input: { rows: "{{ read_rows.rows | default([]) }}" }
+      input:
+        repo_root: "{{ workload.repo_root }}"
+        state: "{{ read_state.rows | default([]) }}"   # DRAFT: confirm how postgres step results are referenced
+        now: ""
+        correlation_id: "{{ workload.correlation_id }}"
+        policy: "{{ workload.policy }}"
+        unreachable_clouds: "{{ workload.unreachable_clouds }}"
       code: |
-        rows = input_data.get("rows") or []
-        critical = [r["device_id"] for r in rows if r.get("safety_critical")]
-        result = {"count": len(rows), "critical": critical,
-                  "severity": "critical" if critical else ("warning" if rows else "ok"),
-                  "device_ids": [r["device_id"] for r in rows]}
+        import json
+        import sys
+        from datetime import datetime, timezone
+
+        root = input_data.get("repo_root") or "."
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from iot.inventory import HealthPolicy, health_sweep_sql, sweep_from_db_state
+
+        state = input_data.get("state") or {}
+        if isinstance(state, str):
+            state = json.loads(state)
+        if isinstance(state, list):
+            state = state[0] if state else {}
+        for key in ("devices", "links", "health", "open_alerts", "open_tasks"):
+            if isinstance(state.get(key), str):
+                state[key] = json.loads(state[key])
+        now = input_data.get("now") or state.get("now") or datetime.now(timezone.utc).isoformat()
+        policy = input_data.get("policy") or None
+        if isinstance(policy, str):
+            policy = json.loads(policy)
+        clouds = input_data.get("unreachable_clouds") or []
+        if isinstance(clouds, str):
+            clouds = json.loads(clouds)
+        res = sweep_from_db_state(state, now, policy=HealthPolicy.from_mapping(policy), unreachable_clouds=clouds,
+                                  correlation_id=input_data.get("correlation_id") or None)
+        alerts = res["alerts_raise"]
+        result = {
+            "sql": health_sweep_sql(res),
+            "correlation_id": res["correlation_id"],
+            "severity": res["summary"]["severity"],
+            "counts": res["summary"]["counts"],
+            "alert_count": len(alerts),
+            "resolved_count": len(res["alerts_resolve"]),
+            "task_count": len(res["tasks_open"]),
+            "critical": [a["device_id"] for a in alerts if a["severity"] == "critical"],
+            "message": "; ".join(a["message"] for a in alerts) or "no new alerts",
+        }
+    next:
+      - step: record
+
+  - step: record
+    # One transaction generated by iot.inventory.sql.health_sweep_sql (idempotent alert/task inserts).
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: "{{ evaluate.sql }}"
     next:
       spec: { mode: exclusive }
       arcs:
-        - step: record
-          when: "{{ summarize.count > 0 }}"
+        - step: notify
+          when: "{{ evaluate.alert_count > 0 }}"
         - step: end
-
-  - step: record
-    tool:
-      kind: postgres
-      auth: "{{ workload.pg_auth }}"
-      command: |
-        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        SELECT unnest(ARRAY{{ summarize.device_ids | tojson | replace('"', "'") }}::text[]),
-               'health', '{{ summarize.severity }}', gen_random_uuid()::text, now(), '{}'::jsonb;
-    next:
-      - step: notify
 
   - step: notify
     tool:
@@ -72,8 +131,8 @@ workflow:
       url: "{{ workload.ha_url }}/api/services/{{ workload.notify_service | replace('.', '/') }}"
       auth: ha_token
       body:
-        title: "Device health: {{ summarize.count }} device(s) need attention"
-        message: "Safety-critical: {{ summarize.critical | join(', ') }}"
+        title: "Device health ({{ evaluate.severity }}): {{ evaluate.alert_count }} new alert(s)"
+        message: "{{ evaluate.message }}. Safety-critical: {{ evaluate.critical | join(', ') }}. ref={{ evaluate.correlation_id }}"
     next:
       - step: end
 

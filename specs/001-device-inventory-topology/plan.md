@@ -65,25 +65,39 @@ flowchart LR
 specs/001-device-inventory-topology/
 ├── spec.md
 ├── plan.md
-├── research.md        # TODO: HA registry export, auto-discovery options
-├── data-model.md      # TODO
-└── tasks.md           # TODO (/speckit-tasks)
+├── research.md        # TODO: HA registry export, auto-discovery options (tasks.md T017, T025)
+├── data-model.md      # inventory format, topology/health rules, tables
+└── tasks.md           # test-first task list
 ```
 
 ### Source Code (repository root)
 
 ```text
 config/devices.example.yaml           # inventory template (placeholders)
-db/schema.sql                         # iot.device, room, zone, network_link, event
+db/schema.sql                         # iot.device, room, zone, network_link, event, device_room_history,
+                                      # device_health, alert, maintenance_task
+iot/inventory/                        # pure-Python core (stdlib + PyYAML, Python 3.11+)
+├── rules.py                          #   vocabulary, placeholder & secret rules
+├── validate.py                       #   FR-002 validation (all-or-nothing)
+├── topology.py                       #   FR-004/005/009 graph, segmentation, Mermaid
+├── health.py                         #   FR-006/007 health classification, alerts, tasks
+├── sql.py                            #   FR-003/008 transactional upsert + sweep SQL
+└── cli.py / __main__.py              #   python3 -m iot.inventory {validate,topology,sql,health}
 playbooks/ingest/device_event_ingest.yaml
+playbooks/inventory/inventory_load.yaml
 playbooks/inventory/device_health_sweep.yaml
 subscriptions/iot_events.yaml
-tests/check_repo.py
+tests/check_repo.py                   # also validates config/devices.example.yaml
+tests/unit/                           # unittest suite (no DB/network)
 tests/acceptance/001-device-inventory-topology.md
-tests/fixtures/events/sensor_heartbeat_missing.json
+tests/fixtures/inventory/*.yaml, tests/fixtures/events/*.json
 ```
 
-**Structure Decision**: No application code; inventory is YAML + SQL + playbooks. An inventory-load playbook (`playbooks/inventory/inventory_load.yaml`) is to be added in tasks.
+**Structure Decision**: Inventory stays YAML + SQL + playbooks, with the decision logic (validation, topology,
+health, SQL generation) in a small pure-Python package `iot/inventory/` so it is unit-testable without NoETL, a
+database or devices. Playbook `python` steps import it from the repo checkout on the edge box (`repo_root`,
+DRAFT — alternatively vendor it into the worker image). No DB driver: the package emits SQL scripts that NoETL
+`postgres` steps execute in one transaction.
 
 ## Complexity Tracking
 

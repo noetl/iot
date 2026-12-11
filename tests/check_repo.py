@@ -4,7 +4,8 @@
 - playbooks/**/*.yaml: apiVersion/kind/metadata.name, workflow with `start`, every `next` target exists,
   known tool kinds, DRAFT header.
 - subscriptions/**/*.yaml: apiVersion/kind/metadata.name, spec.stream/consumer, dispatch.playbook exists.
-- config/*.yaml: parses.
+- config/*.yaml: parses; config/devices.example.yaml passes the spec 001 inventory validator (placeholder-only
+  mode) and has no topology/segmentation violations (iot/inventory, stdlib + PyYAML).
 - All text files: no secret-looking strings, real private IPs, real MACs, rtsp:// with credentials.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
@@ -141,7 +142,7 @@ TOKEN_SHAPES = re.compile(
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 RTSP_CRED = re.compile(r"rtsps?://[^/\s:@]+:[^/\s@]+@", re.I)
-DOC_NET = ipaddress.ip_network("192.0.2.0/24")
+DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))  # RFC 5737
 
 
 def scan_secrets() -> int:
@@ -175,10 +176,10 @@ def scan_secrets() -> int:
                     ip = ipaddress.ip_address(m.group(1))
                 except ValueError:
                     continue  # version strings etc.
-                if ip in DOC_NET or ip.is_loopback or ip.is_unspecified:
+                if any(ip in net for net in DOC_NETS) or ip.is_loopback or ip.is_unspecified:
                     continue
                 if ip.is_private or ip.is_global:
-                    err(path, f"{where}: real-looking IP {ip} (use 192.0.2.x or 10.0.X.Y)")
+                    err(path, f"{where}: real-looking IP {ip} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)")
             for m in MAC.finditer(line):
                 if not m.group(1).lower().replace("-", ":").startswith("aa:bb:cc"):
                     err(path, f"{where}: MAC {m.group(1)} must use aa:bb:cc:.. placeholder prefix")
@@ -228,16 +229,40 @@ def check_acceptance(spec_names: set[str]) -> int:
     return len(files)
 
 
+# --- spec 001 inventory -----------------------------------------------------------------------------------
+def check_inventory_example() -> int:
+    path = ROOT / "config" / "devices.example.yaml"
+    if not path.is_file():
+        err(path, "missing inventory template")
+        return 0
+    sys.path.insert(0, str(ROOT))
+    try:
+        from iot.inventory import build_topology, validate_inventory
+    except ImportError as e:  # pragma: no cover
+        err(path, f"cannot import iot.inventory: {e}")
+        return 0
+    inv = load_yaml(path)
+    result = validate_inventory(inv, placeholder_only=True)
+    for issue in result.errors:
+        err(path, f"inventory: {issue}")
+    if result.ok:
+        topo = build_topology(inv)
+        for v in topo["violations"]:
+            err(path, f"topology: {v['code']} {v['node'] or '-'}: {v['message']}")
+    return len((inv or {}).get("devices") or []) if isinstance(inv, dict) else 0
+
+
 def main() -> int:
     n_pb = check_playbooks()
     n_sub = check_subscriptions()
     for cfg in sorted((ROOT / "config").glob("*.yaml")):
         load_yaml(cfg)
+    n_dev = check_inventory_example()
     n_txt = scan_secrets()
     specs = check_specs()
     n_acc = check_acceptance(specs)
     print(f"checked: {n_pb} playbooks, {n_sub} subscriptions, {len(specs)} specs, {n_acc} acceptance files, "
-          f"{n_txt} text files scanned")
+          f"{n_dev} example devices, {n_txt} text files scanned")
     if errors:
         print(f"FAIL: {len(errors)} problem(s)")
         for e in errors:

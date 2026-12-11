@@ -46,19 +46,33 @@ Details: [docs/architecture.md](docs/architecture.md). Principles: [constitution
 | `subscriptions/` | `noetl subscribe` specs (NATS → playbooks) |
 | `config/` | `devices.example.yaml` inventory template, credential alias table (no values) |
 | `db/schema.sql` | DRAFT Postgres schema `iot` |
+| `iot/` | pure-Python helpers used by playbooks (`iot/inventory/`: spec 001 validation, topology, health, SQL) |
 | `docs/` | architecture |
-| `tests/` | strategy, acceptance tables, event fixtures, `check_repo.py` |
+| `tests/` | strategy, acceptance tables, fixtures, `check_repo.py`, `unit/` (stdlib `unittest`) |
 
 ## Quick start (spec-kit)
 
 ```bash
 python3 -m pip install pyyaml && python3 tests/check_repo.py   # must print OK
+python3 -m unittest discover -s tests -p 'test_*.py'          # unit tests (no DB/network)
 # In Claude Code:
 /speckit-specify <feature description>   # new specs/NNN-name/spec.md
 /speckit-clarify → /speckit-plan → /speckit-tasks → /speckit-analyze → /speckit-implement
 # Run a playbook locally against a fixture (DRAFT):
 noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payload='{"water_leak": true}'
 ```
+
+### Device inventory & topology (spec 001)
+
+```bash
+python3 -m iot.inventory validate config/devices.example.yaml            # FR-002 validation + segmentation
+python3 -m iot.inventory topology config/devices.example.yaml            # Mermaid (or --format json)
+python3 -m iot.inventory sql config/devices.example.yaml                 # transactional upsert SQL (not executed)
+python3 -m iot.inventory health config/devices.example.yaml --observations obs.json --now 2026-12-09T04:00:00Z
+```
+
+The real inventory (`config/devices.yaml`) stays on the edge box and is validated with `--edge`. Format:
+[data-model.md](specs/001-device-inventory-topology/data-model.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 

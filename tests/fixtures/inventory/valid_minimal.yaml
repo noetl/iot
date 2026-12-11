@@ -1,0 +1,50 @@
+# Test fixture (spec 001, TC-001-01/04): smallest valid inventory. Placeholders only.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: room-2, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: mgmt, to: iot }
+  - { from: guest, to: internet }
+credentials:
+  lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"
+cloud_services:
+  - { service_id: lock-vendor-cloud, name: Lock vendor cloud }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, mac: "aa:bb:cc:00:01:01", safety_critical: true }
+  - { device_id: ap-1, device_type: access_point, room_id: kitchen, protocol: ethernet, vlan: mgmt,
+      trunk_vlans: [iot, guest], ip: 192.0.2.5, mac: "aa:bb:cc:00:01:02", safety_critical: false }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - device_id: lock_room1_01
+    device_type: lock
+    room_id: room-1
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.34
+    mac: "aa:bb:cc:00:01:03"
+    credential_alias: lock_api
+    cloud_dependency: lock-vendor-cloud
+    safety_critical: true
+  - { device_id: leak_kitchen_01, device_type: water_leak, room_id: kitchen, protocol: zigbee,
+      power: battery, safety_critical: true }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: zigbee,
+      power: battery, safety_critical: false }
+network_links:
+  - { from: ap-1, to: edge-box, medium: ethernet, vlans: [mgmt, iot] }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: lock_room1_01, to: ap-1, medium: wifi, vlan: iot }
+  - { from: leak_kitchen_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_kitchen_01, to: zigbee-coordinator, medium: zigbee }

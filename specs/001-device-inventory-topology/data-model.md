@@ -1,0 +1,121 @@
+# Data Model: Device Inventory & Network Topology (spec 001)
+
+**Status**: Draft · **Code**: `iot/inventory/` · **Schema**: `db/schema.sql` · **Template**: `config/devices.example.yaml`
+
+## 1. Inventory file (YAML, `version: 1`)
+
+The inventory is the authoritative asset register. In git only `config/devices.example.yaml` (placeholders); the
+real `config/devices.yaml` lives on the edge box (git-ignored) and is validated with `--edge` / `placeholder_only:
+false`.
+
+| Section | Shape | Rules (validator: `iot/inventory/validate.py`) |
+|---------|-------|-----------------------------------------------|
+| `zones` | `[{zone_id, name}]` | unique `zone_id` (`[a-z0-9][a-z0-9_-]*`) |
+| `rooms` | `[{room_id, zone_id, kind}]` | unique; `zone_id` declared; `kind` ∈ guest_room, common, utility, exterior, staff |
+| `vlans` | `[{name, vlan_id, subnet, isolated?}]` | `name` ∈ mgmt, iot, cameras, guest (all four expected); unique `vlan_id` 1..4094; subnet RFC 5737 in git |
+| `vlan_routes` | `[{from, to}]` | inter-VLAN **allow-list** (default deny) over VLAN names + `internet` |
+| `credentials` | `{alias: gsm-ref}` | alias `[a-z][a-z0-9_]*`; value `gsm://<GCP_PROJECT>/<secret>` (git) or `gsm://<project>/<secret>` (edge) — never a secret value |
+| `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices |
+| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct}` | positive numbers; FR-007 [NEEDS CLARIFICATION] |
+| `devices` | see below | exactly one `device_type: edge_box` |
+| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links |
+
+### Device entry
+
+| Field | Required | Notes |
+|-------|----------|-------|
+| `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
+| `device_type` | yes | e.g. edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera |
+| `room_id` | yes | declared room; zone is derived from the room. Cameras/microphones never in a `guest_room` (Constitution III) |
+| `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
+| `safety_critical` | yes | boolean (safety class) |
+| `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
+| `trunk_vlans` | no | tagged VLANs carried by switches/APs/edge box/firewall |
+| `ip`, `mac` | no | git: RFC 5737 / `10.0.X.Y` / `<PLACEHOLDER>` IPs and `aa:bb:cc:..` / `<PLACEHOLDER>` MACs; MACs unique (case-insensitive) |
+| `credential_alias` | no | key of `credentials` or a `gsm://` reference |
+| `cloud_dependency` | no | `cloud_services` id → health `cloud-unreachable` when that cloud is down |
+| `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
+| `heartbeat_window_minutes` | no | per-device override of the policy |
+| `power` | no | battery, mains, poe, usb |
+| `install_date` | no | `YYYY-MM-DD` or `<PLACEHOLDER>` |
+| anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
+
+Secrets: any field named like password/secret/token/api_key/psk/lock_code/pin with a value is rejected; token-shaped
+values and URLs with embedded credentials are rejected in both modes. Error messages name the entry and field, never
+the value.
+
+## 2. Topology (`iot/inventory/topology.py`)
+
+- Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, traversed undirected.
+- BFS from the edge box over devices only → `parent`, `hops`, `path` (device … edge-box). Cloud nodes are never on a
+  LAN path.
+- Effective VLAN: own `vlan`, else inherited from the BFS parent (`vlan_inherited: true`).
+- Violations (fail the topology, logged as `segmentation_violation` events on load):
+
+| Code | Severity | Condition |
+|------|----------|-----------|
+| `NO_PATH_TO_EDGE` | warning | device not connected to the edge box |
+| `NO_VLAN` | warning | no own or inherited VLAN |
+| `SAFETY_CRITICAL_ON_GUEST_VLAN` | critical | `safety_critical` device on guest (FR-005) |
+| `CAMERA_ON_GUEST_VLAN` | critical | camera/doorbell camera/microphone on guest (FR-005) |
+| `GUEST_BRIDGED` | critical | non-switching device attached to guest **and** mgmt/iot/cameras |
+| `GUEST_NOT_ISOLATED` | critical | guest VLAN lacks `isolated: true` |
+| `GUEST_REACHES_VLAN` | critical | `vlan_routes` let guest reach mgmt/iot/cameras (transitively; message shows the chain) |
+
+- Warnings: `LINK_VLAN_MISMATCH` (uplink does not carry the device's VLAN), `CAMERA_NOT_ON_CAMERAS_VLAN`.
+- Output: JSON-serialisable dict (`edge_box`, `vlans`, `nodes`, `links`, `violations`, `warnings`, `ok`) and a
+  Mermaid flowchart (`render_mermaid`, optional health overlay) for the dashboard (FR-009, spec 014).
+
+## 3. Health (`iot/inventory/health.py`)
+
+| Status | Rule (in precedence order) |
+|--------|----------------------------|
+| `online` | the edge box itself (it runs the sweep) |
+| `unmonitored` | `monitored: false` |
+| `cloud-unreachable` | `cloud_dependency` in `unreachable_clouds` or last state `cloud_reachable: false` |
+| `unreachable-via-parent` | an ancestor on the path to the edge box is offline (`via` = nearest offline ancestor) |
+| `offline` | never seen, or `now - last_seen_at > window` |
+| `degraded` | battery < `low_battery_pct` (default 20) → `replace_battery` task |
+| `online` | otherwise (heartbeat within window, battery OK or unknown) |
+
+Window = device `heartbeat_window_minutes` → `window_minutes_by_type` (default water_leak/propane_detector 15) →
+`safety_critical_window_minutes` (15) → `default_window_minutes` (60). [NEEDS CLARIFICATION: FR-007.]
+
+Alerts: `device_offline` raised once per open alert (critical if the device or any device behind it is
+safety-critical, else warning; children behind an offline parent get no alert of their own — the parent's alert
+lists them). Auto-resolved when the device is `online`/`degraded` again. Battery tasks open once and auto-close
+when battery ≥ threshold. Correlation id per device per sweep: `<sweep-id>:<device_id>` links transition event,
+alert and notification (FR-008, Constitution V).
+
+Observations: `{device_id: {last_seen_at, battery_pct, cloud_reachable}}`, built from `iot.device.last_seen_at` /
+`last_state` (sweep playbook) or from events (`observations_from_events`). A heartbeat with `payload.status:
+missing` is a watchdog report and does not count as seen.
+
+## 4. Tables (`db/schema.sql`, schema `iot`)
+
+| Table | Purpose | Key / idempotency |
+|-------|---------|-------------------|
+| `zone`, `room` | rooms & zones (FR-003) | PK upsert |
+| `device` | asset register (+ `trunk_vlans`, `install_date`, `cloud_dependency`, `monitored`, `heartbeat_window_minutes`, `power_source`, `attributes`) | upsert by `device_id`; missing devices → `active = false` |
+| `device_room_history` | room assignments over time (edge case: device moved) | one open row per device (partial unique index) |
+| `network_link` | declared (`source = 'inventory'`) and later discovered links with `vlan`/`vlans` | declared set replaced per load |
+| `device_health` | current status, since, reasons, via, battery, last seen | PK upsert; `since` kept while status unchanged |
+| `alert` | staff alerts with ack/resolve | partial unique `(device_id, kind) WHERE status <> 'resolved'` |
+| `maintenance_task` | e.g. replace battery | partial unique `(device_id, kind) WHERE status = 'open'` |
+| `event` | append-only log (mirrored to EHDB) | — |
+
+Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `device_added`, `device_updated`,
+`room_change`, `device_deactivated`, `segmentation_violation`, `health_transition`, `alert_raised`,
+`alert_resolved`, `task_opened`, `task_closed`. Inventory-level events use `device_id = 'inventory'`.
+
+## 5. Sweep read shape (`device_health_sweep.yaml` → `sweep_from_db_state`)
+
+```json
+{"now": "...", "devices": [{"device_id": "...", "device_type": "...", "room_id": "...", "vlan": "...",
+  "safety_critical": true, "monitored": true, "heartbeat_window_minutes": null, "cloud_dependency": null,
+  "last_seen_at": "...", "battery_pct": "87", "cloud_reachable": null}],
+ "links": [{"from_node": "...", "to_node": "...", "medium": "...", "vlan": null}],
+ "health": [{"device_id": "...", "status": "online"}],
+ "open_alerts": [{"device_id": "...", "kind": "device_offline"}],
+ "open_tasks": [{"device_id": "...", "kind": "replace_battery"}]}
+```
