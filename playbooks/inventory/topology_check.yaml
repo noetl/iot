@@ -1,0 +1,277 @@
+# DRAFT — tested locally against fixtures (tests/run_local.sh); not yet run with the real inventory (#18).
+# Network topology + segmentation check (spec 001, US2, FR-004/FR-005/FR-009). Local mode, no database:
+#
+#   noetl run playbooks/inventory/topology_check.yaml --runtime local --set inventory=config/devices.example.yaml
+#
+# Steps: `validate_inv` (kind: playbook -> inventory_validate.yaml) -> `topology` (rhai) -> `write_files` (shell:
+# writes <out_dir>/topology.json and <out_dir>/topology.mmd; out_dir defaults to .noetl/out, git-ignored).
+# Result of `topology`: { ok, valid, edge_box, nodes, links, violations, warnings, alerts, blocking, mermaid, errors }
+#   - every device needs a path to the edge box (NO_PATH_TO_EDGE) and exactly one VLAN, own or inherited from its
+#     parent coordinator/IO module (NO_VLAN)
+#   - SAFETY_CRITICAL_ON_GUEST_VLAN / CAMERA_ON_GUEST_VLAN / GUEST_BRIDGED / GUEST_NOT_ISOLATED / GUEST_REACHES_VLAN
+#     are critical violations. Owner decision 2026-12-10: they RAISE AN ALERT (entries in `alerts`, persisted by
+#     inventory_load as iot.alert + segmentation_violation events) but do NOT block the load (`blocking: false`).
+#     The only blocking segmentation rule (camera/capture device in a guest room) is a validation error in
+#     inventory_validate.yaml, so an invalid inventory returns valid=false and no topology.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: topology_check
+  path: iot/inventory/topology_check
+  description: Build the device topology, check VLAN segmentation, emit Mermaid + JSON.
+workload:
+  inventory: config/devices.example.yaml
+  mode: git
+  out_dir: .noetl/out
+  write_files: "true"
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: validate_inv } ] }
+
+  - step: validate_inv
+    tool:
+      kind: playbook
+      path: inventory_validate.yaml
+      args: { inventory: "{{ workload.inventory }}", mode: "{{ workload.mode }}" }
+      return_result: true
+      result_step: validate
+    next: { arcs: [ { step: topology } ] }
+
+  - step: topology
+    tool:
+      kind: rhai
+      args:
+        validation: "{{ validate_inv.data }}"
+      code: |
+        fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
+        fn sort_str(a) {
+          let b = a;
+          let n = b.len();
+          for i in 1..n { let j = i; while j > 0 && b[j - 1] > b[j] { let t = b[j - 1]; b[j - 1] = b[j]; b[j] = t; j -= 1; } }
+          b
+        }
+        fn vlan_rank(n) { let i = ["mgmt", "iot", "cameras", "guest"].index_of(n); if i < 0 { 9 } else { i } }
+        fn link_vlans(l) {
+          if type_of(l) != "map" { return []; }
+          if type_of(l.vlans) == "array" { return l.vlans; }
+          if type_of(l.vlan) == "string" { return [l.vlan]; }
+          []
+        }
+        fn mid(id) {
+          let s = "n_";
+          for c in id.chars() { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { s += c; } else { s += "_"; } }
+          s
+        }
+        fn q(t) { let s = t; s.replace("\"", "#quot;"); s }
+
+        let v = parse_json(validation);
+        if type_of(v) != "map" || !v.ok {
+          return #{ ok: false, valid: false, errors: if type_of(v) == "map" { v.errors } else { ["validation result missing"] },
+                    violations: [], warnings: [], alerts: [], blocking: true, nodes: [], links: [], mermaid: "" };
+        }
+        let inv = v.inventory;
+        let CAPTURE = ["camera", "doorbell_camera", "microphone"];
+        let CAMERAS = ["camera", "doorbell_camera"];
+        let SWITCHING = ["switch", "access_point", "router"];
+        let DEVICE_VLANS = ["mgmt", "iot", "cameras"];
+        let by_id = #{};
+        let ids = [];
+        for d in inv.devices { by_id[d.device_id] = d; ids.push(d.device_id); }
+        ids = sort_str(ids);
+        let rooms = #{};
+        for r in inv.rooms { rooms[r.room_id] = r; }
+        let clouds = [];
+        if type_of(inv.cloud_services) == "array" { for c in inv.cloud_services { clouds.push(c.service_id); } }
+        let vlans = #{};
+        for x in inv.vlans { vlans[x.name] = x; }
+        let links = inv.network_links;
+        // adjacency over LAN devices only (cloud services are never on a LAN path)
+        let adj = #{};
+        for id in ids { adj[id] = []; }
+        let link_of = #{};
+        for l in links {
+          let a = l["from"]; let b = l["to"];
+          if a in by_id && b in by_id && a != b {
+            adj[a].push(b); adj[b].push(a);
+            let k = if a < b { a + "|" + b } else { b + "|" + a };
+            if !(k in link_of) { link_of[k] = l; }
+          }
+        }
+        for id in ids { adj[id] = sort_str(adj[id]); }
+        let edge = ();
+        for d in inv.devices { if d.device_type == "edge_box" { edge = d.device_id; break; } }
+        let parent = #{}; let hops = #{}; let order = [];
+        if type_of(edge) == "string" {
+          parent[edge] = (); hops[edge] = 0;
+          let queue = [edge];
+          let qi = 0;
+          while qi < queue.len() {
+            let cur = queue[qi]; qi += 1;
+            order.push(cur);
+            for nxt in adj[cur] { if !(nxt in hops) { parent[nxt] = cur; hops[nxt] = hops[cur] + 1; queue.push(nxt); } }
+          }
+        }
+        let vlan_of = #{}; let inherited = #{};
+        for id in order {
+          let own = by_id[id].vlan;
+          let p = parent[id];
+          let pv = if type_of(p) == "string" { vlan_of[p] } else { () };
+          vlan_of[id] = if type_of(own) == "string" { own } else { pv };
+          inherited[id] = type_of(own) != "string" && type_of(vlan_of[id]) == "string";
+        }
+        for id in ids { if !(id in vlan_of) { vlan_of[id] = by_id[id].vlan; inherited[id] = false; } }
+        let nodes = [];
+        // order: by hops then id; unreachable last
+        let ordered = [];
+        let maxh = 0; for id in order { if hops[id] > maxh { maxh = hops[id]; } }
+        for h in 0..(maxh + 1) { for id in ids { if id in hops && hops[id] == h { ordered.push(id); } } }
+        for id in ids { if !(id in hops) { ordered.push(id); } }
+        for id in ordered {
+          let d = by_id[id];
+          let path = [];
+          if id in hops { let cur = id; path.push(cur); while type_of(parent[cur]) == "string" { cur = parent[cur]; path.push(cur); } }
+          let room = if d.room_id in rooms { rooms[d.room_id] } else { #{} };
+          nodes.push(#{ id: id, kind: "device", device_type: d.device_type, room_id: d.room_id, zone_id: room.zone_id,
+                        protocol: d.protocol, vlan: vlan_of[id], vlan_inherited: inherited[id],
+                        trunk_vlans: if type_of(d.trunk_vlans) == "array" { d.trunk_vlans } else { [] },
+                        safety_critical: d.safety_critical == true, monitored: d.monitored != false,
+                        cloud_dependency: d.cloud_dependency, heartbeat_window_minutes: d.heartbeat_window_minutes,
+                        reachable: id in hops,
+                        parent: if id in parent { parent[id] } else { () }, hops: if id in hops { hops[id] } else { () },
+                        path: path });
+        }
+        for cid in sort_str(clouds) {
+          let deps = [];
+          for id in ids { if by_id[id].cloud_dependency == cid { deps.push(id); } }
+          nodes.push(#{ id: cid, kind: "cloud", vlan: (), reachable: (), parent: (), hops: (), path: [], dependants: deps });
+        }
+        // segmentation
+        let viol = []; let warns = [];
+        for id in ids {
+          let d = by_id[id];
+          let vl = vlan_of[id];
+          if !(id in hops) { viol.push(#{ code: "NO_PATH_TO_EDGE", severity: "warning", node: id, message: id + " has no network path to the edge box" }); }
+          if type_of(vl) != "string" { viol.push(#{ code: "NO_VLAN", severity: "warning", node: id, message: id + " is not tagged with a VLAN (own or via its parent)" }); }
+          if vl == "guest" && d.safety_critical == true {
+            viol.push(#{ code: "SAFETY_CRITICAL_ON_GUEST_VLAN", severity: "critical", node: id, vlan: vl, message: "safety-critical device " + id + " sits on the guest VLAN" });
+          }
+          if vl == "guest" && CAPTURE.contains(d.device_type) {
+            viol.push(#{ code: "CAMERA_ON_GUEST_VLAN", severity: "critical", node: id, vlan: vl, message: "camera/capture device " + id + " sits on the guest VLAN" });
+          } else if CAMERAS.contains(d.device_type) && type_of(vl) == "string" && vl != "cameras" {
+            warns.push(#{ code: "CAMERA_NOT_ON_CAMERAS_VLAN", severity: "warning", node: id, vlan: vl, message: "camera " + id + " is on VLAN " + vl + ", expected cameras" });
+          }
+          let carried = [];
+          if type_of(d.trunk_vlans) == "array" { carried += d.trunk_vlans; }
+          if type_of(d.vlan) == "string" { carried.push(d.vlan); }
+          let dev_carried = [];
+          for x in DEVICE_VLANS { if carried.contains(x) { dev_carried.push(x); } }
+          if !SWITCHING.contains(d.device_type) && carried.contains("guest") && dev_carried.len() > 0 {
+            viol.push(#{ code: "GUEST_BRIDGED", severity: "critical", node: id, vlan: "guest", message: id + " is attached to the guest VLAN and to " + join(dev_carried, ", ") + "; only switches, APs and the firewall may carry the guest VLAN" });
+          }
+          let own = d.vlan;
+          let p = if id in parent { parent[id] } else { () };
+          if type_of(own) == "string" && type_of(p) == "string" {
+            let k = if id < p { id + "|" + p } else { p + "|" + id };
+            let tags = link_vlans(if k in link_of { link_of[k] } else { () });
+            if tags.len() > 0 && !tags.contains(own) {
+              warns.push(#{ code: "LINK_VLAN_MISMATCH", severity: "warning", node: id, message: "uplink " + id + " -> " + p + " does not carry " + id + "'s VLAN " + own + " (carries " + join(tags, ", ") + ")" });
+            }
+          }
+        }
+        if "guest" in vlans {
+          if vlans["guest"].isolated != true { viol.push(#{ code: "GUEST_NOT_ISOLATED", severity: "critical", node: (), vlan: "guest", message: "guest VLAN is not marked isolated: true" }); }
+          let routes = #{};
+          if type_of(inv.vlan_routes) == "array" {
+            for r in inv.vlan_routes { let f = r["from"]; if !(f in routes) { routes[f] = []; } routes[f].push(r["to"]); }
+          }
+          let prev = #{}; let seen = ["guest"]; let queue = ["guest"]; let qi = 0;
+          while qi < queue.len() {
+            let cur = queue[qi]; qi += 1;
+            if cur in routes { for nxt in sort_str(routes[cur]) { if !seen.contains(nxt) { seen.push(nxt); prev[nxt] = cur; queue.push(nxt); } } }
+          }
+          for target in DEVICE_VLANS {
+            if seen.contains(target) {
+              let chain = [target]; let cur = target;
+              while cur in prev { cur = prev[cur]; chain.push(cur); }
+              chain.reverse();
+              viol.push(#{ code: "GUEST_REACHES_VLAN", severity: "critical", node: (), vlan: target, message: "guest VLAN can reach " + target + " via vlan_routes (" + join(chain, " -> ") + ")" });
+            }
+          }
+        }
+        // alerts: every critical violation notifies staff; none of them blocks the load (owner decision 2026-12-10)
+        let alerts = [];
+        for x in viol {
+          if x.severity == "critical" {
+            alerts.push(#{ device_id: if type_of(x.node) == "string" { x.node } else { "network" }, kind: "segmentation_violation",
+                           code: x.code, severity: "critical", message: x.message });
+          }
+        }
+        // Mermaid (dashboard, FR-009)
+        let vlan_ids = #{};
+        for x in inv.vlans { vlan_ids[x.name] = x.vlan_id; }
+        let groups = ["mgmt", "iot", "cameras", "guest"];
+        for id in ids { let g = vlan_of[id]; let gk = if type_of(g) == "string" { g } else { "none" }; if !groups.contains(gk) { groups.push(gk); } }
+        let m = ["flowchart TD"];
+        for g in groups {
+          let members = [];
+          for n in nodes { if n.kind == "device" && ((type_of(n.vlan) == "string" && n.vlan == g) || (type_of(n.vlan) != "string" && g == "none")) { members.push(n); } }
+          if members.len() == 0 && !(g in vlan_ids) { continue; }
+          let title = if g in vlan_ids { "VLAN " + g + " (" + vlan_ids[g] + ")" } else if g == "none" { "no VLAN" } else { "VLAN " + g };
+          m.push("  subgraph vlan_" + g + "[\"" + q(title) + "\"]");
+          for n in members {
+            let parts = [n.id, "" + n.device_type];
+            if type_of(n.room_id) == "string" { parts.push("room: " + n.room_id); }
+            let label = q(join(parts, "<br/>"));
+            if n.device_type == "edge_box" { m.push("    " + mid(n.id) + "[(\"" + label + "\")]"); } else { m.push("    " + mid(n.id) + "[\"" + label + "\"]"); }
+          }
+          m.push("  end");
+        }
+        if clouds.len() > 0 {
+          m.push("  subgraph clouds[\"Vendor clouds (optional, Constitution II)\"]");
+          for c in sort_str(clouds) { m.push("    " + mid(c) + "([\"" + q(c) + "\"])"); }
+          m.push("  end");
+        }
+        for l in links {
+          let a = l["from"]; let b = l["to"];
+          if (a in by_id || clouds.contains(a)) && (b in by_id || clouds.contains(b)) {
+            let txt = join([("" + l.medium)] + link_vlans(l), " ");
+            m.push("  " + mid(a) + " -->|\"" + q(txt) + "\"| " + mid(b));
+          }
+        }
+        for id in ids { let dep = by_id[id].cloud_dependency; if type_of(dep) == "string" && clouds.contains(dep) { m.push("  " + mid(id) + " -.->|\"api\"| " + mid(dep)); } }
+        m.push("  classDef safety stroke:#b00020,stroke-width:3px");
+        m.push("  classDef violation fill:#fde0e0,stroke:#b00020");
+        let safety = []; for id in ids { if by_id[id].safety_critical == true { safety.push(mid(id)); } }
+        if safety.len() > 0 { m.push("  class " + join(safety, ",") + " safety"); }
+        let bad = []; for x in viol { if type_of(x.node) == "string" && !bad.contains(mid(x.node)) { bad.push(mid(x.node)); } }
+        if bad.len() > 0 { m.push("  class " + join(sort_str(bad), ",") + " violation"); }
+        let vl_out = [];
+        for g in ["mgmt", "iot", "cameras", "guest"] { if g in vlans { vl_out.push(#{ name: g, vlan_id: vlans[g].vlan_id, isolated: vlans[g].isolated == true }); } }
+        let link_out = [];
+        for l in links { link_out.push(#{ from: l["from"], to: l["to"], medium: l.medium, vlans: link_vlans(l) }); }
+        #{ ok: viol.len() == 0, valid: true, errors: [], edge_box: edge, vlans: vl_out, nodes: nodes, links: link_out,
+           health_policy: inv.health_policy, validation_warnings: v.warnings, inventory: inv,
+           violations: viol, warnings: warns, alerts: alerts, blocking: false, mermaid: join(m, "\n") + "\n" }
+    next:
+      arcs:
+        - { step: write_files, when: "{{ workload.write_files == 'true' and topology.valid }}" }
+        - { step: end, when: "{{ not (workload.write_files == 'true' and topology.valid) }}" }
+
+  - step: write_files
+    tool:
+      kind: shell
+      command: |
+        set -e
+        mkdir -p "{{ workload.out_dir }}"
+        cat > "{{ workload.out_dir }}/topology.mmd" <<'NOETL_MERMAID_EOF'
+        {{ topology.mermaid }}
+        NOETL_MERMAID_EOF
+        cat > "{{ workload.out_dir }}/topology.json" <<'NOETL_JSON_EOF'
+        {{ topology.data }}
+        NOETL_JSON_EOF
+        echo "wrote {{ workload.out_dir }}/topology.mmd and topology.json"
+    next: { arcs: [ { step: end } ] }
+
+  - step: end
+    tool: { kind: noop }

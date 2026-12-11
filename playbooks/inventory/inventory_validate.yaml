@@ -1,0 +1,507 @@
+# DRAFT — tested locally against fixtures (tests/run_local.sh); not yet run with the real inventory (#18).
+# Inventory validation (spec 001, FR-001/FR-002, Constitution III/IV). Runs with `noetl run --runtime local`
+# (noetl CLI >= 9.19); no database, no device or network calls.
+#
+#   noetl run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory=config/devices.example.yaml
+#
+# Steps: `load_yaml` (shell: yq turns the YAML file into JSON) -> `validate` (rhai: every rule below).
+# Result of `validate` (also what a parent gets with `kind: playbook` + `return_result: true`, `result_step: validate`):
+#   { ok, mode, errors: [..], warnings: [..], counts: {..}, inventory: <parsed inventory> }
+# Rules (all-or-nothing; a caller must not write anything when ok == false):
+#   - required sections/fields, unique ids (zones, rooms, vlans, cloud services, devices), unique MACs
+#   - valid protocol / VLAN / room / zone / safety class / power / link medium references
+#   - credentials only as gsm://<GCP_PROJECT>/... aliases; no secret-like keys (camelCase, passphrase, pw, token, psk,
+#     pin, ...) or token-shaped values anywhere, unknown top-level sections included
+#   - mode "git" (default, anything committed): placeholder-only network data (RFC 5737 192.0.2.x / 198.51.100.x /
+#     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts)
+#     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
+#   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
+#     owner decision 2026-12-10)
+# Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: inventory_validate
+  path: iot/inventory/inventory_validate
+  description: Validate the spec 001 device inventory (placeholder-only in git, secrets never).
+workload:
+  inventory: config/devices.example.yaml
+  mode: git            # git (placeholder-only) | edge (real network data allowed, still no secrets)
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: load_yaml } ] }
+
+  - step: load_yaml
+    tool:
+      kind: shell
+      command: |
+        f="{{ workload.inventory }}"
+        if [ ! -r "$f" ]; then echo '{"__load_error__":"inventory file not readable"}'; exit 0; fi
+        yq -o=json -I=0 '.' "$f" 2>/dev/null || echo '{"__load_error__":"inventory file is not valid YAML"}'
+    next: { arcs: [ { step: validate } ] }
+
+  - step: validate
+    tool:
+      kind: rhai
+      code: |
+        // ---------- helpers (no regex in rhai: hand-written matchers) ----------
+        fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
+        fn is_digit(c) { c >= '0' && c <= '9' }
+        fn is_hex(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+        fn is_id(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 64 { return false; }
+          for (c, i) in v.chars() {
+            let ok = (c >= 'a' && c <= 'z') || is_digit(c) || (i > 0 && (c == '_' || c == '-'));
+            if !ok { return false; }
+          }
+          true
+        }
+        fn is_field(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 64 { return false; }
+          for c in v.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-') { return false; }
+          }
+          true
+        }
+        fn show(v) { if type_of(v) == "()" { "None" } else if is_id(v) { "'" + v + "'" } else { "(value not shown)" } }
+        fn key_label(k) { if is_field(k) { k } else { "<key>" } }
+        fn loc(section, i, e, key) {
+          let id = if type_of(e) == "map" { e[key] } else { () };
+          if is_id(id) { section + "[" + i + "] '" + id + "'" } else { section + "[" + i + "]" }
+        }
+        fn is_angle(v) {
+          if type_of(v) != "string" || v.len() < 3 || !v.starts_with("<") || !v.ends_with(">") { return false; }
+          let inner = v.sub_string(1, v.len() - 2);
+          !(inner.contains("<") || inner.contains(">"))
+        }
+        fn has_angle_token(v) { let a = v.index_of("<"); a >= 0 && v.index_of(">") > a + 1 }
+        fn octets(s) {
+          // [a,b,c,d] as ints if s is a dotted quad, else ()
+          let parts = s.split(".");
+          if parts.len() != 4 { return (); }
+          let out = [];
+          for p in parts {
+            if p.len() == 0 || p.len() > 3 { return (); }
+            for c in p.chars() { if !is_digit(c) { return (); } }
+            let n = parse_int(p);
+            if n > 255 { return (); }
+            out.push(n);
+          }
+          out
+        }
+        fn is_doc_octets(o) {
+          (o[0] == 192 && o[1] == 0 && o[2] == 2) || (o[0] == 198 && o[1] == 51 && o[2] == 100) || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        }
+        fn is_ten_zero(s) {
+          let p = s.split(".");
+          if p.len() != 4 || p[0] != "10" || p[1] != "0" || p[2].len() == 0 || p[3].len() == 0 { return false; }
+          for c in (p[2] + p[3]).chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false; } }
+          true
+        }
+        fn is_placeholder_ip(s) {
+          if is_angle(s) || is_ten_zero(s) { return true; }
+          let o = octets(s);
+          type_of(o) == "array" && is_doc_octets(o)
+        }
+        fn is_ip(s) { type_of(octets(s)) == "array" || s.contains(":") }
+        fn norm_mac(s) { let m = s.to_lower(); m.replace("-", ":"); m }
+        fn is_valid_mac(s) {
+          let m = norm_mac(s);
+          if m.len() != 17 { return false; }
+          for (c, i) in m.chars() { if i % 3 == 2 { if c != ':' { return false; } } else if !is_hex(c) { return false; } }
+          true
+        }
+        fn is_placeholder_mac(s) { is_angle(s) || (is_valid_mac(s) && norm_mac(s).starts_with("aa:bb:cc:")) }
+        fn is_doc_network(s) {
+          let p = s.split("/");
+          if p.len() != 2 || p[1].len() == 0 || p[1].len() > 2 { return false; }
+          for c in p[1].chars() { if !is_digit(c) { return false; } }
+          let o = octets(p[0]);
+          type_of(o) == "array" && is_doc_octets(o) && parse_int(p[1]) >= 24 && parse_int(p[1]) <= 32
+        }
+        fn is_gsm_ref(v, strict) {
+          if type_of(v) != "string" { return false; }
+          let pre = "gsm://<GCP_PROJECT>/";
+          let rest = "";
+          if v.starts_with(pre) { rest = v.sub_string(pre.len()); }
+          else if !strict && v.starts_with("gsm://") {
+            let tail = v.sub_string(6);
+            let slash = tail.index_of("/");
+            if slash < 6 { return false; }
+            let proj = tail.sub_string(0, slash);
+            for c in proj.chars() { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '-') { return false; } }
+            rest = tail.sub_string(slash + 1);
+          } else { return false; }
+          if rest.len() == 0 { return false; }
+          for c in rest.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '.' || c == '-') { return false; } }
+          true
+        }
+        fn snake(k) {
+          let out = "";
+          let prev = ' ';
+          for c in k.chars() {
+            let upper = c >= 'A' && c <= 'Z';
+            if upper && ((prev >= 'a' && prev <= 'z') || is_digit(prev)) { out += "_"; }
+            out += c;
+            prev = c;
+          }
+          out.to_lower()
+        }
+        fn is_secret_key(k) {
+          if type_of(k) != "string" { return false; }
+          let s = snake(k);
+          if s == "credential_alias" { return false; }
+          for frag in ["passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key",
+                       "accesskey", "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code",
+                       "lockcode", "credential", "otp_seed", "client_key"] {
+            if s.contains(frag) { return true; }
+          }
+          for part in s.split("_") {
+            if ["pass", "pw", "pin", "pincode", "passwd"].contains(part) { return true; }
+          }
+          false
+        }
+        fn secret_value_problems(v) {
+          let p = [];
+          let shapes = ["ghp_", "github_pat_", "AKIA", "xoxb-", "xoxa-", "xoxp-", "AIza", "-----BEGIN", "sk-"];
+          for sh in shapes {
+            let at = v.index_of(sh);
+            if at >= 0 && (sh == "-----BEGIN" || v.len() - at >= 20) {
+              p.push("looks like a real credential/token; use a gsm://<GCP_PROJECT>/... credential alias"); break;
+            }
+          }
+          if v.contains("eyJ") && v.split(".").len() >= 3 && v.len() >= 40 { p.push("looks like a JWT; use a credential alias"); }
+          let at = v.index_of("://");
+          if at > 0 {
+            let auth = v.sub_string(at + 3);
+            let slash = auth.index_of("/");
+            if slash >= 0 { auth = auth.sub_string(0, slash); }
+            if auth.contains("@") { p.push("URL embeds credentials (user:password@); use a credential alias"); }
+          }
+          p
+        }
+        fn real_network_problems(v) {
+          let p = [];
+          // dotted quads anywhere in the text
+          let run = "";
+          for c in (v + " ").chars() {
+            if is_digit(c) || c == '.' { run += c; continue; }
+            if run.len() > 0 {
+              let r = run;
+              while r.ends_with(".") { r = r.sub_string(0, r.len() - 1); }
+              while r.starts_with(".") { r = r.sub_string(1); }
+              let o = octets(r);
+              if type_of(o) == "array" && !is_doc_octets(o) && o[0] != 127 {
+                p.push("contains a real-looking IPv4 address (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y placeholders)");
+                break;
+              }
+            }
+            run = "";
+          }
+          // MAC-shaped tokens
+          let tok = "";
+          for c in (v + " ").chars() {
+            if is_hex(c) || c == ':' || c == '-' { tok += c; continue; }
+            if tok.len() == 17 && is_valid_mac(tok) && !norm_mac(tok).starts_with("aa:bb:cc") {
+              p.push("contains a real-looking MAC address (use the aa:bb:cc:xx:xx:xx placeholder prefix)");
+              break;
+            }
+            tok = "";
+          }
+          // URL hosts
+          let at = v.index_of("://");
+          if at > 0 && !v.starts_with("gsm://") && !has_angle_token(v) {
+            let host = v.sub_string(at + 3);
+            for sep in ["/", " ", "?", "#"] { let i = host.index_of(sep); if i >= 0 { host = host.sub_string(0, i); } }
+            let atsign = host.index_of("@");
+            if atsign >= 0 { host = host.sub_string(atsign + 1); }
+            let colon = host.index_of(":");
+            if colon >= 0 { host = host.sub_string(0, colon); }
+            if !(is_placeholder_ip(host) || host == "localhost") {
+              p.push("contains a real-looking URL host (use a <PLACEHOLDER> or 10.0.X.Y)");
+            }
+          }
+          p
+        }
+        // recursive scan of keys and values; returns [ [location, message], ... ]
+        fn scan(location, value, path, strict, skip) {
+          let errs = [];
+          let t = type_of(value);
+          if t == "map" {
+            for k in value.keys() {
+              if skip.contains(k) { continue; }
+              let v = value[k];
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              for pr in secret_value_problems(k) { errs.push([location, "key '" + sub + "' " + pr]); }
+              if strict { for pr in real_network_problems(k) { errs.push([location, "key '" + sub + "' " + pr]); } }
+              let empty = type_of(v) == "()" || v == "" || (type_of(v) == "array" && v.len() == 0) || (type_of(v) == "map" && v.len() == 0);
+              if is_secret_key(k) && !empty {
+                errs.push([location, "field '" + sub + "' looks like a literal secret; store secrets in Google Secret Manager and reference them via credential_alias (gsm://<GCP_PROJECT>/...)"]);
+                continue;
+              }
+              if strict && k.to_lower().contains("ssid") && type_of(v) == "string" && !is_angle(v) {
+                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git"]);
+                continue;
+              }
+              errs += scan(location, v, sub, strict, []);
+            }
+          } else if t == "array" {
+            for (v, i) in value { errs += scan(location, v, path + "[" + i + "]", strict, []); }
+          } else if t == "string" {
+            for pr in secret_value_problems(value) { errs.push([location, "field '" + path + "' " + pr]); }
+            if strict { for pr in real_network_problems(value) { errs.push([location, "field '" + path + "' " + pr]); } }
+          }
+          errs
+        }
+        // rhai passes arguments by value: helpers return [result, new_errors]
+        fn entries(inv, name, required) {
+          let v = inv[name];
+          let out = [];
+          let errs = [];
+          if type_of(v) == "()" { if required { errs.push([name, "section is required"]); } return [out, errs]; }
+          if type_of(v) != "array" { errs.push([name, "must be a list"]); return [out, errs]; }
+          for (e, i) in v { if type_of(e) == "map" { out.push([i, e]); } else { errs.push([name + "[" + i + "]", "must be a mapping"]); } }
+          [out, errs]
+        }
+        fn unique_ids(section, ents, key) {
+          let errs = [];
+          let seen = #{};
+          for pair in ents {
+            let i = pair[0]; let e = pair[1];
+            let l = loc(section, i, e, key);
+            let id = e[key];
+            if type_of(id) != "string" || id == "" { errs.push([l, key + " is required"]); continue; }
+            if !is_id(id) { errs.push([l, key + " must match [a-z0-9][a-z0-9_-]*"]); }
+            if id in seen { errs.push([l, "duplicate " + key + " (first defined at " + section + "[" + seen[id] + "])"]); continue; }
+            seen[id] = i;
+          }
+          [seen, errs]
+        }
+        fn is_pos_num(v) { (type_of(v) == "i64" || type_of(v) == "f64") && v > 0 }
+
+        // ---------- vocabulary ----------
+        let VLAN_NAMES = ["mgmt", "iot", "cameras", "guest"];
+        let ROUTE_TARGETS = ["mgmt", "iot", "cameras", "guest", "internet"];
+        let PROTOCOLS = ["zigbee", "zwave", "wifi", "poe", "ethernet", "wired", "wired_relay", "usb", "thread", "ble"];
+        let IP_PROTOCOLS = ["wifi", "poe", "ethernet"];
+        let LINK_MEDIA = ["ethernet", "poe", "wifi", "zigbee", "zwave", "usb", "wired", "wan", "thread", "ble"];
+        let ROOM_KINDS = ["guest_room", "common", "utility", "exterior", "staff"];
+        let CAPTURE_TYPES = ["camera", "doorbell_camera", "microphone"];
+        let POWER = ["battery", "mains", "poe", "usb"];
+        let SECTIONS = ["version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services", "devices",
+                        "network_links", "health_policy"];
+
+        let mode = workload.mode;
+        let strict = mode != "edge";
+        let errs = [];
+        let warns = [];
+        let raw = if type_of(load_yaml.result) == "string" { load_yaml.result } else { load_yaml.data };
+        let inv = if type_of(raw) == "string" { parse_json(raw) } else { () };
+        if type_of(inv) == "map" && "__load_error__" in inv {
+          errs.push(["inventory", inv["__load_error__"]]);
+        } else if type_of(inv) != "map" {
+          errs.push(["inventory", "top level must be a mapping"]);
+        } else {
+          if inv.version != 1 { errs.push(["version", "must be 1"]); }
+          // zones
+          let r = entries(inv, "zones", true); let zents = r[0]; errs += r[1];
+          r = unique_ids("zones", zents, "zone_id"); let zones = r[0]; errs += r[1];
+          for pair in zents {
+            let l = loc("zones", pair[0], pair[1], "zone_id");
+            if type_of(pair[1].name) == "()" || pair[1].name == "" { errs.push([l, "name is required"]); }
+            errs += scan(l, pair[1], "", strict, []);
+          }
+          // rooms
+          r = entries(inv, "rooms", true); let rents = r[0]; errs += r[1];
+          r = unique_ids("rooms", rents, "room_id"); let rooms_seen = r[0]; errs += r[1];
+          let rooms = #{};
+          for pair in rents {
+            let r = pair[1];
+            let l = loc("rooms", pair[0], r, "room_id");
+            if !(type_of(r.zone_id) == "string" && r.zone_id in zones) { errs.push([l, "zone_id " + show(r.zone_id) + " is not a declared zone"]); }
+            if !ROOM_KINDS.contains(r.kind) { errs.push([l, "kind " + show(r.kind) + " must be one of " + join(ROOM_KINDS, ", ")]); }
+            errs += scan(l, r, "", strict, []);
+            if type_of(r.room_id) == "string" && rooms_seen[r.room_id] == pair[0] { rooms[r.room_id] = r; }
+          }
+          // vlans
+          r = entries(inv, "vlans", true); let vents = r[0]; errs += r[1];
+          r = unique_ids("vlans", vents, "name"); let vnames = r[0]; errs += r[1];
+          let vids = #{};
+          for pair in vents {
+            let v = pair[1];
+            let l = loc("vlans", pair[0], v, "name");
+            if !VLAN_NAMES.contains(v.name) { errs.push([l, "name must be one of " + join(VLAN_NAMES, ", ")]); }
+            let vid = v.vlan_id;
+            if type_of(vid) != "i64" || vid < 1 || vid > 4094 { errs.push([l, "vlan_id must be an integer 1..4094"]); }
+            else if ("" + vid) in vids { errs.push([l, "duplicate vlan_id (also used by " + show(vids["" + vid]) + ")"]); }
+            else { vids["" + vid] = v.name; }
+            let subnet = v.subnet;
+            if type_of(subnet) != "()" {
+              if type_of(subnet) != "string" { errs.push([l, "subnet must be a string"]); }
+              else if strict && !(is_doc_network(subnet) || is_angle(subnet)) { errs.push([l, "subnet must be an RFC 5737 documentation range or <PLACEHOLDER> in git"]); }
+            }
+            if "isolated" in v && type_of(v.isolated) != "bool" { errs.push([l, "isolated must be true/false"]); }
+            errs += scan(l, v, "", strict, ["subnet"]);
+          }
+          let vlans = [];
+          for n in vnames.keys() { if VLAN_NAMES.contains(n) { vlans.push(n); } }
+          let missing = [];
+          for n in VLAN_NAMES { if !vlans.contains(n) { missing.push(n); } }
+          if vents.len() > 0 && missing.len() > 0 { warns.push(["vlans", "expected the four VLANs mgmt, iot, cameras, guest; missing " + join(missing, ", ")]); }
+          // routes
+          r = entries(inv, "vlan_routes", false); errs += r[1];
+          for pair in r[0] {
+            let r = pair[1];
+            let l = "vlan_routes[" + pair[0] + "]";
+            for end in ["from", "to"] { if !ROUTE_TARGETS.contains(r[end]) { errs.push([l, end + " " + show(r[end]) + " must be one of " + join(ROUTE_TARGETS, ", ")]); } }
+            if r["from"] == r["to"] { errs.push([l, "from and to must differ"]); }
+          }
+          // credentials
+          let creds = [];
+          let c = inv.credentials;
+          if type_of(c) == "map" {
+            for alias in c.keys() {
+              let l = "credentials " + show(alias);
+              let ok_alias = alias.len() > 0 && alias.sub_string(0, 1) >= "a" && alias.sub_string(0, 1) <= "z" && is_id(alias) && !alias.contains("-");
+              if !ok_alias { errs.push([l, "alias must match [a-z][a-z0-9_]*"]); continue; }
+              if !is_gsm_ref(c[alias], strict) {
+                errs.push([l, "value must be a Secret Manager reference " + (if strict { "gsm://<GCP_PROJECT>/<secret>" } else { "gsm://<project>/<secret>" }) + ", never a secret value"]);
+                continue;
+              }
+              creds.push(alias);
+            }
+          } else if type_of(c) != "()" { errs.push(["credentials", "must be a mapping alias -> gsm:// reference"]); }
+          // cloud services
+          r = entries(inv, "cloud_services", false); let cents = r[0]; errs += r[1];
+          r = unique_ids("cloud_services", cents, "service_id"); let clouds = r[0]; errs += r[1];
+          for pair in cents { errs += scan(loc("cloud_services", pair[0], pair[1], "service_id"), pair[1], "", strict, []); }
+          // devices
+          r = entries(inv, "devices", true); let dents = r[0]; errs += r[1];
+          if dents.len() == 0 && type_of(inv.devices) == "array" { errs.push(["devices", "at least one device is required"]); }
+          r = unique_ids("devices", dents, "device_id"); let dev_ids = r[0]; errs += r[1];
+          for id in dev_ids.keys() { if id in clouds { errs.push(["devices " + show(id), "device_id collides with a cloud_services service_id"]); } }
+          let macs = #{};
+          let edge_count = 0;
+          for pair in dents {
+            let d = pair[1];
+            let l = loc("devices", pair[0], d, "device_id");
+            for key in ["device_type", "room_id", "protocol", "vendor", "model", "ha_entity_id", "cloud_dependency", "power"] {
+              if type_of(d[key]) != "()" && type_of(d[key]) != "string" { errs.push([l, key + " must be a string"]); d[key] = (); }
+            }
+            for key in ["device_type", "room_id", "protocol", "safety_critical"] {
+              if type_of(d[key]) == "()" || d[key] == "" { errs.push([l, key + (if key == "room_id" { " (room assignment)" } else { "" }) + " is required"]); }
+            }
+            if d.device_type == "edge_box" { edge_count += 1; }
+            let room = d.room_id;
+            if type_of(room) == "string" && room != "" {
+              if !(room in rooms) { errs.push([l, "room_id " + show(room) + " is not a declared room"]); }
+              else if rooms[room].kind == "guest_room" && CAPTURE_TYPES.contains(d.device_type) {
+                errs.push([l, "cameras/audio capture devices are never allowed in a guest room (Constitution III)"]);
+              }
+            }
+            let proto = d.protocol;
+            if type_of(proto) == "string" && proto != "" && !PROTOCOLS.contains(proto) { errs.push([l, "protocol " + show(proto) + " must be one of " + join(PROTOCOLS, ", ")]); }
+            if "safety_critical" in d && type_of(d.safety_critical) != "bool" { errs.push([l, "safety_critical must be true or false"]); }
+            // vlan
+            let vlan = d.vlan;
+            if type_of(vlan) == "array" { errs.push([l, "vlan must name exactly one VLAN (use trunk_vlans for tagged uplinks)"]); }
+            else if type_of(vlan) != "()" && !vlans.contains(vlan) { errs.push([l, "vlan " + show(vlan) + " is not a declared VLAN"]); }
+            else if type_of(vlan) == "()" && IP_PROTOCOLS.contains(proto) { errs.push([l, "vlan is required for IP devices (wifi/poe/ethernet)"]); }
+            let trunk = d.trunk_vlans;
+            if type_of(trunk) != "()" {
+              let bad = type_of(trunk) != "array";
+              if !bad { for t in trunk { if !vlans.contains(t) { bad = true; } } }
+              if bad { errs.push([l, "trunk_vlans must be a list of declared VLANs"]); }
+            }
+            // network data
+            let ip = d.ip;
+            if type_of(ip) != "()" {
+              if type_of(ip) != "string" { errs.push([l, "ip must be a quoted string"]); }
+              else if strict && !is_placeholder_ip(ip) { errs.push([l, "ip is not a placeholder (use 192.0.2.x / 198.51.100.x / 203.0.113.x, 10.0.X.Y or <PLACEHOLDER>; real values belong in config/devices.yaml on the edge box)"]); }
+              else if !strict && !(is_ip(ip) || is_placeholder_ip(ip)) { errs.push([l, "ip is not a valid IP address"]); }
+              else if type_of(proto) == "string" && !IP_PROTOCOLS.contains(proto) { warns.push([l, "ip set on a non-IP protocol device"]); }
+            }
+            let mac = d.mac;
+            if type_of(mac) != "()" {
+              if type_of(mac) != "string" { errs.push([l, "mac must be a quoted string"]); }
+              else if strict && !is_placeholder_mac(mac) { errs.push([l, "mac is not a placeholder (use aa:bb:cc:xx:xx:xx or <PLACEHOLDER>)"]); }
+              else if !is_angle(mac) && !is_valid_mac(mac) { errs.push([l, "mac is not a valid MAC address"]); }
+              else if !is_angle(mac) {
+                let n = norm_mac(mac);
+                if n in macs { errs.push([l, "duplicate mac (same value as " + show(macs[n]) + ")"]); } else { macs[n] = d.device_id; }
+              }
+            }
+            let alias = d.credential_alias;
+            if type_of(alias) != "()" && !is_gsm_ref(alias, strict) && !creds.contains(alias) {
+              errs.push([l, "credential_alias must be a declared alias in `credentials` or a gsm://<GCP_PROJECT>/... reference (never a literal secret)"]);
+            }
+            let dep = d.cloud_dependency;
+            if type_of(dep) != "()" && !(dep in clouds) { errs.push([l, "cloud_dependency " + show(dep) + " is not a declared cloud_services entry"]); }
+            if "monitored" in d && type_of(d.monitored) != "bool" { errs.push([l, "monitored must be true or false"]); }
+            let hb = d.heartbeat_window_minutes;
+            if type_of(hb) != "()" && !(type_of(hb) == "i64" && hb > 0) { errs.push([l, "heartbeat_window_minutes must be a positive integer"]); }
+            if type_of(d.power) != "()" && !POWER.contains(d.power) { errs.push([l, "power must be one of " + join(POWER, ", ")]); }
+            let inst = d.install_date;
+            if type_of(inst) != "()" && !is_angle(inst) {
+              let okd = type_of(inst) == "string" && inst.len() == 10;
+              if okd { for (ch, i) in inst.chars() { if i == 4 || i == 7 { if ch != '-' { okd = false; } } else if !is_digit(ch) { okd = false; } } }
+              if !okd { errs.push([l, "install_date must be YYYY-MM-DD or a <PLACEHOLDER>"]); }
+            }
+            errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"]);
+          }
+          if dents.len() > 0 && edge_count != 1 { errs.push(["devices", "exactly one device_type: edge_box is required (found " + edge_count + ")"]); }
+          // links
+          let seen_pairs = #{};
+          r = entries(inv, "network_links", true); errs += r[1];
+          for pair in r[0] {
+            let k = pair[1];
+            let l = "network_links[" + pair[0] + "] " + show(k["from"]) + "->" + show(k["to"]);
+            for end in ["from", "to"] {
+              let n = k[end];
+              if !(type_of(n) == "string" && (n in dev_ids || n in clouds)) { errs.push([l, end + " " + show(n) + " is not a declared device or cloud service"]); }
+            }
+            if k["from"] == k["to"] { errs.push([l, "self-link"]); }
+            if !LINK_MEDIA.contains(k.medium) { errs.push([l, "medium " + show(k.medium) + " must be one of " + join(LINK_MEDIA, ", ")]); }
+            if type_of(k.vlan) != "()" && !vlans.contains(k.vlan) { errs.push([l, "vlan " + show(k.vlan) + " is not a declared VLAN"]); }
+            if type_of(k.vlans) != "()" {
+              let bad = type_of(k.vlans) != "array";
+              if !bad { for t in k.vlans { if !vlans.contains(t) { bad = true; } } }
+              if bad { errs.push([l, "vlans must be a list of declared VLANs"]); }
+            }
+            let a = "" + k["from"]; let b = "" + k["to"];
+            let key = if a < b { a + "|" + b } else { b + "|" + a };
+            if key in seen_pairs { errs.push([l, "duplicate link (also network_links[" + seen_pairs[key] + "])"]); }
+            seen_pairs[key] = pair[0];
+            errs += scan(l, k, "", strict, []);
+          }
+          // health policy
+          let pol = inv.health_policy;
+          if type_of(pol) == "map" {
+            for key in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] {
+              if type_of(pol[key]) != "()" && !is_pos_num(pol[key]) { errs.push(["health_policy", key + " must be a positive number"]); }
+            }
+            let bt = pol.window_minutes_by_type;
+            if type_of(bt) != "()" {
+              let bad = type_of(bt) != "map";
+              if !bad { for t in bt.keys() { if !is_pos_num(bt[t]) { bad = true; } } }
+              if bad { errs.push(["health_policy", "window_minutes_by_type must map device_type -> positive minutes"]); }
+            }
+          } else if type_of(pol) != "()" { errs.push(["health_policy", "must be a mapping"]); }
+          // unknown sections: warned AND scanned (must not smuggle secrets / real network data into git)
+          for key in inv.keys() {
+            if !SECTIONS.contains(key) {
+              warns.push([key_label(key), "unknown top-level section (ignored)"]);
+              let wrapped = #{};
+              wrapped[key] = inv[key];
+              errs += scan(key_label(key), wrapped, "", strict, []);
+            }
+          }
+        }
+        let e = []; for x in errs { e.push(x[0] + ": " + x[1]); }
+        let w = []; for x in warns { w.push(x[0] + ": " + x[1]); }
+        let counts = #{};
+        if type_of(inv) == "map" {
+          for s in ["zones", "rooms", "devices", "network_links"] { counts[s] = if type_of(inv[s]) == "array" { inv[s].len() } else { 0 }; }
+        }
+        #{ ok: e.len() == 0, mode: mode, errors: e, warnings: w, counts: counts, inventory: if e.len() == 0 { inv } else { () } }

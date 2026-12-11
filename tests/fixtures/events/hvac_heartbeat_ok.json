@@ -1,0 +1,8 @@
+{
+  "device_id": "hvac_room1_01",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:10:00Z",
+  "correlation_id": "test-corr-0202",
+  "subject": "iot.events.heartbeat.hvac_room1_01",
+  "payload": { "status": "ok", "safety_critical": false }
+}

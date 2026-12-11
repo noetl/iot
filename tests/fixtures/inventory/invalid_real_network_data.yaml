@@ -1,9 +1,10 @@
 # Test fixture (spec 001, SC-004): real-looking network data in a git-tracked inventory.
 # Real-looking values are NEVER committed, not even in tests: the @@...@@ tokens are substituted at test time by
-# tests/unit/_support.py (REAL_LOOKING_IP / REAL_LOOKING_PUBLIC_IP / REAL_LOOKING_MAC) so tests/check_repo.py
-# keeps scanning this file clean.
-# Expected (placeholder-only mode): rejected; errors name 'hvac_room1_01' (ip), 'energy_main_01' (mac) and
-#   'cam_exterior_01' (stream_url host). Expected (--edge mode, real config on the edge box): accepted.
+# the `prep` step of tests/playbooks/spec001_suite.yaml (values built with shell arithmetic into .noetl/test/,
+# git-ignored) so tests/check_repo.py keeps scanning this file clean.
+# Expected (mode git, placeholder-only): rejected; errors name 'hvac_room1_01' (ip), 'energy_main_01' (mac) and
+#   'cam_exterior_01' (stream_url host), without echoing the values. Expected (mode edge, real config on the edge
+#   box): accepted.
 version: 1
 zones:
   - { zone_id: guest-wing, name: Guest wing }

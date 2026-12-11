@@ -1,9 +1,9 @@
 # DRAFT inventory template (spec 001). Copy to config/devices.yaml (git-ignored) and fill locally.
 # Placeholders only: never commit real IPs, MACs, serials, SSIDs or credentials.
 # IPs: use 192.0.2.x / 198.51.100.x / 203.0.113.x (RFC 5737) or 10.0.X.Y in examples. MACs: aa:bb:cc:xx:xx:xx.
-# Format: specs/001-device-inventory-topology/data-model.md. Validate locally:
-#   python3 -m iot.inventory validate config/devices.example.yaml          # placeholder-only (git) mode
-#   python3 -m iot.inventory validate config/devices.yaml --edge           # real config on the edge box
+# Format: specs/001-device-inventory-topology/data-model.md. Validate locally (noetl CLI >= 9.19, no database):
+#   noetl run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory=config/devices.example.yaml
+#   noetl run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory=config/devices.yaml --set mode=edge
 version: 1
 zones:
   - { zone_id: main-house, name: Main house }

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Lightweight repo checks (stdlib + PyYAML). Exit non-zero on any failure.
 
-- playbooks/**/*.yaml: apiVersion/kind/metadata.name, workflow with `start`, every `next` target exists,
-  known tool kinds, DRAFT header.
+- playbooks/**/*.yaml (+ tests/playbooks/**/*.yaml): apiVersion/kind/metadata.name, workflow with `start`, every
+  `next` target exists, known tool kinds, DRAFT header (playbooks/ only), `kind: playbook` relative paths exist.
 - subscriptions/**/*.yaml: apiVersion/kind/metadata.name, spec.stream/consumer, dispatch.playbook exists.
-- config/*.yaml: parses; config/devices.example.yaml passes the spec 001 inventory validator (placeholder-only
-  mode) and has no topology/segmentation violations (iot/inventory, stdlib + PyYAML).
+- config/*.yaml: parses; config/devices.example.yaml static sanity only (sections present, unique device ids,
+  credentials are gsm:// references). Inventory VALIDATION lives in playbooks/inventory/inventory_validate.yaml
+  (run by tests/run_local.sh), not here.
+- Spec 001 is playbook-native: no Python package (`iot/`), no `tests/unit/`, no `kind: python` in
+  playbooks/inventory or playbooks/ingest, no .py files besides this checker and spec-kit tooling.
 - All text files: no secret-looking strings, real private IPs, real MACs, rtsp:// with credentials.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
@@ -26,7 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 errors: list[str] = []
 
 TOOL_KINDS = {"noop", "shell", "http", "postgres", "duckdb", "python", "playbook", "sink", "rhai", "agent", "mcp", "auth"}
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
+SPEC001_PLAYBOOK_DIRS = ("playbooks/inventory", "playbooks/ingest")  # local-runnable: no `kind: python`
+# .noetl/ is the git-ignored local output dir (generated SQL, topology, test fixtures with runtime-built values)
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".noetl"}
 TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".json", ".sql", ".py", ".sh", ".txt", ".toml", ".cfg", ".ini", ""}
 
 SPEC_SECTIONS = [
@@ -87,9 +92,10 @@ def next_targets(nxt) -> list[str]:
 
 
 def check_playbooks() -> int:
-    files = sorted((ROOT / "playbooks").glob("**/*.yaml"))
+    files = sorted((ROOT / "playbooks").glob("**/*.yaml")) + sorted((ROOT / "tests" / "playbooks").glob("**/*.yaml"))
     for path in files:
-        if "DRAFT" not in path.read_text(encoding="utf-8").splitlines()[0]:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("playbooks/") and "DRAFT" not in path.read_text(encoding="utf-8").splitlines()[0]:
             err(path, "first line must be the DRAFT header comment")
         doc = load_yaml(path)
         if doc is None or not check_header(path, doc, "noetl.io/v2", "Playbook"):
@@ -107,9 +113,17 @@ def check_playbooks() -> int:
             if not isinstance(step, dict) or not step.get("step"):
                 err(path, "every workflow item needs `step`")
                 continue
-            kind = (step.get("tool") or {}).get("kind")
+            tool = step.get("tool") or {}
+            kind = tool.get("kind")
             if kind not in TOOL_KINDS:
                 err(path, f"step {step['step']}: unknown tool kind {kind!r}")
+            if kind == "python" and rel.startswith(SPEC001_PLAYBOOK_DIRS):
+                err(path, f"step {step['step']}: `kind: python` is not allowed in spec 001 playbooks "
+                          "(must run with `noetl run --runtime local`; use kind: rhai)")
+            sub = tool.get("path")
+            if kind == "playbook" and isinstance(sub, str) and "{{" not in sub and sub.endswith(".yaml") \
+                    and not (path.parent / sub).resolve().is_file():
+                err(path, f"step {step['step']}: sub-playbook {sub!r} not found")
             for t in next_targets(step.get("next")):
                 if t not in names:
                     err(path, f"step {step['step']}: next target {t!r} does not exist")
@@ -238,25 +252,45 @@ def check_acceptance(spec_names: set[str]) -> int:
 
 # --- spec 001 inventory -----------------------------------------------------------------------------------
 def check_inventory_example() -> int:
+    """Static sanity only. The real validation is playbooks/inventory/inventory_validate.yaml (tests/run_local.sh)."""
     path = ROOT / "config" / "devices.example.yaml"
     if not path.is_file():
         err(path, "missing inventory template")
         return 0
-    sys.path.insert(0, str(ROOT))
-    try:
-        from iot.inventory import build_topology, validate_inventory
-    except ImportError as e:  # pragma: no cover
-        err(path, f"cannot import iot.inventory: {e}")
-        return 0
     inv = load_yaml(path)
-    result = validate_inventory(inv, placeholder_only=True)
-    for issue in result.errors:
-        err(path, f"inventory: {issue}")
-    if result.ok:
-        topo = build_topology(inv)
-        for v in topo["violations"]:
-            err(path, f"topology: {v['code']} {v['node'] or '-'}: {v['message']}")
-    return len((inv or {}).get("devices") or []) if isinstance(inv, dict) else 0
+    if not isinstance(inv, dict):
+        err(path, "inventory template must be a mapping")
+        return 0
+    for section in ("zones", "rooms", "vlans", "devices", "network_links"):
+        if not isinstance(inv.get(section), list) or not inv[section]:
+            err(path, f"section {section!r} must be a non-empty list")
+    ids = [d.get("device_id") for d in inv.get("devices") or [] if isinstance(d, dict)]
+    if len(ids) != len(set(ids)):
+        err(path, "duplicate device_id")
+    for alias, ref in (inv.get("credentials") or {}).items():
+        if not (isinstance(ref, str) and ref.startswith("gsm://<GCP_PROJECT>/")):
+            err(path, f"credentials {alias}: must be a gsm://<GCP_PROJECT>/... reference")
+    return len(ids)
+
+
+def check_no_python_package() -> None:
+    """Spec 001 is implemented as NoETL playbooks (owner, 2026-12-11): keep a Python package from sneaking back."""
+    for d in ("iot", "tests/unit"):
+        if (ROOT / d).exists() and any((ROOT / d).rglob("*.py")):
+            errors.append(f"{d}/: Python code for spec 001 is not allowed (implement it as playbooks)")
+    allowed = {Path(__file__).resolve()}
+    for path in ROOT.rglob("*.py"):
+        rel = path.relative_to(ROOT)
+        if any(p in SKIP_DIRS for p in rel.parts) or rel.parts[0] == ".specify" or path.resolve() in allowed:
+            continue
+        err(path, "unexpected Python file (spec 001 logic lives in playbooks/inventory/*.yaml)")
+    for name in ("inventory_validate.yaml", "topology_check.yaml", "health_evaluate.yaml", "inventory_load.yaml",
+                 "device_health_sweep.yaml"):
+        if not (ROOT / "playbooks" / "inventory" / name).is_file():
+            errors.append(f"playbooks/inventory/{name}: missing spec 001 playbook")
+    for f in ("tests/playbooks/spec001_suite.yaml", "tests/run_local.sh"):
+        if not (ROOT / f).is_file():
+            errors.append(f"{f}: missing spec 001 test entry point")
 
 
 def main() -> int:
@@ -265,6 +299,7 @@ def main() -> int:
     for cfg in sorted((ROOT / "config").glob("*.yaml")):
         load_yaml(cfg)
     n_dev = check_inventory_example()
+    check_no_python_package()
     n_txt = scan_secrets()
     specs = check_specs()
     n_acc = check_acceptance(specs)

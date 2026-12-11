@@ -1,14 +1,15 @@
 # Data Model: Device Inventory & Network Topology (spec 001)
 
-**Status**: Draft · **Code**: `iot/inventory/` · **Schema**: `db/schema.sql` · **Template**: `config/devices.example.yaml`
+**Status**: Draft · **Code**: NoETL playbooks in `playbooks/inventory/` (rhai logic, `noetl run --runtime local`,
+noetl CLI >= 9.19) · **Schema**: `db/schema.sql` · **Template**: `config/devices.example.yaml`
 
 ## 1. Inventory file (YAML, `version: 1`)
 
 The inventory is the authoritative asset register. In git only `config/devices.example.yaml` (placeholders); the
-real `config/devices.yaml` lives on the edge box (git-ignored) and is validated with `--edge` / `placeholder_only:
-false`.
+real `config/devices.yaml` lives on the edge box (git-ignored) and is validated with `--set mode=edge` (default
+`mode=git` = placeholder-only).
 
-| Section | Shape | Rules (validator: `iot/inventory/validate.py`) |
+| Section | Shape | Rules (validator: `playbooks/inventory/inventory_validate.yaml`) |
 |---------|-------|-----------------------------------------------|
 | `zones` | `[{zone_id, name}]` | unique `zone_id` (`[a-z0-9][a-z0-9_-]*`) |
 | `rooms` | `[{room_id, zone_id, kind}]` | unique; `zone_id` declared; `kind` ∈ guest_room, common, utility, exterior, staff |
@@ -44,7 +45,7 @@ Secrets: any field named like password/secret/token/api_key/psk/lock_code/pin wi
 values and URLs with embedded credentials are rejected in both modes. Error messages name the entry and field, never
 the value.
 
-## 2. Topology (`iot/inventory/topology.py`)
+## 2. Topology (`playbooks/inventory/topology_check.yaml`)
 
 - Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, traversed undirected.
 - BFS from the edge box over devices only → `parent`, `hops`, `path` (device … edge-box). Cloud nodes are never on a
@@ -63,10 +64,12 @@ the value.
 | `GUEST_REACHES_VLAN` | critical | `vlan_routes` let guest reach mgmt/iot/cameras (transitively; message shows the chain) |
 
 - Warnings: `LINK_VLAN_MISMATCH` (uplink does not carry the device's VLAN), `CAMERA_NOT_ON_CAMERAS_VLAN`.
-- Output: JSON-serialisable dict (`edge_box`, `vlans`, `nodes`, `links`, `violations`, `warnings`, `ok`) and a
-  Mermaid flowchart (`render_mermaid`, optional health overlay) for the dashboard (FR-009, spec 014).
+- Output (`topology` step result, also `<out_dir>/topology.json`): `edge_box`, `vlans`, `nodes`, `links`,
+  `violations`, `warnings`, `alerts` (one per critical violation), `blocking: false`, `ok`, `health_policy`,
+  `inventory`, and a Mermaid flowchart (`mermaid`, also `<out_dir>/topology.mmd`) for the dashboard (FR-009, spec
+  014). Health overlay classes are not rendered yet (tasks.md T022a).
 
-## 3. Health (`iot/inventory/health.py`)
+## 3. Health (`playbooks/inventory/health_evaluate.yaml`)
 
 | Status | Rule (in precedence order) |
 |--------|----------------------------|
@@ -109,14 +112,16 @@ Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `d
 `room_change`, `device_deactivated`, `segmentation_violation`, `health_transition`, `alert_raised`,
 `alert_resolved`, `task_opened`, `task_closed`. Inventory-level events use `device_id = 'inventory'`.
 
-## 5. Sweep read shape (`device_health_sweep.yaml` → `sweep_from_db_state`)
+## 5. Playbook inputs and results (local runtime)
 
-```json
-{"now": "...", "devices": [{"device_id": "...", "device_type": "...", "room_id": "...", "vlan": "...",
-  "safety_critical": true, "monitored": true, "heartbeat_window_minutes": null, "cloud_dependency": null,
-  "last_seen_at": "...", "battery_pct": "87", "cloud_reachable": null}],
- "links": [{"from_node": "...", "to_node": "...", "medium": "...", "vlan": null}],
- "health": [{"device_id": "...", "status": "online"}],
- "open_alerts": [{"device_id": "...", "kind": "device_offline"}],
- "open_tasks": [{"device_id": "...", "kind": "replace_battery"}]}
-```
+| Playbook | Workload inputs (strings) | Result step → shape |
+|----------|---------------------------|---------------------|
+| `inventory_validate.yaml` | `inventory` (path), `mode` (`git`\|`edge`) | `validate` → `{ok, mode, errors[], warnings[], counts, inventory}` (`inventory` only when ok) |
+| `topology_check.yaml` | `inventory`, `mode`, `out_dir`, `write_files` | `topology` → section 2 (`valid: false` + `errors` when validation failed) |
+| `health_evaluate.yaml` | `inventory`, `now` (ISO-8601 UTC), `events_dir` or `event_files`, `previous` (JSON map id→status), `open_alerts` / `open_tasks` (JSON lists of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides, `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_raise, alerts_resolve, tasks_open, tasks_resolve, summary{counts, critical, severity}, sql}` |
+| `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
+| `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply` | `sweep` → the `evaluate` result |
+
+Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,
+`payload.battery_pct`, `payload.last_seen_at`, `payload.cloud_reachable`). The DB-backed sweep inputs (previous
+statuses, open alerts/tasks, last_seen/battery from `iot.device`) are not read from Postgres yet (tasks.md T044).

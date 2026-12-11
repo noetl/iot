@@ -1,0 +1,356 @@
+# Spec 001 test suite — playbook-native, local runtime, no database, no network, no Python.
+#
+#   noetl run tests/playbooks/spec001_suite.yaml --runtime local        # from the repo root (noetl CLI >= 9.19)
+#   bash tests/run_local.sh                                             # same + dsl validate + PASS/FAIL per case
+#
+# Runs the spec 001 playbooks with `kind: playbook` against tests/fixtures/{inventory,events}, then the `check` step
+# (rhai) asserts the expected outcome of every case and returns {cases: [{id, tc, pass, detail}], passed, failed}.
+# Any failed case routes to `fail`, which stops the run with a non-zero exit and the list of failed cases.
+# Case ids map to the TCs in tests/acceptance/001-device-inventory-topology.md.
+# Real-looking network values are never committed: `prep` builds them at run time (shell arithmetic) into
+# .noetl/test/ (git-ignored) from the @@TOKENS@@ in tests/fixtures/inventory/invalid_real_network_data.yaml.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: spec001_suite
+  path: iot/tests/spec001_suite
+  description: Spec 001 acceptance cases for the inventory/topology/health playbooks (local runtime).
+workload:
+  fx: tests/fixtures/inventory
+  ev: tests/fixtures/events
+  out: .noetl/test
+  now: "2026-12-09T04:15:00Z"
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: prep } ] }
+
+  - step: prep
+    tool:
+      kind: shell
+      command: |
+        set -e
+        rm -rf "{{ workload.out }}"
+        mkdir -p "{{ workload.out }}"
+        priv="$((170 + 2)).$((15 + 1)).$((4)).$((7))"
+        pub="$((200 + 9)).$((80 + 5)).$((100 + 28)).$((9))"
+        mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 60 34 251 1 2 3)
+        sed -e "s/@@REAL_LOOKING_IP@@/$priv/" -e "s/@@REAL_LOOKING_PUBLIC_IP@@/$pub/" -e "s/@@REAL_LOOKING_MAC@@/$mac/" \
+          "{{ workload.fx }}/invalid_real_network_data.yaml" > "{{ workload.out }}/real_network.yaml"
+        printf '{"priv":"%s","pub":"%s","mac":"%s"}\n' "$priv" "$pub" "$mac"
+    next: { arcs: [ { step: l_example } ] }
+
+  # ---------------- inventory load (validate + topology + SQL) ----------------
+  - step: l_example
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: config/devices.example.yaml, correlation_id: "test-corr.001:a", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_example" } }
+    next: { arcs: [ { step: l_example2 } ] }
+  - step: l_example2
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: config/devices.example.yaml, correlation_id: "test-corr.001:a", fail_on_invalid: "false", write_files: "false" } }
+    next: { arcs: [ { step: l_minimal } ] }
+  - step: l_minimal
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/valid_minimal.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_minimal" } }
+    next: { arcs: [ { step: l_missing_room } ] }
+  - step: l_missing_room
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_missing_room.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_missing_room" } }
+    next: { arcs: [ { step: l_secret } ] }
+  - step: l_secret
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_literal_secret.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_secret" } }
+    next: { arcs: [ { step: l_secret_keys } ] }
+  - step: l_secret_keys
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_secret_keys.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_secret_keys" } }
+    next: { arcs: [ { step: l_dup_id } ] }
+  - step: l_dup_id
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_duplicate_id.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_dup_id" } }
+    next: { arcs: [ { step: l_dup_mac } ] }
+  - step: l_dup_mac
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_duplicate_mac.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_dup_mac" } }
+    next: { arcs: [ { step: l_refs } ] }
+  - step: l_refs
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_references.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_refs" } }
+    next: { arcs: [ { step: l_cam_room } ] }
+  - step: l_cam_room
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_camera_in_guest_room.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_cam_room" } }
+    next: { arcs: [ { step: l_real_git } ] }
+  - step: l_real_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.out }}/real_network.yaml", mode: git, fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_real_git" } }
+    next: { arcs: [ { step: l_real_edge } ] }
+  - step: l_real_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.out }}/real_network.yaml", mode: edge, fail_on_invalid: "false", write_files: "false" } }
+    next: { arcs: [ { step: l_guest_vlan } ] }
+  - step: l_guest_vlan
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/violation_guest_vlan_devices.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_guest_vlan" } }
+    next: { arcs: [ { step: l_bad_corr } ] }
+  - step: l_bad_corr
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", correlation_id: "bad'; DROP TABLE iot.device;--", fail_on_invalid: "false", write_files: "false" } }
+    next: { arcs: [ { step: t_example } ] }
+
+  # ---------------- topology ----------------
+  - step: t_example
+    tool: { kind: playbook, path: ../../playbooks/inventory/topology_check.yaml, return_result: true, result_step: topology,
+            args: { inventory: config/devices.example.yaml, out_dir: "{{ workload.out }}/t_example" } }
+    next: { arcs: [ { step: t_guest_mgmt } ] }
+  - step: t_guest_mgmt
+    tool: { kind: playbook, path: ../../playbooks/inventory/topology_check.yaml, return_result: true, result_step: topology,
+            args: { inventory: "{{ workload.fx }}/violation_guest_reaches_mgmt.yaml", write_files: "false" } }
+    next: { arcs: [ { step: h_online } ] }
+
+  # ---------------- health (inventory: health_small.yaml, now = workload.now) ----------------
+  - step: h_online
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/h_online",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json,{{ workload.ev }}/motion_battery_ok.json,{{ workload.ev }}/window_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_degraded } ] }
+  - step: h_degraded
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_battery_low.json" } }
+    next: { arcs: [ { step: h_offline } ] }
+  - step: h_offline
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/h_offline",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/leak_heartbeat_25min_ago.json,{{ workload.ev }}/window_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_override } ] }
+  - step: h_override
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", default_window_minutes: "20",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/leak_heartbeat_25min_ago.json,{{ workload.ev }}/window_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_dup_alert } ] }
+  - step: h_dup_alert
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"leak_kitchen_01":"offline"}', open_alerts: '[{"device_id":"leak_kitchen_01","kind":"device_offline"}]',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/leak_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_cloud } ] }
+  - step: h_cloud
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/cloud_unreachable.json" } }
+    next: { arcs: [ { step: h_cloud_list } ] }
+  - step: h_cloud_list
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", unreachable_clouds: mrcool-cloud,
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
+    next: { arcs: [ { step: h_parent } ] }
+  - step: h_parent
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_missing.json,{{ workload.ev }}/sensor_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
+    next: { arcs: [ { step: h_recover } ] }
+  - step: h_recover
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/h_recover",
+                    previous: '{"leak_kitchen_01":"offline","motion_common_01":"degraded"}',
+                    open_alerts: '[{"device_id":"leak_kitchen_01","kind":"device_offline"}]',
+                    open_tasks: '[{"device_id":"motion_common_01","kind":"replace_battery"}]',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_heartbeat_ok.json,{{ workload.ev }}/motion_battery_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json,{{ workload.ev }}/window_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_watchdog } ] }
+  - step: h_watchdog
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_heartbeat_missing.json" } }
+    next: { arcs: [ { step: s_sweep } ] }
+  - step: s_sweep
+    tool: { kind: playbook, path: ../../playbooks/inventory/device_health_sweep.yaml, return_result: true, result_step: sweep,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/s_sweep",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_battery_low.json" } }
+    next: { arcs: [ { step: i_missing } ] }
+
+  # ---------------- ingest normalization (rhai; DB steps not run: apply defaults to "false") ----------------
+  - step: i_missing
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:00:00Z", correlation_id: "test-corr-0003",
+                    payload: '{"status":"missing","last_seen_at":"2026-12-09T03:30:00Z","cloud_reachable":false}' } }
+    next: { arcs: [ { step: i_ok } ] }
+  - step: i_ok
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "x'; DROP TABLE iot.event;--",
+                    payload: '{"status":"ok","battery_pct":87}' } }
+    next: { arcs: [ { step: files } ] }
+
+  - step: files
+    tool:
+      kind: shell
+      command: |
+        o="{{ workload.out }}"
+        printf '{'
+        sep=""
+        for f in l_example/inventory_load.sql l_minimal/inventory_load.sql l_guest_vlan/inventory_load.sql \
+                 l_missing_room/inventory_load.sql l_secret/inventory_load.sql l_secret_keys/inventory_load.sql \
+                 l_dup_id/inventory_load.sql l_dup_mac/inventory_load.sql l_refs/inventory_load.sql \
+                 l_cam_room/inventory_load.sql l_real_git/inventory_load.sql l_real_git/topology.json \
+                 t_example/topology.mmd t_example/topology.json h_offline/health_sweep.sql h_recover/health_sweep.sql \
+                 s_sweep/health_sweep.sql; do
+          if [ -s "$o/$f" ]; then v=true; else v=false; fi
+          printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
+        done
+        printf ',"mmd_head":"%s"' "$(head -1 "$o/t_example/topology.mmd" 2>/dev/null)"
+        printf ',"h_offline_alert_sql":%s' "$(grep -q "INSERT INTO iot.alert" "$o/h_offline/health_sweep.sql" 2>/dev/null && echo true || echo false)"
+        printf '}\n'
+    next: { arcs: [ { step: check } ] }
+
+  - step: check
+    tool:
+      kind: rhai
+      args:
+        j_prep: "{{ prep.data }}"
+        j_files: "{{ files.data }}"
+        j_l_example: "{{ l_example.data }}"
+        j_l_example2: "{{ l_example2.data }}"
+        j_l_minimal: "{{ l_minimal.data }}"
+        j_l_missing_room: "{{ l_missing_room.data }}"
+        j_l_secret: "{{ l_secret.data }}"
+        j_l_secret_keys: "{{ l_secret_keys.data }}"
+        j_l_dup_id: "{{ l_dup_id.data }}"
+        j_l_dup_mac: "{{ l_dup_mac.data }}"
+        j_l_refs: "{{ l_refs.data }}"
+        j_l_cam_room: "{{ l_cam_room.data }}"
+        j_l_real_git: "{{ l_real_git.data }}"
+        j_l_real_edge: "{{ l_real_edge.data }}"
+        j_l_guest_vlan: "{{ l_guest_vlan.data }}"
+        j_l_bad_corr: "{{ l_bad_corr.data }}"
+        j_t_example: "{{ t_example.data }}"
+        j_t_guest_mgmt: "{{ t_guest_mgmt.data }}"
+        j_h_online: "{{ h_online.data }}"
+        j_h_degraded: "{{ h_degraded.data }}"
+        j_h_offline: "{{ h_offline.data }}"
+        j_h_override: "{{ h_override.data }}"
+        j_h_dup_alert: "{{ h_dup_alert.data }}"
+        j_h_cloud: "{{ h_cloud.data }}"
+        j_h_cloud_list: "{{ h_cloud_list.data }}"
+        j_h_parent: "{{ h_parent.data }}"
+        j_h_recover: "{{ h_recover.data }}"
+        j_h_watchdog: "{{ h_watchdog.data }}"
+        j_s_sweep: "{{ s_sweep.data }}"
+        j_i_missing: "{{ i_missing.data }}"
+        j_i_ok: "{{ i_ok.data }}"
+      code: |
+        fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
+        fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
+        fn count(list, sub) { let n = 0; if type_of(list) != "array" { return 0; } for x in list { if type_of(x) == "string" && x.contains(sub) { n += 1; } } n }
+        fn codes(list) { let o = []; for x in list { o.push(x.code); } o }
+        fn ids_of(list) { let o = []; for x in list { o.push(x.device_id); } o }
+        fn tc_case(id, tc, ok, detail) { #{ id: id, tc: tc, pass: ok, detail: if ok { "" } else { detail } } }
+        fn rejected(r, needles) {
+          if r.ok != false || r.sql != "" { return false; }
+          for n in needles { if !has(r.errors, n) { return false; } }
+          true
+        }
+        let fx = p(j_files); let prep_v = p(j_prep);
+        let c = [];
+        // --- US1 load / validation ---
+        let r = p(j_l_example);
+        c.push(tc_case("load-example-valid", "TC-001-01", r.ok == true && r.counts.devices == 19 && fx["l_example/inventory_load.sql"] == true && r.sql.contains("'inventory_load'") && r.sql.contains("test-corr.001:a"), to_json(r.errors)));
+        let r2 = p(j_l_example2);
+        c.push(tc_case("load-sql-single-tx-idempotent", "TC-001-17", r.sql.starts_with("-- generated") && count(r.sql.split("\n"), "BEGIN;") == 1 && r.sql.ends_with("COMMIT;\n") && r.sql.contains("WHERE NOT EXISTS (SELECT 1 FROM iot.device WHERE device_id = 'edge-box')") && r.sql.contains("IS DISTINCT FROM ROW(") && r.sql == r2.sql, "SQL not single-transaction/conditional/deterministic"));
+        c.push(tc_case("load-room-change-history", "TC-001-03/19", r.sql.contains("'room_change'") && r.sql.contains("UPDATE iot.device_room_history SET valid_to = now()") && r.sql.contains("INSERT INTO iot.device_room_history") && r.sql.contains("ON CONFLICT (device_id) DO UPDATE SET"), "room change / history SQL missing"));
+        c.push(tc_case("load-deactivate-never-delete", "FR-003 owner 2026-12-10", r.sql.contains("UPDATE iot.device SET active = false") && r.sql.contains("'device_deactivated'") && !r.sql.contains("DELETE FROM iot.device ") && r.sql.contains("resolution = 'deactivated'"), "deactivation SQL wrong"));
+        let m = p(j_l_minimal);
+        c.push(tc_case("load-minimal-valid", "TC-001-01", m.ok == true && fx["l_minimal/inventory_load.sql"] == true, to_json(m.errors)));
+        r = p(j_l_missing_room);
+        c.push(tc_case("reject-missing-room", "TC-001-02", rejected(r, ["devices[2] 'leak_kitchen_01': room_id (room assignment) is required", "'motion_attic_01': room_id 'attic' is not a declared room"]) && fx["l_missing_room/inventory_load.sql"] == false, to_json(r.errors)));
+        r = p(j_l_secret);
+        c.push(tc_case("reject-literal-secret", "TC-001-02", rejected(r, ["'lock_room1_01': credential_alias", "'hvac_room1_01': field 'wifi_psk' looks like a literal secret"]) && !to_json(r).contains("Hunter2") && !to_json(r).contains("correct-horse") && fx["l_secret/inventory_load.sql"] == false, to_json(r.errors)));
+        r = p(j_l_secret_keys);
+        c.push(tc_case("reject-secret-keys-camel-unknown-section", "TC-001-02", rejected(r, ["field 'wifiPassword'", "field 'adminPw'", "field 'apiToken'", "field 'wifi_passphrase'", "field 'doorPin'", "extras: field 'extras.router_admin_pass'"]) && !has(r.errors, "ping_ms") && !has(r.errors, "spin_rate") && !has(r.errors, "bypass_mode") && !to_json(r).contains("DUMMY_VALUE"), to_json(r.errors)));
+        r = p(j_l_dup_id);
+        c.push(tc_case("reject-duplicate-id", "TC-001-10", rejected(r, ["devices[3] 'leak_kitchen_01': duplicate device_id (first defined at devices[2])"]), to_json(r.errors)));
+        r = p(j_l_dup_mac);
+        c.push(tc_case("reject-duplicate-mac", "TC-001-11", rejected(r, ["'energy_main_01': duplicate mac (same value as 'hvac_room1_01')"]) && !to_json(r).contains("aa:bb:cc"), to_json(r.errors)));
+        r = p(j_l_refs);
+        c.push(tc_case("reject-bad-references", "TC-001-13", rejected(r, ["rooms[1] 'attic': zone_id", "'leak_kitchen_01': protocol", "'leak_kitchen_01': safety_critical must be true or false", "'motion_kitchen_01': vlan 'lab' is not a declared VLAN", "'hvac_room1_01': vlan is required for IP devices", "'hvac_room1_01': cloud_dependency", "exactly one device_type: edge_box is required (found 2)", "network_links[1] 'ghost_device_01'->'edge-box': from"]), to_json(r.errors)));
+        r = p(j_l_cam_room);
+        c.push(tc_case("reject-camera-in-guest-room-blocks", "TC-001-20", rejected(r, ["'cam_room1_01': cameras/audio capture devices are never allowed in a guest room"]) && fx["l_cam_room/inventory_load.sql"] == false, to_json(r.errors)));
+        r = p(j_l_real_git);
+        let leaked = to_json(r).contains(prep_v.priv) || to_json(r).contains(prep_v.pub) || to_json(r).contains(prep_v.mac);
+        c.push(tc_case("reject-real-network-data-git-mode", "TC-001-12", rejected(r, ["'hvac_room1_01': ip is not a placeholder", "'energy_main_01': mac is not a placeholder", "'cam_exterior_01': field 'stream_url' contains a real-looking URL host"]) && !leaked && fx["l_real_git/inventory_load.sql"] == false && fx["l_real_git/topology.json"] == false, if leaked { "a real-looking value was echoed" } else { to_json(r.errors) }));
+        r = p(j_l_real_edge);
+        c.push(tc_case("accept-real-network-data-edge-mode", "TC-001-12", r.ok == true, to_json(r.errors)));
+        r = p(j_l_guest_vlan);
+        c.push(tc_case("guest-vlan-safety-critical-alerts-not-blocks", "TC-001-05/14", r.ok == true && codes(r.violations).contains("SAFETY_CRITICAL_ON_GUEST_VLAN") && codes(r.violations).contains("CAMERA_ON_GUEST_VLAN") && r.critical_violations == 2 && r.sql.contains("'segmentation_violation'") && r.sql.contains("INSERT INTO iot.alert") && fx["l_guest_vlan/inventory_load.sql"] == true, to_json(r.violations)));
+        r = p(j_l_bad_corr);
+        c.push(tc_case("correlation-id-sanitized-and-sql-escaped", "FR-008", r.ok == true && r.correlation_id.starts_with("load-") && !r.sql.contains("DROP TABLE") && r.sql.contains("'Main house (owner''s wing)'"), "correlation id " + r.correlation_id));
+        // --- US2 topology ---
+        let t = p(j_t_example);
+        let all_ok = t.valid == true && t.violations.len() == 0;
+        let leak_inh = false;
+        for n in t.nodes { if n.kind == "device" { if n.reachable != true || type_of(n.vlan) != "string" || n.path[n.path.len() - 1] != "edge-box" { all_ok = false; } if n.id == "leak_kitchen_01" && n.vlan == "iot" && n.vlan_inherited { leak_inh = true; } } }
+        c.push(tc_case("topology-path-and-one-vlan", "TC-001-04", all_ok && leak_inh && t.edge_box == "edge-box", to_json(t.violations)));
+        c.push(tc_case("topology-mermaid-json-files", "TC-001-18", fx["t_example/topology.mmd"] == true && fx["t_example/topology.json"] == true && fx.mmd_head == "flowchart TD" && t.mermaid.contains("subgraph vlan_iot") && t.mermaid.contains("class ") , "mermaid/json output missing"));
+        t = p(j_t_guest_mgmt);
+        let gm = 0; let gi = 0;
+        for v in t.violations { if v.code == "GUEST_REACHES_VLAN" && v.vlan == "mgmt" && v.message.contains("guest -> iot -> mgmt") { gm += 1; } if v.code == "GUEST_REACHES_VLAN" && v.vlan == "iot" { gi += 1; } }
+        c.push(tc_case("guest-vlan-reaches-mgmt", "TC-001-15", gm == 1 && gi == 1 && codes(t.violations).contains("GUEST_NOT_ISOLATED") && t.blocking == false, to_json(t.violations)));
+        // --- US3 health ---
+        let h = p(j_h_online);
+        let all_online = true;
+        for id in ["edge-box", "zigbee-coordinator", "leak_kitchen_01", "motion_common_01", "window_room1_01", "hvac_room1_01"] { if h.status[id] != "online" { all_online = false; } }
+        c.push(tc_case("health-online-and-unmonitored", "FR-006", all_online && h.status["gateway-fw"] == "unmonitored" && h.alerts_raise.len() == 0 && h.summary.severity == "ok", to_json(h.status)));
+        h = p(j_h_degraded);
+        c.push(tc_case("health-degraded-battery-task", "TC-001-07", h.status["motion_common_01"] == "degraded" && ids_of(h.tasks_open) == ["motion_common_01"] && !ids_of(h.alerts_raise).contains("motion_common_01"), to_json(h.status)));
+        h = p(j_h_offline);
+        let leak_alert = (); for a in h.alerts_raise { if a.device_id == "leak_kitchen_01" { leak_alert = a; } }
+        let tr_ok = false; for x in h.transitions { if x.device_id == "leak_kitchen_01" && x.to == "offline" && x.severity == "critical" && x.correlation_id == leak_alert.correlation_id { tr_ok = true; } }
+        c.push(tc_case("health-offline-safety-critical-15min", "TC-001-06/21", h.status["leak_kitchen_01"] == "offline" && type_of(leak_alert) == "map" && leak_alert.severity == "critical" && tr_ok && h.status["window_room1_01"] == "online" && h.policy.safety_critical_window_minutes == 15 && h.policy.default_window_minutes == 60 && fx.h_offline_alert_sql == true, to_json(h.status)));
+        h = p(j_h_override);
+        c.push(tc_case("health-window-configurable", "TC-001-21", h.status["window_room1_01"] == "offline" && h.policy.default_window_minutes == 20.0, to_json(h.status)));
+        h = p(j_h_dup_alert);
+        c.push(tc_case("health-open-alert-not-duplicated", "TC-001-06", h.status["leak_kitchen_01"] == "offline" && !ids_of(h.alerts_raise).contains("leak_kitchen_01") && h.transitions.len() >= 0 && !ids_of(h.transitions).contains("leak_kitchen_01"), to_json(h.alerts_raise)));
+        h = p(j_h_cloud);
+        c.push(tc_case("health-cloud-unreachable-not-offline", "TC-001-09", h.status["hvac_room1_01"] == "cloud-unreachable" && !ids_of(h.alerts_raise).contains("hvac_room1_01"), to_json(h.status)));
+        h = p(j_h_cloud_list);
+        c.push(tc_case("health-cloud-unreachable-from-list", "TC-001-09", h.status["hvac_room1_01"] == "cloud-unreachable", to_json(h.status)));
+        h = p(j_h_parent);
+        let coord = (); for a in h.alerts_raise { if a.device_id == "zigbee-coordinator" { coord = a; } }
+        c.push(tc_case("health-unreachable-via-parent", "TC-001-16", h.status["zigbee-coordinator"] == "offline" && h.status["leak_kitchen_01"] == "unreachable-via-parent" && h.status["motion_common_01"] == "unreachable-via-parent" && h.alerts_raise.len() == 1 && type_of(coord) == "map" && coord.severity == "critical" && coord.details.affected_safety_critical == ["leak_kitchen_01"] && h.states["leak_kitchen_01"].via == "zigbee-coordinator", to_json(h.alerts_raise)));
+        h = p(j_h_recover);
+        let lt = false; for x in h.transitions { if x.device_id == "leak_kitchen_01" && x.from == "offline" && x.to == "online" { lt = true; } }
+        c.push(tc_case("health-recovery-auto-resolve", "TC-001-08", h.status["leak_kitchen_01"] == "online" && lt && ids_of(h.alerts_resolve) == ["leak_kitchen_01"] && h.alerts_resolve[0].resolution.starts_with("auto") && ids_of(h.tasks_resolve) == ["motion_common_01"] && h.sql.contains("UPDATE iot.alert SET status = 'resolved'") && fx["h_recover/health_sweep.sql"] == true, to_json(h.alerts_resolve)));
+        h = p(j_h_watchdog);
+        c.push(tc_case("health-watchdog-missing-does-not-refresh", "TC-001-22", h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:30:00Z", to_json(h.states["leak_kitchen_01"])));
+        h = p(j_s_sweep);
+        c.push(tc_case("sweep-wrapper-local", "FR-006/FR-008", h.valid == true && h.status["motion_common_01"] == "degraded" && h.sql.starts_with("-- generated") && fx["s_sweep/health_sweep.sql"] == true, to_json(h.status)));
+        let im = p(j_i_missing); let io = p(j_i_ok);
+        c.push(tc_case("ingest-watchdog-missing-not-seen", "TC-001-22", im.valid == true && im.seen == false && im.state_patch == #{ cloud_reachable: false } && im.state_remove.len() == 0, to_json(im)));
+        c.push(tc_case("ingest-sign-of-life-clears-cloud-flag", "TC-001-22 / FR-008", io.valid == true && io.seen == true && io.state_remove == ["cloud_reachable"] && io.correlation_id.starts_with("ingest-"), to_json(io)));
+        let failed = []; for x in c { if !x.pass { failed.push(x.id); } }
+        let lines = []; for x in c { lines.push((if x.pass { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.pass { "" } else { " :: " + x.detail })); }
+        #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }
+    next: { arcs: [ { step: report } ] }
+
+  - step: report
+    # Written before the verdict so tests/run_local.sh can print PASS/FAIL per case even when the run fails.
+    tool:
+      kind: shell
+      command: |
+        cat > "{{ workload.out }}/report.json" <<'NOETL_REPORT_EOF'
+        {{ check.data }}
+        NOETL_REPORT_EOF
+    next:
+      arcs:
+        # the local condition evaluator supports ==, != and `in` (no relational operators)
+        - { step: fail, when: "{{ check.failed != 0 }}" }
+        - { step: end, when: "{{ check.failed == 0 }}" }
+
+  - step: fail
+    tool:
+      kind: rhai
+      args: { n: "{{ check.failed }}", ids: "{{ check.failed_ids }}" }
+      code: |
+        throw "spec 001 suite: " + n + " case(s) failed: " + ids;
+
+  - step: end
+    tool: { kind: noop }

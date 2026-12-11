@@ -1,6 +1,14 @@
-# DRAFT — not yet executed against real devices
-# Normalizes a raw device event (from NATS IOT_EVENTS via subscriptions/iot_events.yaml),
-# upserts current device state in Postgres and appends the event to the event log (EHDB mirror table).
+# DRAFT — not yet executed against real devices or a real database.
+# Normalizes a raw device event (from NATS IOT_EVENTS via subscriptions/iot_events.yaml), upserts current device
+# state in Postgres and appends the event to the event log. `normalize` is a pure rhai step (runs with
+# `noetl run --runtime local`); the postgres/playbook steps run only when apply == "true" (edge box / distributed).
+#
+#   noetl run playbooks/ingest/device_event_ingest.yaml --runtime local \
+#     --payload "$(cat tests/fixtures/events/sensor_heartbeat_missing.json)"
+#
+# Spec 001 rule (kept from the review fix): a watchdog "heartbeat missing" report is NOT a sign of life — it must
+# not refresh last_seen_at; only its cloud_reachable flag is merged so the sweep can report cloud-unreachable. Any
+# other event clears a stale cloud_reachable flag unless it reports one itself.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -9,6 +17,7 @@ metadata:
   description: Normalize a device event, upsert device state, append event log row, fan out safety events.
 workload:
   pg_auth: pg_iot
+  apply: "false"
   # Fields below are overwritten by the subscription payload (message.json merged into workload).
   device_id: "<DEVICE_ID>"
   kind: heartbeat
@@ -18,70 +27,60 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
-    next:
-      - step: normalize
+    next: { arcs: [ { step: normalize } ] }
 
   - step: normalize
     tool:
-      kind: python
-      input:
-        device_id: "{{ workload.device_id }}"
-        kind: "{{ workload.kind }}"
-        ts: "{{ workload.ts }}"
-        correlation_id: "{{ workload.correlation_id }}"
-        payload: "{{ workload.payload }}"
+      kind: rhai
       code: |
-        import re
-        import uuid
-        from datetime import datetime
-        allowed = {"leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"}
-        kind = (input_data.get("kind") or "").lower()
-        payload = input_data.get("payload") or {}
-        severity = "info"
-        if kind == "leak" and payload.get("water_leak"):
-            severity = "critical"
-        if kind == "propane" and float(payload.get("ppm", 0) or 0) >= float(payload.get("alarm_ppm", 1000) or 1000):
-            severity = "critical"
-        # Values below are rendered into SQL by upsert_state/reject: only well-formed ids/timestamps pass.
-        device_id = input_data.get("device_id")
-        id_ok = isinstance(device_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", device_id) is not None
-        ts = input_data.get("ts")
-        try:
-            datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
-            ts_ok = re.fullmatch(r"[0-9T:.+ Z-]{10,40}", str(ts)) is not None
-        except ValueError:
-            ts_ok = False
-        corr = input_data.get("correlation_id")
-        if not (isinstance(corr, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", corr)):
-            corr = str(uuid.uuid4())  # empty or unsafe -> fresh id (spec 001 review P2 #3)
-        # A watchdog "heartbeat missing" report is not a sign of life: it must not refresh last_seen_at (spec 001),
-        # but its cloud_reachable flag is still recorded so the sweep can report cloud-unreachable (FR-006).
-        missing = kind == "heartbeat" and str(payload.get("status", "")).lower() == "missing"
-        if missing:
-            state_patch = {k: payload[k] for k in ("cloud_reachable",) if k in payload}
-            state_remove = []
-        else:
-            # any sign of life clears a stale cloud outage unless the event itself reports one
-            state_patch = dict(payload)
-            state_remove = [] if "cloud_reachable" in payload else ["cloud_reachable"]
-        result = {
-            "seen": not missing,
-            "valid": kind in allowed and id_ok and ts_ok,
-            "device_id": device_id if id_ok else "invalid-device-id",
-            "kind": kind if kind in allowed else "unknown",
-            "ts": ts if ts_ok else None,
-            "severity": severity,
-            "correlation_id": corr,
-            "payload": payload,
-            "state_patch": state_patch,
-            "state_remove": state_remove,
+        fn ok_id(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 128 { return false; }
+          for (c, i) in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '_' || c == '-'))) { return false; } }
+          true
         }
+        fn ok_ts(v) {
+          if type_of(v) != "string" || v.len() < 10 || v.len() > 40 { return false; }
+          for (c, i) in v.chars() {
+            if i < 10 { if (i == 4 || i == 7) { if c != '-' { return false; } } else if c < '0' || c > '9' { return false; } }
+            else if !((c >= '0' && c <= '9') || c == 'T' || c == ':' || c == '.' || c == '+' || c == ' ' || c == 'Z' || c == '-') { return false; }
+          }
+          true
+        }
+        fn ok_corr(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 128 { return false; }
+          for c in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') { return false; } }
+          true
+        }
+        let allowed = ["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
+        let kind = if type_of(workload.kind) == "string" { workload.kind.to_lower() } else { "" };
+        let payload = workload.payload;
+        if type_of(payload) == "string" { payload = parse_json(payload); }
+        if type_of(payload) != "map" { payload = #{}; }
+        let severity = "info";
+        if kind == "leak" && payload.water_leak == true { severity = "critical"; }
+        if kind == "propane" {
+          let ppm = if type_of(payload.ppm) == "i64" || type_of(payload.ppm) == "f64" { payload.ppm } else { 0 };
+          let alarm = if type_of(payload.alarm_ppm) == "i64" || type_of(payload.alarm_ppm) == "f64" { payload.alarm_ppm } else { 1000 };
+          if ppm >= alarm { severity = "critical"; }
+        }
+        let id_ok = ok_id(workload.device_id);
+        let ts_ok = ok_ts(workload.ts);
+        // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
+        let corr = if ok_corr(workload.correlation_id) { workload.correlation_id } else { "ingest-" + sha256_hex(to_json(workload.payload) + workload.ts).sub_string(0, 16) };
+        let st = if type_of(payload.status) == "string" { payload.status.to_lower() } else { "" };
+        let missing = kind == "heartbeat" && st == "missing";
+        let patch = #{}; let remove = [];
+        if missing { if "cloud_reachable" in payload { patch.cloud_reachable = payload.cloud_reachable; } }
+        else { patch = payload; if !("cloud_reachable" in payload) { remove = ["cloud_reachable"]; } }
+        #{ seen: !missing, valid: allowed.contains(kind) && id_ok && ts_ok,
+           device_id: if id_ok { workload.device_id } else { "invalid-device-id" },
+           kind: if allowed.contains(kind) { kind } else { "unknown" }, ts: if ts_ok { workload.ts } else { () },
+           severity: severity, correlation_id: corr, payload: payload, state_patch: patch, state_remove: remove }
     next:
-      spec: { mode: exclusive }
       arcs:
-        - step: upsert_state
-          when: "{{ normalize.valid }}"
-        - step: reject
+        - { step: upsert_state, when: "{{ workload.apply == 'true' and normalize.valid }}" }
+        - { step: reject, when: "{{ workload.apply == 'true' and not normalize.valid }}" }
+        - { step: end, when: "{{ workload.apply != 'true' }}" }
 
   - step: upsert_state
     tool:
@@ -92,30 +91,27 @@ workflow:
         VALUES ('{{ normalize.device_id }}', '{{ normalize.kind }}', '{{ normalize.severity }}',
                 '{{ normalize.correlation_id }}', '{{ normalize.ts }}', '{{ normalize.payload | tojson }}'::jsonb);
         -- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is
-        -- removed (state_remove) and the payload merged (state_patch). See tests/unit/test_review_fixes.py.
+        -- removed (state_remove) and the payload merged (state_patch).
         UPDATE iot.device
            SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, '{{ normalize.ts }}'::timestamptz){% else %}last_seen_at{% endif %},
                last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text('{{ normalize.state_remove | tojson }}'::jsonb)))
                               || '{{ normalize.state_patch | tojson }}'::jsonb
          WHERE device_id = '{{ normalize.device_id }}';
     next:
-      spec: { mode: exclusive }
       arcs:
-        - step: dispatch_safety
-          when: "{{ normalize.severity == 'critical' }}"
-        - step: end
+        - { step: dispatch_safety, when: "{{ normalize.severity == 'critical' }}" }
+        - { step: end, when: "{{ normalize.severity != 'critical' }}" }
 
   - step: dispatch_safety
     # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
     tool:
       kind: playbook
       path: "{{ 'iot/safety/water_leak_response' if normalize.kind == 'leak' else 'iot/safety/propane_leak_response' }}"
-      input:
+      args:
         device_id: "{{ normalize.device_id }}"
         correlation_id: "{{ normalize.correlation_id }}"
         payload: "{{ normalize.payload }}"
-    next:
-      - step: end
+    next: { arcs: [ { step: end } ] }
 
   - step: reject
     tool:
@@ -125,8 +121,7 @@ workflow:
         INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
         VALUES ('{{ normalize.device_id }}', 'rejected', 'warning', '{{ normalize.correlation_id }}', now(),
                 '{{ workload.payload | tojson }}'::jsonb);
-    next:
-      - step: end
+    next: { arcs: [ { step: end } ] }
 
   - step: end
     tool: { kind: noop }

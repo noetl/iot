@@ -46,15 +46,14 @@ Details: [docs/architecture.md](docs/architecture.md). Principles: [constitution
 | `subscriptions/` | `noetl subscribe` specs (NATS → playbooks) |
 | `config/` | `devices.example.yaml` inventory template, credential alias table (no values) |
 | `db/schema.sql` | DRAFT Postgres schema `iot` |
-| `iot/` | pure-Python helpers used by playbooks (`iot/inventory/`: spec 001 validation, topology, health, SQL) |
 | `docs/` | architecture |
-| `tests/` | strategy, acceptance tables, fixtures, `check_repo.py`, `unit/` (stdlib `unittest`) |
+| `tests/` | strategy, acceptance tables, fixtures, `check_repo.py` (static checks), `playbooks/` + `run_local.sh` (playbook-native tests) |
 
 ## Quick start (spec-kit)
 
 ```bash
-python3 -m pip install pyyaml && python3 tests/check_repo.py   # must print OK
-python3 -m unittest discover -s tests -p 'test_*.py'          # unit tests (no DB/network)
+python3 -m pip install pyyaml && python3 tests/check_repo.py   # static repo/secret checks, must print OK
+bash tests/run_local.sh                                        # spec 001 playbook tests (noetl >= 9.19, no DB/network)
 # In Claude Code:
 /speckit-specify <feature description>   # new specs/NNN-name/spec.md
 /speckit-clarify → /speckit-plan → /speckit-tasks → /speckit-analyze → /speckit-implement
@@ -64,14 +63,25 @@ noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payloa
 
 ### Device inventory & topology (spec 001)
 
+Implemented directly as NoETL playbooks (`kind: rhai` logic + `kind: shell`/`yq` glue) that run with the local
+runtime; no Python package. Requires the **noetl CLI >= 9.19** and mikefarah `yq` v4. Output goes to `.noetl/out/`
+(git-ignored); nothing touches a database unless `--set apply=true` is passed on the edge box.
+
 ```bash
-python3 -m iot.inventory validate config/devices.example.yaml            # FR-002 validation + segmentation
-python3 -m iot.inventory topology config/devices.example.yaml            # Mermaid (or --format json)
-python3 -m iot.inventory sql config/devices.example.yaml                 # transactional upsert SQL (not executed)
-python3 -m iot.inventory health config/devices.example.yaml --observations obs.json --now 2026-12-09T04:00:00Z
+# validate + segmentation + idempotent upsert SQL (.noetl/out/inventory_load.sql) + topology.{json,mmd}
+noetl run playbooks/inventory/inventory_load.yaml --runtime local --set inventory=config/devices.example.yaml
+noetl run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory=config/devices.example.yaml
+noetl run playbooks/inventory/topology_check.yaml --runtime local --set inventory=config/devices.example.yaml
+# health from event files (fixtures) at a given time -> .noetl/out/health_sweep.sql
+noetl run playbooks/inventory/device_health_sweep.yaml --runtime local \
+  --set inventory=tests/fixtures/inventory/health_small.yaml --set events_dir=tests/fixtures/events \
+  --set now=2026-12-09T04:15:00Z
+bash tests/run_local.sh            # dsl validate --strict + the spec 001 suite, PASS/FAIL per case
 ```
 
-The real inventory (`config/devices.yaml`) stays on the edge box and is validated with `--edge`. Format:
+Add `--json` to `noetl run` to see every step result. An invalid inventory fails the run (exit 1) with errors that
+name the entry but never echo the value, and no SQL is written. The real inventory (`config/devices.yaml`) stays on
+the edge box and is validated with `--set mode=edge`. Format:
 [data-model.md](specs/001-device-inventory-topology/data-model.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
