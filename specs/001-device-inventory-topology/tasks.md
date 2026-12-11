@@ -132,6 +132,26 @@ safety-critical devices; battery tasks; auto-resolve.
 
 ---
 
+## Phase 7: Independent review fixes (review verdict FAIL → fixed, tests first in tests/unit/test_review_fixes.py)
+
+- [X] R1 (P1) Secret field names: `rules.SECRET_KEY` is searched anywhere in the camelCase→snake_case, lower-cased key (`wifiPassword`, `wifi_passphrase`, `adminPass`, `psk`, `wpa`, `doorPin`, `*credential*` except `credential_alias`, …); `tests/check_repo.py` matches prefixed/suffixed password/passphrase keys (e.g. wifi_password, wifiPassphrase) — FR-002, SC-004, Constitution IV
+- [X] R2 (P2) Unknown top-level sections are still scanned for secrets and (git mode) real network data / non-placeholder SSIDs
+- [X] R3 (P2) Correlation ids must match `[A-Za-z0-9_.:-]{1,128}`: `inventory_upsert_sql` / `health_sweep_sql` raise on anything else; `prepare_inventory_load`, `evaluate_health` and the three playbooks replace an empty/unsafe id with a fresh uuid. Ingest also validates `device_id` and `ts` before they reach SQL
+- [X] R4 (P2) Ingest: a `status: missing` heartbeat no longer skips the UPDATE — `last_seen_at` is untouched but `cloud_reachable` is merged into `last_state`; any other event removes a stale `cloud_reachable` unless it reports one (`observations_from_events` follows the same rule)
+- [X] R5 (P3) `\Z` instead of `$` in id/alias/gsm/placeholder/MAC patterns (no trailing-newline ids)
+- [X] R6 (P3) Validation messages quote a value only when it is a well-formed identifier; IPs, subnets, MACs, URLs are never echoed (both modes)
+- [X] R7 (P3) Mapping keys are scanned for real network data and token shapes
+- [X] R10 (P3) Deactivating a device (missing from the file) also closes its open `device_room_history` row, resolves its open alerts (`resolution = 'deactivated'`, with `alert_resolved` events) and cancels its open maintenance tasks, in the same transaction
+- [X] R11 (P3) db/schema.sql: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for the spec 001 columns of `iot.device` and `iot.network_link` (upgrade path from the earlier draft)
+
+### Open DRAFT notes from the review
+
+- [ ] T041 (review P3 #8) DRAFT: `device_health_sweep.yaml` passes `state`, `policy`, `unreachable_clouds` as `"{{ ... }}"`. If NoETL renders them as Python-repr strings, `json.loads` fails and the sweep crashes without alerting. Confirm NoETL keeps native types for python-step inputs, otherwise switch to `| tojson`. *Open: needs the NoETL runtime (L1, with T033).*
+- [ ] T042 (review P3 #9) DRAFT: the inventory `health_policy` is used only by the CLI; the sweep playbook's `workload.policy` is authoritative (documented in the playbook header). Decide whether the load should store the policy in the DB and `read_state` should read it, so the thresholds live in one place. *Open: owner decision with T035.*
+- [ ] T043 (review P3 #12) DRAFT: a newly added device has no heartbeat, so its first sweep reports it `offline` ("never seen") and the first sweep after a load raises a burst of alerts (critical for safety-critical devices). Consider a grace period from the `device_added` event / `install_date`, or accept the burst as a commissioning check. *Open: owner decision.*
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies

@@ -29,25 +29,28 @@ SWITCHING_TYPES = frozenset({"switch", "access_point", "router"})  # may legitim
 POWER_SOURCES = frozenset({"battery", "mains", "poe", "usb"})
 
 DEVICE_REQUIRED = ("device_id", "device_type", "room_id", "protocol", "safety_critical")
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\Z")  # \Z: `$` would accept a trailing newline
 
 # --- placeholders ------------------------------------------------------------------------------------------
 DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
-ANGLE_PLACEHOLDER = re.compile(r"^<[A-Za-z0-9_.:/ -]+>$")
+ANGLE_PLACEHOLDER = re.compile(r"^<[A-Za-z0-9_.:/ -]+>\Z")
 ANGLE_TOKEN = re.compile(r"<[A-Za-z0-9_.:/ -]+>")
-TEN_ZERO_PLACEHOLDER = re.compile(r"^10\.0\.[A-Z]+\.[A-Z]+$", re.I)
-PLACEHOLDER_MAC = re.compile(r"^aa:bb:cc(?::[0-9a-f]{2}){3}$")
-MAC_FORMAT = re.compile(r"^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}$")
+TEN_ZERO_PLACEHOLDER = re.compile(r"^10\.0\.[A-Z]+\.[A-Z]+\Z", re.I)
+PLACEHOLDER_MAC = re.compile(r"^aa:bb:cc(?::[0-9a-f]{2}){3}\Z")
+MAC_FORMAT = re.compile(r"^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\Z")
 IPV4_IN_TEXT = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 MAC_IN_TEXT = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 
 # --- secrets -----------------------------------------------------------------------------------------------
-ALIAS_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-GSM_PLACEHOLDER_REF = re.compile(r"^gsm://<GCP_PROJECT>/[A-Za-z0-9_.-]+$")
-GSM_REF = re.compile(r"^gsm://(?:<GCP_PROJECT>|[a-z][a-z0-9-]{4,28}[a-z0-9])/[A-Za-z0-9_.-]+$")
+ALIAS_NAME = re.compile(r"^[a-z][a-z0-9_]*\Z")
+GSM_PLACEHOLDER_REF = re.compile(r"^gsm://<GCP_PROJECT>/[A-Za-z0-9_.-]+\Z")
+GSM_REF = re.compile(r"^gsm://(?:<GCP_PROJECT>|[a-z][a-z0-9-]{4,28}[a-z0-9])/[A-Za-z0-9_.-]+\Z")
+# Searched anywhere in the key after camelCase -> snake_case + lower-casing, so wifiPassword, wifi_passphrase and
+# adminPass are caught. `pin` must be a whole word (doorPin, pin_code) so ping/spinner/spin_rate stay allowed.
 SECRET_KEY = re.compile(
-    r"(?:^|_)(password|passwd|pwd|secret|token|api_?key|access_?key|private_?key|psk|wifi_?key|lock_?code"
-    r"|pin_?code|pin|passcode)(?:$|_)", re.I)
+    r"passw|passphrase|passcode|(?<!by)(?<!com)pass(?:\Z|_)|pwd|secret|token|api_?key|access_?key|private_?key|psk|wpa|wifi_?key"
+    r"|lock_?code|(?:^|_)pin(?:_?code)?(?:\Z|_)|credential(?!_alias\Z)")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
@@ -131,4 +134,21 @@ def secret_value_problems(value: str) -> list[str]:
 
 
 def is_secret_key(key: object) -> bool:
-    return isinstance(key, str) and key != "credential_alias" and bool(SECRET_KEY.search(key))
+    if not isinstance(key, str):
+        return False
+    k = _CAMEL.sub("_", key).lower()
+    return k != "credential_alias" and SECRET_KEY.search(k) is not None
+
+
+# --- correlation ids (rendered into SQL comments and literals; P2 review fix) ----------------------------------
+CORRELATION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def is_safe_correlation_id(value: object) -> bool:
+    return isinstance(value, str) and CORRELATION_ID.fullmatch(value) is not None
+
+
+def safe_correlation_id(value: object) -> str:
+    """Return `value` if it is a safe correlation id, else a fresh uuid4 (never echo/trust an unsafe id)."""
+    import uuid
+    return value if is_safe_correlation_id(value) else str(uuid.uuid4())

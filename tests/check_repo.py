@@ -134,8 +134,15 @@ def check_subscriptions() -> int:
 
 # --- secret / real-data scan -------------------------------------------------
 PLACEHOLDER = re.compile(r"^(<[^>]*>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
+# The key may carry a prefix/suffix (wifiPassword, wifi_password, wifi_passphrase, admin_passcode, apiKey).
 SECRET_KV = re.compile(
-    r"""(?ix)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|bearer)\b["']?\s*[:=]\s*["']?([^\s"',}]+)""")
+    r"""(?ix)\b([a-z0-9_-]*?(?:password|passwd|passphrase|passcode|pwd|secret|api[_-]?key|access[_-]?key|token|bearer)
+    [a-z0-9_-]*)["']?\s*[:=]\s*["']?([^\s"',}]+)""")
+PASSWORD_KEY = re.compile(r"passw|passphrase|passcode|pwd", re.I)
+
+
+def is_password_key(key: str) -> bool:
+    return PASSWORD_KEY.search(key) is not None
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
@@ -162,7 +169,7 @@ def scan_secrets() -> int:
             for m in SECRET_KV.finditer(line):
                 val = m.group(2).strip()
                 key = m.group(1).lower()
-                if key in ("password", "passwd", "pwd") and not PLACEHOLDER.match(val):
+                if is_password_key(key) and not PLACEHOLDER.match(val):
                     err(path, f"{where}: credential-like `{key}:` with non-placeholder value")
                 elif len(val) >= 16 and re.fullmatch(r"[A-Za-z0-9_\-./+=]+", val) and re.search(r"\d", val) \
                         and re.search(r"[A-Za-z]", val) and not PLACEHOLDER.match(val):

@@ -31,7 +31,9 @@ workflow:
         correlation_id: "{{ workload.correlation_id }}"
         payload: "{{ workload.payload }}"
       code: |
+        import re
         import uuid
+        from datetime import datetime
         allowed = {"leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"}
         kind = (input_data.get("kind") or "").lower()
         payload = input_data.get("payload") or {}
@@ -40,17 +42,39 @@ workflow:
             severity = "critical"
         if kind == "propane" and float(payload.get("ppm", 0) or 0) >= float(payload.get("alarm_ppm", 1000) or 1000):
             severity = "critical"
-        # A watchdog "heartbeat missing" report is not a sign of life: it must not refresh last_seen_at (spec 001).
+        # Values below are rendered into SQL by upsert_state/reject: only well-formed ids/timestamps pass.
+        device_id = input_data.get("device_id")
+        id_ok = isinstance(device_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", device_id) is not None
+        ts = input_data.get("ts")
+        try:
+            datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+            ts_ok = re.fullmatch(r"[0-9T:.+ Z-]{10,40}", str(ts)) is not None
+        except ValueError:
+            ts_ok = False
+        corr = input_data.get("correlation_id")
+        if not (isinstance(corr, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", corr)):
+            corr = str(uuid.uuid4())  # empty or unsafe -> fresh id (spec 001 review P2 #3)
+        # A watchdog "heartbeat missing" report is not a sign of life: it must not refresh last_seen_at (spec 001),
+        # but its cloud_reachable flag is still recorded so the sweep can report cloud-unreachable (FR-006).
         missing = kind == "heartbeat" and str(payload.get("status", "")).lower() == "missing"
+        if missing:
+            state_patch = {k: payload[k] for k in ("cloud_reachable",) if k in payload}
+            state_remove = []
+        else:
+            # any sign of life clears a stale cloud outage unless the event itself reports one
+            state_patch = dict(payload)
+            state_remove = [] if "cloud_reachable" in payload else ["cloud_reachable"]
         result = {
             "seen": not missing,
-            "valid": kind in allowed and bool(input_data.get("device_id")),
-            "device_id": input_data.get("device_id"),
-            "kind": kind,
-            "ts": input_data.get("ts"),
+            "valid": kind in allowed and id_ok and ts_ok,
+            "device_id": device_id if id_ok else "invalid-device-id",
+            "kind": kind if kind in allowed else "unknown",
+            "ts": ts if ts_ok else None,
             "severity": severity,
-            "correlation_id": input_data.get("correlation_id") or str(uuid.uuid4()),
+            "correlation_id": corr,
             "payload": payload,
+            "state_patch": state_patch,
+            "state_remove": state_remove,
         }
     next:
       spec: { mode: exclusive }
@@ -67,10 +91,13 @@ workflow:
         INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
         VALUES ('{{ normalize.device_id }}', '{{ normalize.kind }}', '{{ normalize.severity }}',
                 '{{ normalize.correlation_id }}', '{{ normalize.ts }}', '{{ normalize.payload | tojson }}'::jsonb);
+        -- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is
+        -- removed (state_remove) and the payload merged (state_patch). See tests/unit/test_review_fixes.py.
         UPDATE iot.device
-           SET last_seen_at = GREATEST(last_seen_at, '{{ normalize.ts }}'::timestamptz),
-               last_state   = last_state || '{{ normalize.payload | tojson }}'::jsonb
-         WHERE device_id = '{{ normalize.device_id }}' AND {{ 'TRUE' if normalize.seen else 'FALSE' }};
+           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, '{{ normalize.ts }}'::timestamptz){% else %}last_seen_at{% endif %},
+               last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text('{{ normalize.state_remove | tojson }}'::jsonb)))
+                              || '{{ normalize.state_patch | tojson }}'::jsonb
+         WHERE device_id = '{{ normalize.device_id }}';
     next:
       spec: { mode: exclusive }
       arcs:
@@ -96,7 +123,7 @@ workflow:
       auth: "{{ workload.pg_auth }}"
       command: |
         INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        VALUES ('{{ workload.device_id }}', 'rejected', 'warning', '{{ normalize.correlation_id }}', now(),
+        VALUES ('{{ normalize.device_id }}', 'rejected', 'warning', '{{ normalize.correlation_id }}', now(),
                 '{{ workload.payload | tojson }}'::jsonb);
     next:
       - step: end

@@ -53,6 +53,21 @@ CREATE TABLE IF NOT EXISTS iot.network_link (
   source      text NOT NULL DEFAULT 'inventory' CHECK (source IN ('inventory','discovered')),
   observed_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Spec 001 upgrade path: a database created from the earlier draft already has iot.device / iot.network_link, so
+-- CREATE TABLE IF NOT EXISTS above is a no-op there. Add the spec 001 columns idempotently (safe on fresh DBs too).
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS trunk_vlans text[] NOT NULL DEFAULT '{}';
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS install_date date;
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS cloud_dependency text;
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS monitored boolean NOT NULL DEFAULT true;
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS heartbeat_window_minutes integer
+  CHECK (heartbeat_window_minutes > 0);
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS power_source text
+  CHECK (power_source IN ('battery','mains','poe','usb'));
+ALTER TABLE iot.device ADD COLUMN IF NOT EXISTS attributes jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE iot.network_link ADD COLUMN IF NOT EXISTS vlans text[] NOT NULL DEFAULT '{}';
+ALTER TABLE iot.network_link ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'inventory'
+  CHECK (source IN ('inventory','discovered'));
 CREATE INDEX IF NOT EXISTS network_link_source_idx ON iot.network_link (source);
 
 -- Spec 001 FR-003: room assignment history (one open row per device: valid_to IS NULL).

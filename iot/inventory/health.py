@@ -17,7 +17,6 @@ This module never actuates anything: it only classifies, raises/resolves alerts 
 """
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -120,6 +119,8 @@ def observations_from_events(events: Iterable[Mapping[str, Any]]) -> dict[str, d
             cur["battery_pct"] = battery
         if "cloud_reachable" in payload:
             cur["cloud_reachable"] = payload["cloud_reachable"]
+        elif not missing:  # any sign of life clears a stale cloud outage (same rule as the ingest playbook)
+            cur.pop("cloud_reachable", None)
     return obs
 
 
@@ -148,7 +149,7 @@ def evaluate_health(inventory: Mapping[str, Any], observations: Mapping[str, Map
         raise ValueError("now must be a datetime or ISO-8601 timestamp")
     topo = topology or build_topology(inventory)
     policy = policy or HealthPolicy.from_mapping(inventory.get("health_policy"))
-    cid = correlation_id or str(uuid.uuid4())
+    cid = R.safe_correlation_id(correlation_id)  # unsafe/empty -> fresh uuid (it is rendered into SQL)
     devices = {d["device_id"]: d for d in inventory.get("devices") or [] if isinstance(d, dict) and d.get("device_id")}
     clouds_down = set(unreachable_clouds or ())
     previous = previous or {}

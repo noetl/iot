@@ -7,6 +7,14 @@
 # DRAFT / [NEEDS CLARIFICATION]: schedule every 5 min so detection stays within window + 5 min (SC-002) — confirm
 # the NoETL scheduling mechanism; heartbeat windows per device class (FR-007, proposed 15 min leak/propane);
 # `unreachable_clouds` should come from the 010 WAN/cloud probe; repo_root as in inventory_load.yaml.
+# DRAFT notes (spec 001 review, tasks.md T041-T043):
+# - `state`, `policy`, `unreachable_clouds` are passed as "{{ ... }}"; the evaluate step accepts native values or
+#   JSON strings, but a Python-repr string would make json.loads fail. Confirm NoETL keeps native types or switch
+#   to `| tojson` (T041).
+# - workload.policy below is the AUTHORITATIVE heartbeat policy for the sweep; the inventory's `health_policy` is
+#   only used by the local CLI until the load stores it in the DB (T042). Keep the two in sync by hand.
+# - A device added by an inventory load has no heartbeat yet, so its first sweep reports it offline ("never seen");
+#   expect a burst of alerts after loading new devices until a grace period exists (T043).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -20,7 +28,7 @@ workload:
   notify_service: "notify.<STAFF_NOTIFY_GROUP>"
   correlation_id: ""
   unreachable_clouds: []
-  policy:                               # [NEEDS CLARIFICATION] FR-007 windows (minutes)
+  policy:                               # authoritative for the sweep (see header); [NEEDS CLARIFICATION] FR-007
     default_window_minutes: 60
     safety_critical_window_minutes: 15
     window_minutes_by_type: { water_leak: 15, propane_detector: 15 }
@@ -78,6 +86,7 @@ workflow:
         if root not in sys.path:
             sys.path.insert(0, root)
         from iot.inventory import HealthPolicy, health_sweep_sql, sweep_from_db_state
+        from iot.inventory.rules import safe_correlation_id
 
         state = input_data.get("state") or {}
         if isinstance(state, str):
@@ -95,7 +104,7 @@ workflow:
         if isinstance(clouds, str):
             clouds = json.loads(clouds)
         res = sweep_from_db_state(state, now, policy=HealthPolicy.from_mapping(policy), unreachable_clouds=clouds,
-                                  correlation_id=input_data.get("correlation_id") or None)
+                                  correlation_id=safe_correlation_id(input_data.get("correlation_id")))
         alerts = res["alerts_raise"]
         result = {
             "sql": health_sweep_sql(res),

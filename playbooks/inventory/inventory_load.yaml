@@ -42,12 +42,12 @@ workflow:
         import json
         import os
         import sys
-        import uuid
 
         root = input_data.get("repo_root") or "."
         if root not in sys.path:
             sys.path.insert(0, root)
         from iot.inventory import load_inventory, prepare_inventory_load
+        from iot.inventory.rules import safe_correlation_id
         from iot.inventory.sql import sql_literal
 
         def _flag(value):
@@ -55,7 +55,7 @@ workflow:
                 return value
             return str(value).strip().lower() in ("1", "true", "yes", "on")
 
-        corr = input_data.get("correlation_id") or str(uuid.uuid4())
+        corr = safe_correlation_id(input_data.get("correlation_id"))  # empty/unsafe -> fresh uuid (rendered into SQL)
         path = input_data.get("inventory_path") or "config/devices.yaml"
         if not os.path.isabs(path):
             path = os.path.join(root, path)

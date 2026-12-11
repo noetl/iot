@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as _dt
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any, Iterable
 
 import yaml
@@ -71,9 +72,27 @@ def _hashable(value: Any) -> Any:
     return value if isinstance(value, (str, int, float, bool, type(None))) else object()
 
 
+def _show(value: Any) -> str:
+    """Quote a value in a message only if it is a well-formed identifier (no dots/colons, so never an IP, subnet,
+    MAC or URL). Anything else is withheld: messages must not echo real network data or secrets (T013)."""
+    if isinstance(value, str) and len(value) <= 64 and R.ID_RE.match(value):
+        return repr(value)
+    return "(value not shown)" if value is not None else "None"
+
+
+def _key_label(key: Any) -> str:
+    """Path segment for a mapping key: shown only when it is a plain field name."""
+    return key if isinstance(key, str) and len(key) <= 64 and _FIELD_NAME.match(key) else "<key>"
+
+
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
+
+
 def _loc(section: str, index: int, entry: Any, key: str) -> str:
     ident = entry.get(key) if isinstance(entry, dict) else None
-    return f"{section}[{index}] {ident!r}" if isinstance(ident, str) and ident else f"{section}[{index}]"
+    if isinstance(ident, str) and ident and R.ID_RE.match(ident) and len(ident) <= 64:
+        return f"{section}[{index}] {ident!r}"
+    return f"{section}[{index}]"
 
 
 class _Validator:
@@ -125,7 +144,14 @@ class _Validator:
         """Recursively check every key/value for secrets (both modes) and real network data (placeholder mode)."""
         if isinstance(value, dict):
             for k, v in value.items():
-                sub = f"{path}.{k}" if path else str(k)
+                label = _key_label(k)
+                sub = f"{path}.{label}" if path else label
+                if isinstance(k, str):
+                    for problem in R.secret_value_problems(k):
+                        self.error(location, f"key '{sub}' {problem}")
+                    if self.strict:
+                        for problem in R.real_network_data_problems(k):
+                            self.error(location, f"key '{sub}' {problem}")
                 if R.is_secret_key(k) and v not in (None, "", [], {}):
                     self.error(location, f"field '{sub}' looks like a literal secret; store secrets in Google Secret "
                                          "Manager and reference them via credential_alias (gsm://<GCP_PROJECT>/...)")
@@ -164,7 +190,9 @@ class _Validator:
         for key in inv:
             if key not in {"version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services",
                            "devices", "network_links", "health_policy"}:
-                self.warn(str(key), "unknown top-level section (ignored)")
+                self.warn(_key_label(key), "unknown top-level section (ignored)")
+                # still scanned: an unknown section must not smuggle secrets or real network data into git
+                self.scan_values(_key_label(key), {key: inv[key]})
         return self.result
 
     def check_zones(self, inv: dict) -> set[str]:
@@ -182,9 +210,9 @@ class _Validator:
         for i, r in entries:
             loc = _loc("rooms", i, r, "room_id")
             if _hashable(r.get("zone_id")) not in zones:
-                self.error(loc, f"zone_id {r.get('zone_id')!r} is not a declared zone")
+                self.error(loc, f"zone_id {_show(r.get('zone_id'))} is not a declared zone")
             if _hashable(r.get("kind")) not in R.ROOM_KINDS:
-                self.error(loc, f"kind {r.get('kind')!r} must be one of {sorted(R.ROOM_KINDS)}")
+                self.error(loc, f"kind {_show(r.get('kind'))} must be one of {sorted(R.ROOM_KINDS)}")
             self.scan_values(loc, r)
         return {r["room_id"]: r for i, r in entries if ids.get(_hashable(r.get("room_id"))) == i}
 
@@ -200,7 +228,7 @@ class _Validator:
             if not isinstance(vid, int) or isinstance(vid, bool) or not 1 <= vid <= 4094:
                 self.error(loc, "vlan_id must be an integer 1..4094")
             elif vid in vids:
-                self.error(loc, f"duplicate vlan_id (also used by {vids[vid]!r})")
+                self.error(loc, f"duplicate vlan_id (also used by {_show(vids[vid])})")
             else:
                 vids[vid] = str(v.get("name"))
             subnet = v.get("subnet")
@@ -222,7 +250,7 @@ class _Validator:
             loc = f"vlan_routes[{i}]"
             for end in ("from", "to"):
                 if _hashable(r.get(end)) not in R.ROUTE_TARGETS:
-                    self.error(loc, f"{end} {r.get(end)!r} must be one of {sorted(R.ROUTE_TARGETS)}")
+                    self.error(loc, f"{end} {_show(r.get(end))} must be one of {sorted(R.ROUTE_TARGETS)}")
             if r.get("from") == r.get("to"):
                 self.error(loc, "from and to must differ")
 
@@ -235,7 +263,7 @@ class _Validator:
             return set()
         ok = set()
         for alias, ref in creds.items():
-            loc = f"credentials {alias!r}"
+            loc = f"credentials {_show(alias)}"
             if not isinstance(alias, str) or not R.ALIAS_NAME.match(alias):
                 self.error(loc, "alias must match [a-z][a-z0-9_]*")
                 continue
@@ -260,7 +288,7 @@ class _Validator:
             self.error("devices", "at least one device is required")
         ids = self.unique_ids("devices", entries, "device_id")
         for cid in set(ids) & clouds:
-            self.error(f"devices {cid!r}", "device_id collides with a cloud_services service_id")
+            self.error(f"devices {_show(cid)}", "device_id collides with a cloud_services service_id")
         macs: dict[str, str] = {}
         edge_boxes = []
         for i, d in entries:
@@ -280,13 +308,13 @@ class _Validator:
                 edge_boxes.append(loc)
             room = d.get("room_id")
             if room not in (None, "") and room not in rooms:
-                self.error(loc, f"room_id {room!r} is not a declared room")
+                self.error(loc, f"room_id {_show(room)} is not a declared room")
             elif room in rooms and rooms[room].get("kind") in R.PRIVATE_ROOM_KINDS \
                     and d.get("device_type") in R.CAPTURE_TYPES:
                 self.error(loc, "cameras/audio capture devices are never allowed in a guest room (Constitution III)")
             proto = d.get("protocol")
             if proto not in (None, "") and proto not in R.PROTOCOLS:
-                self.error(loc, f"protocol {proto!r} must be one of {sorted(R.PROTOCOLS)}")
+                self.error(loc, f"protocol {_show(proto)} must be one of {sorted(R.PROTOCOLS)}")
             if "safety_critical" in d and not isinstance(d["safety_critical"], bool):
                 self.error(loc, "safety_critical must be true or false")
             self.check_device_vlan(loc, d, vlans)
@@ -299,7 +327,7 @@ class _Validator:
                                     "gsm://<GCP_PROJECT>/... reference (never a literal secret)")
             dep = d.get("cloud_dependency")
             if dep is not None and _hashable(dep) not in clouds:
-                self.error(loc, f"cloud_dependency {dep!r} is not a declared cloud_services entry")
+                self.error(loc, f"cloud_dependency {_show(dep)} is not a declared cloud_services entry")
             if "monitored" in d and not isinstance(d["monitored"], bool):
                 self.error(loc, "monitored must be true or false")
             hb = d.get("heartbeat_window_minutes")
@@ -323,7 +351,7 @@ class _Validator:
         if isinstance(vlan, list):
             self.error(loc, "vlan must name exactly one VLAN (use trunk_vlans for tagged uplinks)")
         elif vlan is not None and _hashable(vlan) not in vlans:
-            self.error(loc, f"vlan {vlan!r} is not a declared VLAN")
+            self.error(loc, f"vlan {_show(vlan)} is not a declared VLAN")
         elif vlan is None and d.get("protocol") in R.IP_PROTOCOLS:
             self.error(loc, "vlan is required for IP devices (wifi/poe/ethernet)")
         trunk = d.get("trunk_vlans")
@@ -358,23 +386,23 @@ class _Validator:
                 norm = R.normalize_mac(mac)
                 owner = d.get("device_id")
                 if norm in macs:
-                    self.error(loc, f"duplicate mac (same value as {macs[norm]!r})")
+                    self.error(loc, f"duplicate mac (same value as {_show(macs[norm])})")
                 else:
                     macs[norm] = str(owner)
 
     def check_links(self, inv: dict, nodes: set[str], vlans: set[str]) -> None:
         seen: dict[tuple, int] = {}
         for i, link in self.section(inv, "network_links"):
-            loc = f"network_links[{i}] {link.get('from')!r}->{link.get('to')!r}"
+            loc = f"network_links[{i}] {_show(link.get('from'))}->{_show(link.get('to'))}"
             for end in ("from", "to"):
                 if _hashable(link.get(end)) not in nodes:
-                    self.error(loc, f"{end} {link.get(end)!r} is not a declared device or cloud service")
+                    self.error(loc, f"{end} {_show(link.get(end))} is not a declared device or cloud service")
             if link.get("from") == link.get("to"):
                 self.error(loc, "self-link")
             if _hashable(link.get("medium")) not in R.LINK_MEDIA:
-                self.error(loc, f"medium {link.get('medium')!r} must be one of {sorted(R.LINK_MEDIA)}")
+                self.error(loc, f"medium {_show(link.get('medium'))} must be one of {sorted(R.LINK_MEDIA)}")
             if link.get("vlan") is not None and _hashable(link["vlan"]) not in vlans:
-                self.error(loc, f"vlan {link['vlan']!r} is not a declared VLAN")
+                self.error(loc, f"vlan {_show(link['vlan'])} is not a declared VLAN")
             tags = link.get("vlans")
             if tags is not None and (not isinstance(tags, list) or any(_hashable(t) not in vlans for t in tags)):
                 self.error(loc, "vlans must be a list of declared VLANs")
