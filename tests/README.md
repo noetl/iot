@@ -43,7 +43,10 @@ duplicate id, duplicate MAC, bad references, real network data, camera in guest 
 calendar dates and year 0000 (`invalid_install_date`), device-level `trunk_vlans` on end devices
 (`invalid_device_trunk_vlans`), own vlan contradicting the access link / end-device trunks
 (`invalid_link_vlan_contradiction`)) and `violation_*` (segmentation, incl. `violation_link_vlan_guest`: effective
-VLAN taken from the access link), `invalid_capture_probe` / `invalid_capture_fields` (review r9: capture evidence
+VLAN taken from the access link), `invalid_capture_container_probe` / `invalid_capture_containers` (review r10:
+bare capture containers such as `camera: {url: ...}` at any depth, in maps and lists), `valid_guest_motion_recording_interval`
+/ `valid_capture_lookalikes` / `invalid_capture_recording` (review r10: generic recording settings and look-alike keys
+are not capture evidence, media recording keys are), `invalid_capture_probe` / `invalid_capture_fields` (review r9: capture evidence
 from capture-specific fields such as `stream_url`, `fov_tags`, `privacy_masks`, `camera_*` keys or an `rtsp://` value,
 whatever the device_type), `ssid_collections` (SSIDs inside lists / maps; the suite's `prep` step derives
 `.noetl/test/ssid_collections_real.yaml` with real-looking SSIDs built at run time) and `ssid_context_keys` (review
@@ -81,7 +84,14 @@ r9: the hanging stub runs with `dispatch_timeout_s=1` (perl watchdog and, via `N
 bash fallback) — the run must finish in < 15 s and the stub's recorded PID must be gone (process group killed); the
 response-status allowlist is tested one signal at a time; and, since no Postgres runs here, the single-transaction
 rule is asserted on the rendered SQL (exactly one `BEGIN;` / `COMMIT;` pair, failure record and event / state or
-rejection inside it, one postgres step per path). `tests/check_repo.py` additionally rejects
+rejection inside it, one postgres step per path). Review r10 (Codex PR #23 round 7): an `orphan` stub whose
+top-level process exits on SIGTERM while a grandchild traps TERM — the grandchild's PID must be gone too (group
+SIGKILLed after the grace second, perl and sh watchdog); and `flood` / `burst` variants that replace the response
+process itself with a fake writer (`NOETL` set for the dispatch only; 64 MiB then never exits / 4 MiB then ignores
+TERM) under a private `TMPDIR` whose capture file is sampled every 50 ms — the largest size seen must be exactly
+262145 bytes, the run must end long before `dispatch_timeout_s=20`, and the writer must be gone. `nested2` also runs
+`device_health_sweep.yaml` on `invalid_missing_room.yaml` / `invalid_literal_secret.yaml`: non-zero exit, nothing
+written, no value echoed. `tests/check_repo.py` additionally rejects
 `{{ step.sql|data|mermaid|result }}` inside any playbook shell command.
 
 ## Rules

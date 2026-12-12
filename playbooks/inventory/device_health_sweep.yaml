@@ -27,6 +27,8 @@
 # directly in the real <cwd>/config/, not *example*, not a byte copy of a test fixture; events_dir and event_files are
 # EMPTY (the edge sweep reads observations from Postgres, never event files); `now` is empty (system clock, `date -u`);
 # confirm_apply == "apply-to-edge-db".
+# Invalid inventory (review r10 P2): the run FAILS (exit 1, step `reject_invalid`) with the validation errors (entry +
+# field, never a value); nothing is evaluated, written, applied or notified.
 # OPEN: the 5-minute schedule (T034, SC-002), the WAN/cloud probe feeding `unreachable_clouds` (T036, spec 010), and
 # confirming the shape of the kind: postgres result in the target runtime (T044: `state` accepts a `state` column in
 # any nesting and stops the sweep if it cannot find it).
@@ -219,8 +221,34 @@ workflow:
         out_dir: "{{ workload.out_dir }}"
     next:
       arcs:
-        - { step: apply, when: "{{ workload.apply == 'true' and gate.ok and sweep.valid }}" }
-        - { step: end, when: "{{ not (workload.apply == 'true' and gate.ok and sweep.valid) }}" }
+        # review r10 P2 (Codex PR #23 round 7): an invalid inventory is a FAILED sweep (non-zero exit), never a quiet
+        # success a scheduler could mistake for "all healthy"; health_evaluate wrote nothing on that path
+        - { step: reject_invalid, when: "{{ not sweep.valid }}" }
+        - { step: apply, when: "{{ sweep.valid and workload.apply == 'true' and gate.ok }}" }
+        - { step: end, when: "{{ sweep.valid and not (workload.apply == 'true' and gate.ok) }}" }
+
+  - step: reject_invalid
+    # Stops the run (exit 1) BEFORE apply / notify: no database write, no notification, no output file (health_evaluate
+    # writes health_sweep.sql only for a valid inventory). The errors come from inventory_validate / topology_check,
+    # which name the entry and field but never echo a value; at most 50 are listed, each cut to 300 characters.
+    tool:
+      kind: rhai
+      code: |
+        let r = sweep;
+        if type_of(r) == "string" { try { r = parse_json(r); } catch { r = #{}; } }
+        let errs = if type_of(r) == "map" { r.errors } else { () };
+        if type_of(errs) == "string" { try { errs = parse_json(errs); } catch { errs = [errs]; } }
+        if type_of(errs) != "array" { errs = []; }
+        let msg = "device_health_sweep: inventory rejected (nothing evaluated, written or applied): " + errs.len() + " error(s)";
+        let i = 0;
+        for e in errs {
+          if i >= 50 { msg += "\n  - ..."; break; }
+          let t = "" + e;
+          if t.len() > 300 { t = t.sub_string(0, 300) + "..."; }
+          msg += "\n  - " + t;
+          i += 1;
+        }
+        throw msg;
 
   - step: apply
     tool:

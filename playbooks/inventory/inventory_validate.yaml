@@ -25,7 +25,11 @@
 #     types are errors, so the rule cannot be bypassed by naming); capture = camera / doorbell_camera / microphone type
 #     OR captures_video / captures_audio: true (booleans) OR (review r9 P1) any capture-specific field at any depth
 #     (stream_url, rtsp_url, snapshot_url, audio_url, camera_url, camera_* / video_* / audio_* keys, fov_tags,
-#     privacy_masks, an rtsp:// value, ...). Capture-specific fields on a device NOT declared capture-capable are an
+#     privacy_masks, an rtsp:// value, ...) OR (review r10 P1) a non-empty bare capture CONTAINER at any depth in maps
+#     and lists (camera: {url: ...}, video, audio, microphone, mic, stream(s), rtsp, webcam, cctv, nvr, dvr, snapshot(s),
+#     onvif, intercom, doorbell_camera, ...; case-insensitive, '-' read as '_'). Recording keys count only when about
+#     media (review r10 P2: recording_url, video_recording, recording.url — not recording_interval_seconds /
+#     recording_mode / recording_retention_days). Capture fields on a device NOT declared capture-capable are an
 #     error. A guest-VLAN safety device still only ALERTS (topology_check), it never blocks.
 #   - network_links form a directed tree towards the edge box (`from` child -> `to` parent): the edge box has no
 #     parent, a device has at most one parent link, no parent cycles, every device's parent chain ENDS at the edge box
@@ -346,42 +350,91 @@ workflow:
           }
           errs
         }
-        // review r9 P1: capture-specific fields of a device entry (any depth) -> sorted field labels; a key is
-        // capture-specific by name (CAPTURE_KEYS, a camera_ / video_ / audio_ / rtsp_ / stream_ / snapshot_ / mic_ /
-        // microphone_ / recording_ prefix or a _stream_url / _rtsp_url / _snapshot_url / _video_url / _audio_url /
-        // _camera_url suffix); a string value starting with rtsp:// / rtsps:// / rtmp:// is capture evidence too
-        fn is_capture_key(k) {
-          if type_of(k) != "string" { return false; }
-          let s = snake(k); s.replace("-", "_");
-          if s == "captures_video" || s == "captures_audio" { return false; }
-          if ["stream_url", "stream_urls", "streams", "rtsp_url", "rtsps_url", "rtmp_url", "hls_url", "mjpeg_url", "webrtc_url",
-              "onvif_url", "snapshot_url", "video_url", "audio_url", "camera_url", "fov_tags", "privacy_masks",
-              "record_video", "record_audio", "recording", "recordings", "microphone", "mic"].contains(s) { return true; }
-          for pre in ["camera_", "video_", "audio_", "rtsp_", "stream_", "snapshot_", "mic_", "microphone_", "recording_"] { if s.starts_with(pre) { return true; } }
-          for suf in ["_stream_url", "_rtsp_url", "_snapshot_url", "_video_url", "_audio_url", "_camera_url"] { if s.ends_with(suf) { return true; } }
+        // Capture EVIDENCE in a device entry (review r9 P1, review r10 P1/P2 — Codex PR #23 rounds 6/7), path-aware, at
+        // any depth (maps AND lists). A key is normalised (camelCase -> snake_case, '-' -> '_', lower case) and matched
+        // as a WHOLE name or a documented prefix / suffix — never as a substring (upstream, micro_usb, dynamic_range,
+        // event_stream_topic are not evidence). Evidence:
+        //  1. a bare capture CONTAINER (capture_container: camera, video, audio, microphone, mic, stream(s), rtsp, rtmp,
+        //     webcam, cctv, nvr, dvr, snapshot(s), onvif, intercom, doorbell_camera, ... and plurals) or a
+        //     `*_camera(s)` / `*_microphone(s)` / `*_mic` / `*_webcam` name, WHEN IT HOLDS SOMETHING (present): a
+        //     non-empty map / list / string, `true` or a number. null / false / "" / [] / {} mean "not there", so
+        //     `video: false` or `has_camera: false` on a motion sensor is not evidence (review r10 P1)
+        //  2. a capture-specific name whatever its value (review r9): CAPTURE_NAMES, a camera_ / video_ / audio_ /
+        //     rtsp_ / stream_ / snapshot_ / mic_ / microphone_ / ... prefix or a _stream_url / _rtsp_url / ... suffix
+        //     (`stream_count` is stream configuration, which only capture devices have: evidence)
+        //  3. MEDIA recording keys only (review r10 P2): recording_* / *_recording(s) with a media token (url, uri,
+        //     stream, video, audio, clip, footage, camera, rtsp, snapshot, mic, microphone, media), record_video /
+        //     record_audio, and below a bare `recording(s)` container a url / uri / media-named key. Generic settings
+        //     (recording_interval_seconds, recording_mode, recording_retention_days, recordings.interval_seconds) are NOT
+        //     evidence: on a non-capture device they are telemetry/config, on a capture device they are allowed anyway
+        //  4. a string value starting with rtsp:// / rtsps:// / rtmp://
+        // Exception (path-specific, like the SSID keys): the DIRECT keys of a map whose own key names a VLAN map
+        // (`*vlan*`, e.g. ssid_by_vlan) may be VLAN names (the VLAN_NAMES vocabulary or a declared VLAN) — the VLAN
+        // `cameras` there is a network name, not a container; its contents are still scanned.
+        // Returns the sorted field paths (a container is reported once, its contents are not walked).
+        fn norm_key(k) { let s = snake(k); s.replace("-", "_"); s }
+        fn present(v) {
+          let t = type_of(v);
+          if t == "()" { return false; }
+          if t == "bool" { return v; }
+          if t == "string" || t == "array" || t == "map" { return v.len() > 0; }
+          true
+        }
+        fn capture_container(s) {
+          ["camera", "cameras", "video", "videos", "audio", "microphone", "microphones", "mic", "mics", "rtsp", "rtsps",
+           "rtmp", "stream", "streams", "webcam", "webcams", "cctv", "nvr", "dvr", "snapshot", "snapshots", "onvif",
+           "intercom", "doorbell_camera", "ip_camera", "livestream", "live_stream", "live_view", "liveview", "hls",
+           "mjpeg", "webrtc", "footage"].contains(s)
+            || s.ends_with("_camera") || s.ends_with("_cameras") || s.ends_with("_microphone") || s.ends_with("_microphones")
+            || s.ends_with("_mic") || s.ends_with("_webcam")
+        }
+        fn media_token(parts) {
+          for p in parts {
+            if ["url", "urls", "uri", "uris", "stream", "streams", "video", "videos", "audio", "clip", "clips", "footage",
+                "camera", "cameras", "rtsp", "rtmp", "hls", "snapshot", "snapshots", "mic", "microphone", "media"].contains(p) { return true; }
+          }
           false
         }
-        fn capture_fields(v, path) {
+        fn capture_name(s, in_rec) {
+          if s == "captures_video" || s == "captures_audio" { return false; }
+          if ["stream_url", "stream_urls", "rtsp_url", "rtsps_url", "rtmp_url", "hls_url", "mjpeg_url", "webrtc_url",
+              "onvif_url", "snapshot_url", "video_url", "audio_url", "camera_url", "fov_tags", "privacy_masks",
+              "record_video", "record_audio"].contains(s) { return true; }
+          for pre in ["camera_", "cameras_", "video_", "audio_", "rtsp_", "rtsps_", "rtmp_", "stream_", "streams_", "snapshot_",
+                      "mic_", "microphone_", "webcam_", "cctv_", "nvr_", "dvr_", "onvif_", "intercom_", "doorbell_camera_",
+                      "livestream_", "live_stream_"] { if s.starts_with(pre) { return true; } }
+          for suf in ["_stream_url", "_rtsp_url", "_snapshot_url", "_video_url", "_audio_url", "_camera_url"] { if s.ends_with(suf) { return true; } }
+          let parts = s.split("_");
+          // media recording keys only (review r10 P2)
+          if (s.starts_with("recording_") || s.starts_with("recordings_")) && media_token(parts) { return true; }
+          if (s.ends_with("_recording") || s.ends_with("_recordings")) && media_token(parts) { return true; }
+          // below a bare recording(s) container: its media location / media-named keys
+          if in_rec && (["url", "urls", "uri", "uris"].contains(s) || media_token(parts)) { return true; }
+          false
+        }
+        fn is_rtsp_value(x) {
+          if type_of(x) != "string" { return false; }
+          let lx = x.to_lower();
+          lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://")
+        }
+        fn capture_fields(v, path, in_rec, vkeys, vnames) {
           let out = [];
           let t = type_of(v);
           if t == "map" {
             for k in v.keys() {
               let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
-              if is_capture_key(k) { out.push(sub); continue; }
               let x = v[k];
-              if type_of(x) == "string" {
-                let lx = x.to_lower();
-                if lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://") { out.push(sub + " (rtsp:// value)"); continue; }
-              }
-              out += capture_fields(x, sub);
+              let s = norm_key(k);
+              let vlan_key = vkeys.contains(k);
+              if !vlan_key && (capture_name(s, in_rec) || (capture_container(s) && present(x))) { out.push(sub); continue; }
+              if is_rtsp_value(x) { out.push(sub + " (rtsp:// value)"); continue; }
+              if vlan_key { out += capture_fields(x, sub, in_rec, [], vnames); continue; }
+              out += capture_fields(x, sub, in_rec || s == "recording" || s == "recordings", if s.contains("vlan") { vnames } else { [] }, vnames);
             }
           } else if t == "array" {
             for (x, i) in v {
-              if type_of(x) == "string" {
-                let lx = x.to_lower();
-                if lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://") { out.push(path + "[" + i + "] (rtsp:// value)"); continue; }
-              }
-              out += capture_fields(x, path + "[" + i + "]");
+              if is_rtsp_value(x) { out.push(path + "[" + i + "] (rtsp:// value)"); continue; }
+              out += capture_fields(x, path + "[" + i + "]", in_rec, [], vnames);
             }
           }
           out
@@ -575,13 +628,13 @@ workflow:
             for cap in ["captures_video", "captures_audio"] {
               if cap in d && type_of(d[cap]) != "bool" { errs.push([l, cap + " must be true or false"]); }
             }
-            // review r9 P1 (Codex PR #23 round 6): capture EVIDENCE is the declared capability (capture device_type or
-            // captures_video / captures_audio: true) OR any capture-specific field anywhere in the device entry (stream /
-            // rtsp / snapshot / audio / camera URLs, camera_* / video_* / audio_* keys, fov_tags, privacy_masks, ... or an
-            // rtsp:// / rtmp:// value). Capture fields on a device that is NOT declared capture-capable are an error, so
-            // the guest-room ban cannot be dodged by picking another device_type.
+            // review r9 P1 / r10 P1 (Codex PR #23 rounds 6/7): capture EVIDENCE is the declared capability (capture
+            // device_type or captures_video / captures_audio: true) OR any capture field anywhere in the device entry
+            // (capture_fields above: bare containers such as camera: {url: ...}, capture-specific names, media recording
+            // keys, an rtsp:// / rtmp:// value). Capture fields on a device that is NOT declared capture-capable are an
+            // error, so the guest-room ban cannot be dodged by picking another device_type.
             let capable = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
-            let cap_fields = capture_fields(d, "");
+            let cap_fields = capture_fields(d, "", false, [], VLAN_NAMES + meta.vlans);
             cap_fields.sort();
             if cap_fields.len() > 0 && !capable {
               errs.push([l, "capture-specific field(s) " + join(cap_fields, ", ") + " require a capture-capable device (device_type " + join(CAPTURE_TYPES, " / ") + ", or captures_video / captures_audio: true)"]);

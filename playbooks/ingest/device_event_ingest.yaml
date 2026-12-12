@@ -361,13 +361,21 @@ workflow:
     # Runs for every valid alarm payload from a well-formed device id, also when the event's timestamp was rejected
     # (review r7 P1): event-time validation gates the iot.device state update, never the safety response.
     # Review r8: a separate process, so a failing response can be observed instead of aborting this run.
-    # Review r9 P1 (T049): the process is BOUNDED. It runs in its own process group with stdout in a temporary file (no
-    # pipe a stray grandchild could hold open); after dispatch_timeout_s (trusted workload value, 1..600 s) the whole
-    # group gets SIGTERM, 1 s later SIGKILL, and the outcome is rc 124 + flag `timeout`. Watchdog: perl (fork, setpgrp,
-    # alarm; present on macOS and Linux) — or, without perl (or NOETL_IOT_DISPATCH_WATCHDOG=sh, used by the tests), a
-    # portable bash one: monitor mode puts the child in its own process group, a background sleep kills that group. GNU
-    # `timeout` is not used (absent on macOS). At most 262144 bytes of output are passed on (flag `truncated` otherwise;
-    # an oversized result is never parsed). The step always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>`,
+    # Review r9 P1 (T049) + review r10 P2 (Codex PR #23 round 7): the process is BOUNDED in time AND output.
+    #  - It runs in its own process group. Its stdout is a pipe read by a BOUNDED copier that stores at most 262145
+    #    bytes (262144 + 1) in a temporary file, so a faulty response can never fill the disk; as soon as more than
+    #    262144 bytes arrive the copy stops and the process group is terminated (flag `truncated`, never parsed).
+    #  - After dispatch_timeout_s (trusted workload value, 1..600 s) the group is terminated (flag `timeout`, rc 124).
+    #  - Termination = SIGTERM to the whole group, 1 s grace, then SIGKILL to the whole group — ALWAYS, also when the
+    #    top-level process already exited on SIGTERM, so a TERM-ignoring descendant cannot survive (review r10 P2).
+    #  - The exit code is taken from the child itself (waitpid in perl; a status file in the sh fallback), never from
+    #    the copier.
+    # Watchdog/copier: perl (fork, setpgrp, pipe + select loop, Time::HiRes; core modules, present on macOS and Linux)
+    # — or, without perl (or NOETL_IOT_DISPATCH_WATCHDOG=sh, used by the tests), bash: monitor mode puts the pipeline
+    # `{ child; echo $? > rc; } | head -c 262145 > file` in its own process group and the step polls (0.1 s) the file
+    # size, the copier and the deadline. In the sh fallback a stray descendant that keeps the pipe open after the child
+    # exited holds the copier open until the deadline (then: timeout, group killed) — fails closed. GNU `timeout` is
+    # not used (absent on macOS). The step always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>`,
     # `NOETL_DISPATCH_FLAGS=none|timeout|truncated|nocapture`, then the child's --json envelope.
     # Only the validated reading (propane: {ppm}) and the TRUSTED thresholds are passed, never event-supplied levels.
     tool:
@@ -382,42 +390,90 @@ workflow:
           flags=none
           if [ "${NOETL_IOT_DISPATCH_WATCHDOG:-perl}" != sh ] && command -v perl >/dev/null 2>&1; then
             perl -e '
-              use strict; use POSIX ();
-              my ($t, $out, @cmd) = @ARGV;
+              use strict; use POSIX (); use Time::HiRes ();
+              my ($t, $max, $out, @cmd) = @ARGV;
+              open(my $o, ">", $out) or exit 125;
+              binmode $o;
+              pipe(my $r, my $w) or exit 125;
               my $pid = fork();
               exit 125 unless defined $pid;
               if ($pid == 0) {
                 setpgrp(0, 0);
-                open(STDOUT, ">", $out) or POSIX::_exit(126);
+                close $r; close $o;
+                open(STDOUT, ">&", $w) or POSIX::_exit(126);
+                close $w;
                 open(STDERR, ">", "/dev/null");
                 exec { $cmd[0] } @cmd;
                 POSIX::_exit(127);
               }
+              close $w;
               POSIX::setpgid($pid, $pid);
-              my $timed = 0;
-              $SIG{ALRM} = sub { if ($timed++) { kill "KILL", -$pid; } else { kill "TERM", -$pid; alarm 1; } };
-              alarm $t;
-              my $w;
-              do { $w = waitpid($pid, 0); } while ($w == -1 && $!{EINTR});
-              my $st = $?;
-              alarm 0;
-              if ($timed) { kill "KILL", -$pid; open(my $m, ">", "$out.timeout"); close($m); exit 124; }
+              $SIG{PIPE} = "IGNORE";
+              my $deadline = Time::HiRes::time() + $t;
+              my ($n, $over, $timed, $done, $st, $eof) = (0, 0, 0, 0, 0, 0);
+              while (1) {
+                if (!$done && waitpid($pid, POSIX::WNOHANG()) == $pid) { $done = 1; $st = $?; }
+                if (Time::HiRes::time() >= $deadline) { $timed = 1 unless $done && $eof; last; }
+                last if $done && $eof;
+                if ($eof) { Time::HiRes::sleep(0.05); next; }
+                my $rin = ""; vec($rin, fileno($r), 1) = 1;
+                my $k = select(my $rout = $rin, undef, undef, $done ? 0 : 0.1);
+                if ($k < 0) { next if $!{EINTR}; last; }
+                if ($k == 0) { last if $done; next; }
+                my $buf;
+                my $got = sysread($r, $buf, 65536);
+                if (!defined $got) { next if $!{EINTR}; $eof = 1; next; }
+                if ($got == 0) { $eof = 1; next; }
+                my $room = $max + 1 - $n;
+                $buf = substr($buf, 0, $room) if $got > $room;
+                syswrite($o, $buf); $n += length($buf);
+                if ($n > $max) { $over = 1; last; }
+              }
+              close $o; close $r;
+              if ($timed || $over) {
+                kill "TERM", -$pid;
+                Time::HiRes::sleep(1);
+                kill "KILL", -$pid;
+                waitpid($pid, 0) unless $done;
+                open(my $m, ">", $out . ($timed ? ".timeout" : ".over")); close $m;
+                exit($timed ? 124 : 125);
+              }
+              waitpid($pid, 0) unless $done;
+              $st = $? unless $done;
               exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
-            ' "$to" "$out" "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json
+            ' "$to" "$max" "$out" "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json
             rc=$?
           else
+            if sleep 0.1; then tick=0.1; ticks=$(( to * 10 )); else tick=1; ticks=$to; fi
             set -m
-            "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json > "$out" 2>/dev/null &
-            pid=$!
-            ( sleep "$to"; if kill -0 "$pid" 2>/dev/null; then : > "$out.timeout"; kill -TERM -- "-$pid"; sleep 1; kill -KILL -- "-$pid"; fi ) >/dev/null 2>&1 &
-            wd=$!
+            { "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json 2>/dev/null; echo $? > "$out.rc"; } \
+              | head -c $(( max + 1 )) > "$out" &
+            cp=$!
+            pg=$(jobs -p | tail -n 1)
             set +m
-            wait "$pid"; rc=$?
-            kill -TERM -- "-$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+            i=0; stop=""
+            while :; do
+              if [ "$(( $(wc -c < "$out") ))" -gt "$max" ]; then stop=over; break; fi
+              # done when both the copier (EOF) and the child's subshell (the group leader) have exited
+              if ! kill -0 "$cp" 2>/dev/null && ! kill -0 "$pg" 2>/dev/null; then break; fi
+              i=$(( i + 1 )); if [ "$i" -gt "$ticks" ]; then stop=timeout; break; fi
+              sleep "$tick"
+            done
+            [ -z "$stop" ] && [ "$(( $(wc -c < "$out") ))" -gt "$max" ] && stop=over
+            if [ -n "$stop" ]; then
+              # always the full sequence: TERM to the group, grace, KILL to the group (even if the leader is gone)
+              kill -TERM -- "-$pg"; sleep 1; kill -KILL -- "-$pg"
+              : > "$out.$stop"
+            fi
+            wait
+            rc=125; [ -s "$out.rc" ] && rc=$(cat "$out.rc")
+            [ -e "$out.timeout" ] && rc=124
+            rm -f "$out.rc"
           fi
-          if [ -e "$out.timeout" ]; then rc=124; flags=timeout; rm -f "$out.timeout"
-          elif [ "$(( $(wc -c < "$out") ))" -gt "$max" ]; then flags=truncated
+          if [ -e "$out.timeout" ]; then rc=124; flags=timeout
+          elif [ -e "$out.over" ] || [ "$(( $(wc -c < "$out") ))" -gt "$max" ]; then flags=truncated
           fi
+          rm -f "$out.timeout" "$out.over"
         fi
         printf 'NOETL_DISPATCH_RC=%s\n' "$rc"
         printf 'NOETL_DISPATCH_FLAGS=%s\n' "$flags"

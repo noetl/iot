@@ -248,6 +248,10 @@ workflow:
         ts_now_y0=$(r ts_now_y0 $H --set inventory=$hs --set event_files=$ok_ev --set now=0000-01-01T00:00:00Z --set out_dir="$o/ts_now_y0")
         ts_now_cross=$(r ts_now_cross $H --set inventory=$hs --set event_files=$ok_ev --set now=0001-01-01T00:30:00+01:00 --set out_dir="$o/ts_now_cross")
         ts_bound=$(r ts_bound $H --set inventory=$hs --set event_files=$ok_ev --set max_event_files=0 --set out_dir="$o/ts_bound")
+        # review r10 P2 (Codex PR #23 round 7): an INVALID inventory stops the production sweep (non-zero exit), no
+        # output / DB write, errors named but values never echoed
+        sw_inv=$(r sw_inv $S --set inventory=tests/fixtures/inventory/invalid_missing_room.yaml --set event_files=$ok_ev --set now=2026-12-09T04:15:00Z --set out_dir="$o/sw_inv")
+        sw_sec=$(r sw_sec $S --set inventory=tests/fixtures/inventory/invalid_literal_secret.yaml --set event_files=$ok_ev --set now=2026-12-09T04:15:00Z --set out_dir="$o/sw_sec")
         P="apply refused"; M="mode must be 'edge'"; I="not config/devices.example.yaml or a test fixture"
         E="events must not come from event files"; N="now must be empty"; K="confirm_apply must be"
         O="out_dir must be a relative path under .noetl/"; OR="out_dir must resolve to a directory under the real .noetl/"
@@ -281,7 +285,10 @@ workflow:
         printf '"ts_now_date":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_date $(has ts_now_date "$RF") $(gone "$o/ts_now_date")
         printf '"ts_now_y0":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_y0 $(has ts_now_y0 "$RF") $(gone "$o/ts_now_y0")
         printf '"ts_now_cross":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_cross $(has ts_now_cross "$RF") $(gone "$o/ts_now_cross")
-        printf '"ts_bound":{"rc":%d,"msg":%s,"clean":%s}}\n' $ts_bound $(has ts_bound "max_event_files must be an integer 1..100000") $(gone "$o/ts_bound")
+        printf '"ts_bound":{"rc":%d,"msg":%s,"clean":%s},' $ts_bound $(has ts_bound "max_event_files must be an integer 1..100000") $(gone "$o/ts_bound")
+        SR="device_health_sweep: inventory rejected (nothing evaluated, written or applied)"
+        printf '"sw_inv":{"rc":%d,"msg":%s,"room":%s,"clean":%s,"applied":%s},' $sw_inv $(has sw_inv "$SR") $(has sw_inv "room_id (room assignment) is required") $(gone "$o/sw_inv") $(has sw_inv "Step: apply")
+        printf '"sw_sec":{"rc":%d,"msg":%s,"field":%s,"echo_val1":%s,"echo_val2":%s,"clean":%s}}\n' $sw_sec $(has sw_sec "$SR") $(has sw_sec "wifi_psk") $(has sw_sec "DUMMY_PSK") $(has sw_sec "DUMMY_CREDENTIAL") $(gone "$o/sw_sec")
     next: { arcs: [ { step: nested3 } ] }
 
   # Review round 5 P1: the NATS subscription path. subscriptions/iot_events.yaml must dispatch to the trusted wrapper,
@@ -387,6 +394,26 @@ workflow:
         mkroute st_dispatched "'#{ status: \"dispatched\", ok: true }'"
         mkroute st_absent "'#{ valve: \"closed\" }'"
         mkroute st_oktrue "'#{ ok: true, error: \"\" }'"
+        # review r10 P2 (Codex PR #23 round 7): the response's top-level process exits on SIGTERM while a grandchild
+        # survives it (trap : TERM, loops on sleep 1). The group must still be SIGKILLed after the grace second — with
+        # the perl watchdog AND the sh fallback (the old sh fallback cancelled its watchdog before the KILL)
+        for v in orphan orphansh; do
+          mkroute "$v" "sh:sh $repo/$o/route_$v/orphan.sh"
+          printf '%s\n' '#!/bin/sh' 'd=$(dirname "$0")' \
+            "sh -c 'trap : TERM; echo \$\$ > \"\$1/gc.pid\"; while :; do sleep 1; done' x \"\$d\" >/dev/null 2>&1 &" \
+            'echo $$ > "$d/hang.pid"' 'exec sleep 30' > "$o/route_$v/orphan.sh"
+        done
+        # review r10 P2: output bounded WHILE it is captured. These variants replace the response process itself
+        # (NOETL for the dispatch only; the ingest runs the real binary) with a fake that writes straight to the captured
+        # stdout: flood = 64 MiB (a regression could not fill the disk) and then never exits; burst = 4 MiB, then
+        # ignores SIGTERM and hangs. dispatch_timeout_s=20: the run must end long before it (killed on overflow), the
+        # capture file (sampled every 50 ms in a private TMPDIR) never exceeds 262145 bytes, nothing survives
+        for v in flood floodsh burst burstsh; do
+          mkroute "$v" ""
+          case $v in flood*) n=67108864; tr="" ;; *) n=4194304; tr="trap '' TERM" ;; esac
+          printf '%s\n' '#!/bin/sh' "echo \$\$ > $repo/$o/route_$v/hang.pid" "$tr" "head -c $n /dev/zero | tr '\\0' x" 'exec sleep 30' > "$o/route_$v/fake_noetl.sh"
+          chmod +x "$o/route_$v/fake_noetl.sh"
+        done
         stubbed=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres" or .tool.kind == "playbook") | .step]' "$o/route_ok/playbooks/ingest/device_event_ingest.yaml")
         # review r9 P2: the database steps of the REAL playbook — one postgres step per path, each running one rendered
         # transaction; after a dispatch there is exactly ONE database step
@@ -400,23 +427,43 @@ workflow:
         run() {  # run <variant> <name> <device> <kind> <ts> <payload> [extra noetl args...]
           v=$1; n=$2; dev=$3; knd=$4; ts=$5; pl=$6; shift 6
           t0=$(date +%s)
-          ( cd "$o/route_$v" && "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set apply=true \
+          tdir="${TMPDIR:-/tmp}"; capmax=null
+          if [ -n "${CAPDIR:-}" ]; then
+            mkdir -p "$CAPDIR"; tdir="$CAPDIR"; rm -f "$CAPDIR/.stop" "$CAPDIR/.max"
+            ( m=0; while [ ! -e "$CAPDIR/.stop" ]; do
+                for cf in "$CAPDIR"/iot-dispatch.*; do [ -f "$cf" ] || continue; sz=$(( $(wc -c < "$cf") )); [ $sz -gt $m ] && m=$sz && echo $m > "$CAPDIR/.max"; done
+                sleep 0.05
+              done ) &
+            smp=$!
+          fi
+          ( cd "$o/route_$v" && TMPDIR="$tdir" "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set apply=true \
               --set device_id="$dev" --set kind="$knd" --set ts="$ts" --set correlation_id="test-route-$n" --set payload="$pl" \
               "$@" --json > "../route_${v}_$n.json" 2>/dev/null )
           rc=$?
           secs=$(( $(date +%s) - t0 ))
-          alive=null
+          if [ -n "${CAPDIR:-}" ]; then
+            : > "$CAPDIR/.stop"; wait "$smp" 2>/dev/null
+            capmax=$(cat "$CAPDIR/.max" 2>/dev/null); capmax=${capmax:-0}
+            left=$(ls "$CAPDIR" | grep -c '^iot-dispatch')
+            capmax="{\"max\":$capmax,\"left\":$left}"
+          fi
+          alive=null; galive=null
           if [ -f "$o/route_$v/hang.pid" ]; then
             pid=$(cat "$o/route_$v/hang.pid"); rm -f "$o/route_$v/hang.pid"
             sleep 1
             if kill -0 "$pid" 2>/dev/null; then alive=true; kill -9 "$pid" 2>/dev/null; else alive=false; fi
+          fi
+          # a TERM-ignoring grandchild (orphan variants)
+          if [ -f "$o/route_$v/gc.pid" ]; then
+            pid=$(cat "$o/route_$v/gc.pid"); rm -f "$o/route_$v/gc.pid"
+            if kill -0 "$pid" 2>/dev/null; then galive=true; kill -9 "$pid" 2>/dev/null; else galive=false; fi
           fi
           f="$o/route_${v}_$n.json"
           steps=$(sed -n '/^{/,$p' "$f" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
           # step results are JSON text: decode, drop the oversized stub blob, re-encode on one line
           dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null | yq -p=json -o=json -I=0 'del(.response_result.blob)' 2>/dev/null)
           [ -n "$dc" ] || dc=null
-          printf '"%s":{"rc":%d,"secs":%d,"alive":%s,"steps":%s,"dc":%s}' "$n" $rc $secs $alive "$steps" "$dc"
+          printf '"%s":{"rc":%d,"secs":%d,"alive":%s,"galive":%s,"cap":%s,"steps":%s,"dc":%s}' "$n" $rc $secs $alive $galive "$capmax" "$steps" "$dc"
         }
         printf '{"stubbed":%s,"pg":%s,"after_dispatch_check":%s,"real_loadable":%s,"ok":{' "$stubbed" "$pg" "$after" "$real_loadable"
         run ok pw_bad_ts propane_utility_01 propane bad '{"ppm":750,"alarm_ppm":1,"warn_ppm":9999}'; printf ','
@@ -442,6 +489,17 @@ workflow:
         NOETL_IOT_DISPATCH_WATCHDOG=sh run hangsh leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=1
         printf '},"big":{'
         run big leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'
+        printf '},"orphan":{'
+        run orphan leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=1; printf ','
+        NOETL_IOT_DISPATCH_WATCHDOG=sh run orphansh leak_ok_sh leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=1
+        printf '},"flood":{'
+        sep=""
+        for v in flood floodsh burst burstsh; do
+          printf '%s' "$sep"; sep=","
+          wd=perl; case $v in *sh) wd=sh ;; esac
+          NOETL="$repo/$o/route_$v/fake_noetl.sh" NOETL_IOT_DISPATCH_WATCHDOG=$wd CAPDIR="$repo/$o/cap_$v" \
+            run "$v" "$v" leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=20
+        done
         printf '},"st":{'
         sep=""
         for v in warning partial valve_unverified degraded unknown okfalse error status_num closed dispatched absent oktrue; do
@@ -1064,6 +1122,34 @@ workflow:
   - step: v_ssid_ctx_edge
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
             args: { inventory: "{{ workload.out }}/ssid_context_keys_real.yaml", mode: edge } }
+    next: { arcs: [ { step: l_capture_cprobe } ] }
+  # ---- review round 10 (Codex PR #23 round 7) P1: bare capture containers; P2: recording_* narrowed ----
+  - step: l_capture_cprobe
+    # the exact Codex probe: device_type motion + camera: {url: <CAMERA_STREAM_URL>} in a guest room
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_container_probe.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_cprobe" } }
+    next: { arcs: [ { step: t_capture_cprobe } ] }
+  - step: t_capture_cprobe
+    # the probe's topology result (Codex saw valid=true, blocking=false, errors=0)
+    tool: { kind: playbook, path: ../../playbooks/inventory/topology_check.yaml, return_result: true, result_step: topology,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_container_probe.yaml", write_files: "false" } }
+    next: { arcs: [ { step: l_capture_containers } ] }
+  - step: l_capture_containers
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_containers.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_containers" } }
+    next: { arcs: [ { step: v_rec_interval } ] }
+  - step: v_rec_interval
+    # the exact Codex probe: a guest-room motion sensor with recording_interval_seconds: 60 is valid
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/valid_guest_motion_recording_interval.yaml" } }
+    next: { arcs: [ { step: v_capture_lookalikes } ] }
+  - step: v_capture_lookalikes
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/valid_capture_lookalikes.yaml" } }
+    next: { arcs: [ { step: l_capture_recording } ] }
+  - step: l_capture_recording
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_recording.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_recording" } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -1082,7 +1168,9 @@ workflow:
                  l_topo_dir/inventory_load.sql l_topo_dir/topology.json l_capture/inventory_load.sql l_capture/topology.json \
                  l_topo_disc/inventory_load.sql l_topo_disc/topology.json \
                  l_link_guest/inventory_load.sql l_vlan_contra/inventory_load.sql l_vlan_contra/topology.json \
-                 l_capture_fields/inventory_load.sql l_capture_probe/inventory_load.sql l_capture_probe/topology.json; do
+                 l_capture_fields/inventory_load.sql l_capture_probe/inventory_load.sql l_capture_probe/topology.json \
+                 l_capture_cprobe/inventory_load.sql l_capture_cprobe/topology.json l_capture_containers/inventory_load.sql \
+                 l_capture_containers/topology.json l_capture_recording/inventory_load.sql l_capture_recording/topology.json; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -1231,6 +1319,12 @@ workflow:
         j_v_ssid_ctx_placeholders: "{{ v_ssid_ctx_placeholders.data }}"
         j_v_ssid_ctx_git: "{{ v_ssid_ctx_git.data }}"
         j_v_ssid_ctx_edge: "{{ v_ssid_ctx_edge.data }}"
+        j_l_capture_cprobe: "{{ l_capture_cprobe.data }}"
+        j_t_capture_cprobe: "{{ t_capture_cprobe.data }}"
+        j_l_capture_containers: "{{ l_capture_containers.data }}"
+        j_v_rec_interval: "{{ v_rec_interval.data }}"
+        j_v_capture_lookalikes: "{{ v_capture_lookalikes.data }}"
+        j_l_capture_recording: "{{ l_capture_recording.data }}"
       code: |
         fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
         fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
@@ -1708,6 +1802,55 @@ workflow:
           && gss.states["motion_kitchen_02"].last_seen_at == "2026-12-09T02:00:00Z" && ids_of(gss.alerts_upsert).contains("motion_kitchen_02")
           && ges.status["motion_kitchen_02"] == "offline" && ges.states["motion_kitchen_02"].in_grace == false && has(ges.states["motion_kitchen_02"].reasons, "grace not applied (device was seen before")
           && ids_of(ges.alerts_raise).contains("motion_kitchen_02") && fx.sweep_reads_ever_seen == true, to_json(gss.states["motion_kitchen_02"]) + " " + to_json(ges.states["motion_kitchen_02"])));
+        // --- review round 10 (Codex PR #23 round 7) ---
+        // P1: a BARE capture container (camera, video, microphone, stream(s), rtsp, cctv, webcam, doorbell_camera, ...;
+        // case-insensitive, '-' read as '_') at any depth, in maps and lists, is capture evidence
+        let ccp = p(j_l_capture_cprobe); let tcp = p(j_t_capture_cprobe);
+        c.push(tc_case("reject-guest-room-motion-with-camera-container-probe", "TC-001-48 review r10 P1", rejected(ccp, ["'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "camera require"]) && ccp.errors.len() == 2
+          && tcp.valid == false && tcp.blocking == true && type_of(tcp.errors) == "array" && tcp.errors.len() == 2
+          && fx["l_capture_cprobe/inventory_load.sql"] == false && fx["l_capture_cprobe/topology.json"] == false, to_json(ccp.errors) + " " + to_json([tcp.valid, tcp.blocking, tcp.errors])));
+        let cc = p(j_l_capture_containers);
+        let cc_ok = rejected(cc, ["'motion_room1_02': " + CAPN, "'motion_room1_02': " + UNDECL + "extras.sensors[0].video require",
+                                  "'motion_room1_03': " + CAPN, "'motion_room1_03': " + UNDECL + "Microphone require",
+                                  "'window_room1_01': " + CAPN, "'window_room1_01': " + UNDECL + "streams require",
+                                  "'motion_room1_04': " + CAPN, "'motion_room1_04': " + UNDECL + "hardware.doorbell-camera require",
+                                  "'motion_room1_05': " + CAPN, "'motion_room1_05': " + UNDECL + "config.a.b.cctv require",
+                                  "'leak_room1_01': " + CAPN, "'leak_room1_01': " + UNDECL + "audio require",
+                                  "'motion_room1_06': " + CAPN, "'motion_room1_06': " + UNDECL + "modules[1].rtsp require",
+                                  "'motion_room1_07': " + CAPN, "'motion_room1_07': " + UNDECL + "stream require",
+                                  "'motion_room1_08': " + CAPN, "'motion_room1_08': " + UNDECL + "vlan_map.cameras.camera require",
+                                  "'motion_kitchen_01': " + UNDECL + "webcam require"])
+          && cc.errors.len() == 19 && !has(cc.errors, "'motion_kitchen_01': " + CAPN) && !has(cc.errors, "'cam_kitchen_01'")
+          && fx["l_capture_containers/inventory_load.sql"] == false && fx["l_capture_containers/topology.json"] == false;
+        c.push(tc_case("reject-capture-containers-any-depth", "TC-001-48 review r10 P1", cc_ok, to_json(cc.errors)));
+        // P2: recording_* narrowed — generic recording settings on a non-capture device are not capture evidence,
+        // media recording keys still are; look-alike keys (substrings, empty / false containers) are not evidence
+        let vri = p(j_v_rec_interval); let vla = p(j_v_capture_lookalikes); let crc = p(j_l_capture_recording);
+        c.push(tc_case("guest-room-motion-recording-interval-valid", "TC-001-49 review r10 P2", vri.ok == true && vri.errors.len() == 0 && vla.ok == true && vla.errors.len() == 0, to_json(vri.errors) + " " + to_json(vla.errors)));
+        let crc_ok = rejected(crc, ["'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "recording_url require",
+                                    "'motion_room1_02': " + CAPN, "'motion_room1_02': " + UNDECL + "video_recording require",
+                                    "'motion_room1_03': " + CAPN, "'motion_room1_03': " + UNDECL + "settings.audio_recording require",
+                                    "'motion_room1_04': " + CAPN, "'motion_room1_04': " + UNDECL + "recording.url require",
+                                    "'motion_room1_05': " + CAPN, "'motion_room1_05': " + UNDECL + "recording_stream_path require",
+                                    "'cam_room1_01': " + CAPN])
+          && crc.errors.len() == 11 && !has(crc.errors, "'cam_kitchen_01'") && !has(crc.errors, "'cam_room1_01': " + UNDECL)
+          && fx["l_capture_recording/inventory_load.sql"] == false && fx["l_capture_recording/topology.json"] == false;
+        c.push(tc_case("reject-media-recording-keys-in-guest-room", "TC-001-49 review r10 P2", crc_ok, to_json(crc.errors)));
+        // P2: a TERM-surviving grandchild of the response is SIGKILLed after the grace second (perl + sh watchdog)
+        fn orphan_ok(x) { failed_ok(x, "leak_kitchen_01", "leak", "state", "timed out after 1 s") && x.dc.rc == 124 && x.dc.timed_out == true && x.secs < 15 && x.alive == false && x.galive == false }
+        let orp = n4.orphan;
+        c.push(tc_case("ingest-safety-dispatch-timeout-kills-term-ignoring-descendants", "TC-001-50 review r10 P2", type_of(orp) == "map" && orphan_ok(orp.leak_ok) && orphan_ok(orp.leak_ok_sh), to_json(orp)));
+        // P2: output capped WHILE captured — never more than 262145 bytes on disk, the writer killed on overflow (long
+        // before the 20 s timeout), truncated -> safety_dispatch_failed, the event still persisted
+        fn flood_ok(x) { failed_ok(x, "leak_kitchen_01", "leak", "state", "output exceeded 262144 bytes") && x.dc.truncated == true && x.dc.timed_out == false
+                           && x.secs < 12 && x.alive == false && type_of(x.cap) == "map" && x.cap.max == 262145 && x.cap.left == 0 }
+        let fl = n4.flood;
+        c.push(tc_case("ingest-safety-dispatch-output-capped-while-streaming", "TC-001-51 review r10 P2", type_of(fl) == "map" && flood_ok(fl.flood) && flood_ok(fl.floodsh) && flood_ok(fl.burst) && flood_ok(fl.burstsh), to_json(fl)));
+        // P2: an invalid inventory fails the production sweep (non-zero exit, exit 1 per README), nothing written or
+        // applied, errors name the field but never echo a value
+        let si = n2.sw_inv; let ss2 = n2.sw_sec;
+        c.push(tc_case("sweep-invalid-inventory-exits-nonzero-writes-nothing", "TC-001-52 review r10 P2", si.rc != 0 && si.msg && si.room && si.clean && !si.applied
+          && ss2.rc != 0 && ss2.msg && ss2.field && !ss2.echo_val1 && !ss2.echo_val2 && ss2.clean, to_json([si, ss2])));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

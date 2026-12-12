@@ -106,7 +106,8 @@ bash tests/run_local.sh            # dsl validate --strict + the spec 001 suite,
 ```
 
 Add `--json` to `noetl run` to see every step result. An invalid inventory fails the run (exit 1) with errors that
-name the entry but never echo the value, and no SQL is written. The real inventory (`config/devices.yaml`) stays on
+name the entry but never echo the value, and no SQL is written — this includes `device_health_sweep.yaml` (review r10:
+step `reject_invalid`; nothing evaluated, written, applied or notified). The real inventory (`config/devices.yaml`) stays on
 the edge box and is validated with `--set mode=edge`. Format:
 [data-model.md](specs/001-device-inventory-topology/data-model.md).
 
