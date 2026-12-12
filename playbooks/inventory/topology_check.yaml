@@ -13,7 +13,9 @@
 #     `vlan` of its uplink link first, else its own `vlan`, else inherited from its parent coordinator/IO module
 #     (node.vlan_source = link | own | parent). The guest-VLAN safety/camera rules use this effective VLAN.
 #     inventory_validate rejects (blocking) an own vlan contradicting the uplink's access vlan, and trunk `vlans` lists
-#     on links whose ends are not infrastructure (edge_box / router / switch / access_point) (review r6 P2).
+#     on links whose ends are not infrastructure (edge_box / router / switch / access_point) (review r6 P2), and a
+#     device-level `trunk_vlans` on a non-infrastructure device (review r7 P2). GUEST_BRIDGED (defensive) considers a
+#     device's trunk_vlans, own vlan AND effective (link / inherited) vlan.
 #   - capture devices (camera / doorbell_camera / microphone types, or captures_video / captures_audio: true) on the
 #     guest VLAN => CAMERA_ON_GUEST_VLAN
 #   - alerts carry alert_key = code, plus ":<vlan>" for network-wide violations (one alert per violation)
@@ -223,9 +225,12 @@ workflow:
           } else if CAMERAS.contains(d.device_type) && type_of(vl) == "string" && vl != "cameras" {
             warns.push(#{ code: "CAMERA_NOT_ON_CAMERAS_VLAN", severity: "warning", node: id, vlan: vl, message: "camera " + id + " is on VLAN " + vl + ", expected cameras" });
           }
+          // defensive bridge analysis (review r7 P2): device trunks + own vlan + the EFFECTIVE vlan (link / own /
+          // inherited from the parent). inventory_validate already rejects trunk_vlans on non-infrastructure devices.
           let carried = [];
-          if type_of(d.trunk_vlans) == "array" { carried += d.trunk_vlans; }
-          if type_of(d.vlan) == "string" { carried.push(d.vlan); }
+          if type_of(d.trunk_vlans) == "array" { for x in d.trunk_vlans { if !carried.contains(x) { carried.push(x); } } }
+          if type_of(d.vlan) == "string" && !carried.contains(d.vlan) { carried.push(d.vlan); }
+          if type_of(vl) == "string" && !carried.contains(vl) { carried.push(vl); }
           let dev_carried = [];
           for x in DEVICE_VLANS { if carried.contains(x) { dev_carried.push(x); } }
           if !SWITCHING.contains(d.device_type) && carried.contains("guest") && dev_carried.len() > 0 {

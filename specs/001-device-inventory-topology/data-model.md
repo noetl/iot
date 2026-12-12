@@ -32,14 +32,14 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
 | `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
-| `trunk_vlans` | no | tagged VLANs carried by switches/APs/edge box/firewall |
+| `trunk_vlans` | no | tagged VLANs carried by infrastructure only: `edge_box`, `router` (firewall), `switch`, `access_point` (the same set allowed to carry a trunk `vlans` list on a link). A non-empty `trunk_vlans` on any other device type (sensor, camera, lock, HVAC, coordinator, IO module, …) is a validation error — an end device has exactly one VLAN (review r7 P2). `topology_check` also counts a device's effective VLAN in the defensive `GUEST_BRIDGED` analysis |
 | `ip`, `mac` | no | git: RFC 5737 / `10.0.X.Y` / `<PLACEHOLDER>` IPs and `aa:bb:cc:..` / `<PLACEHOLDER>` MACs; edge: strict IPv4; IPv6 is rejected in both modes until supported end to end; MACs unique (case-insensitive) |
 | `credential_alias` | no | key of `credentials` or a `gsm://` reference |
 | `cloud_dependency` | no | `cloud_services` id → health `cloud-unreachable` when that cloud is down. Owner decision D5: only MRCOOL `hvac` devices → `mrcool-cloud` and `lock` devices → `lock-vendor-cloud`; any other combination is a validation error |
 | `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
 | `heartbeat_window_minutes` | no | per-device override of the policy |
 | `power` | no | battery, mains, poe, usb |
-| `install_date` | no | a real calendar date `YYYY-MM-DD` (month lengths and leap years checked, the same rules as the RFC 3339 parser in health_evaluate: `2026-02-31`, `2026-04-31`, `2025-02-29` are errors, `2028-02-29` is valid) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
+| `install_date` | no | a real calendar date `YYYY-MM-DD` (year 0001–9999 — PostgreSQL `date` has no year 0000, so `0000-01-01` is an error; month lengths and leap years checked, the same rules as the RFC 3339 parser in health_evaluate: `2026-02-31`, `2026-04-31`, `2025-02-29` are errors, `2028-02-29` is valid) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
 | anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
 
 Secret fields — any field named like password/secret/token/api_key/psk/lock_code/pin with a value (placeholders
@@ -148,8 +148,11 @@ Event kinds written by spec 001 (all only on the `apply=true` path, which has no
 else `warning`). Inventory-level events use `device_id = 'inventory'`. **Planned, not yet implemented:**
 `inventory_load_rejected` (tasks.md T016a — a rejected load currently only fails the run and writes nothing).
 
-Alert kinds: `device_offline`, `segmentation_violation`, and `malformed_safety_event` (ingest: one open critical alert
-per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per malformed event).
+Alert kinds: `device_offline`, `segmentation_violation`, `malformed_safety_event` (ingest: one open critical alert
+per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per malformed event), and
+`safety_event_rejected` (ingest, review r7 P1: a VALID safety alarm whose state update was rejected because of an
+invalid / > 300 s future timestamp or a malformed device id; critical, same key and count rules, `details.dispatched`
+= whether the safety response ran — it does whenever the device id is well-formed).
 
 ## 5. Playbook inputs and results (local runtime)
 
@@ -160,7 +163,7 @@ per device and event kind (`alert_key` = `propane` / `leak`), `details.count` in
 | `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
 | `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply`, `confirm_apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
 | `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply`, `confirm_apply` | `sweep` → the `evaluate` result |
-| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, dispatch, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info |
+| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, alarm, alarm_rejected, dispatch, reject_severity, reject_alert_kind, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info. Safety actuation is separate from event-time validation (review r7 P1): a valid alarm (propane ≥ warn, `water_leak: true`) with a bad / future `ts` still has `dispatch: true` (`alarm_rejected: true`, `valid: false`, `reject_severity: critical`, `reject_alert_kind: safety_event_rejected`); with `apply` the response runs first, then the state update (valid) or the critical rejection |
 | `device_event_ingest_subscribe.yaml` (DRAFT) | event fields from the subscription message | calls `device_event_ingest.yaml` with `apply: "true"` and `pg_auth: pg_iot` hard-coded after binding |
 
 Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,

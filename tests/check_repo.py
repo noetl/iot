@@ -17,7 +17,10 @@
   plain alias id. Other text files are scanned line by line, with the same rule for block scalars / flow collections.
   A collection embedded anywhere on a line (`{"api_key": ["..."]}` in markdown, comments, fixtures) is extracted
   (balanced brackets, quotes respected) and parsed; every leaf must be a placeholder, and an unparseable or unclosed
-  embedded collection under a secret-named key fails closed (review r6 P2).
+  embedded collection under a secret-named key fails closed (review r6 P2). Multi-line values are followed
+  statefully (review r7 P2): a whole-line `key:` with a sequence at the same indentation, an indented block, or a
+  flow collection opening on that / the next line and closing lines later, and keys inside a line (JSON) whose value
+  continues on following lines; the secret / SSID context is kept through nested lists and maps.
 - SSIDs (SC-004): any value under an SSID-named key (ssid, wifi_ssid, ssid_guest, wifiSsid, ...) must be a
   placeholder: <...>, ${...}, {{ ... }}, example-/placeholder-/dummy- prefixed names or REDACTED (structural + line).
   A built-in self-test pins the scanner on bad/good samples built at run time.
@@ -238,9 +241,11 @@ def kv_matches(line: str):
         pos = max(m.start(2), m.start() + 1)
 
 
-def scan_line(line: str, alias_ok: frozenset = frozenset()) -> list[str]:
+def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = False) -> list[str]:
     """Problems on one text line. Messages name the key, never the value. `alias_ok`: alias ids the structural pass
-    saw at a validated NoETL auth location of the same file (only those may follow `credential:` on a line)."""
+    saw at a validated NoETL auth location of the same file (only those may follow `credential:` on a line).
+    `multiline`: the caller follows collections that do not close on this line (block_problems /
+    continuation_problems); otherwise such a collection fails closed here, unless it is a whole-line `key: [`."""
     out: list[str] = []
     for m in kv_matches(line):
         key, raw = m.group(1), m.group(2).strip()
@@ -249,13 +254,13 @@ def scan_line(line: str, alias_ok: frozenset = frozenset()) -> list[str]:
             continue
         quoted = len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'"
         val = raw[1:-1].strip() if quoted else raw
-        if not quoted and raw[:1] in "[{" and not raw.startswith("{{"):
+        if not quoted and opens_flow(raw):
             # an embedded flow collection (review r6 P2): extract it (balanced, quotes respected) and check every leaf
             verdict = embedded_collection_ok(line, m.start(2), ssid_leaves_ok if ssid and not secret else secret_leaves_ok)
             if verdict is None:
-                # unclosed on this line: a whole-line `key: [` / `key: {` is checked as a block by block_problems
+                # unclosed on this line: followed across lines by block_problems / continuation_problems
                 bm = BLOCK_KEY.match(line)
-                if bm and bm.group(3) == key:
+                if multiline or (bm and bm.group(3) == key):
                     continue
                 out.append((kv_message(key) if secret else ssid_message(key)) + " (unparseable embedded collection)")
             elif not verdict:
@@ -417,31 +422,143 @@ def structural_problems(doc) -> tuple[list[str], set[str]]:
 # line mode (non-YAML text): a secret-named key whose value is a block scalar, a block collection or a flow collection
 BLOCK_KEY = re.compile(r"""^(\s*)(-\s+)?["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*:(?:\s+(.*?))?\s*$""")
 BLOCK_START = re.compile(r"^([|>][+-]?[0-9]?\s*(#.*)?|[\[{].*|#.*)?$")
+# a multi-line value is followed for at most this many lines; an unclosed collection beyond it fails closed
+MAX_CONTINUATION_LINES = 400
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def opens_flow(s: str) -> bool:
+    """`s` (left-stripped) starts a flow collection ('[' / '{'), not a `{{ template }}`."""
+    return s[:1] != "" and s[:1] in "[{" and not s.startswith("{{")
+
+
+def next_nonblank(lines: list[str], i: int):
+    for j in range(i + 1, min(len(lines), i + 1 + MAX_CONTINUATION_LINES)):
+        if lines[j].strip():
+            return j
+    return None
+
+
+def multiline_flow(lines: list[str], i: int, col: int):
+    """The flow collection starting at lines[i][col], possibly spanning lines (balanced brackets, quotes respected).
+    (True, value) when it parses, (False, None) when unclosed or unparseable (callers fail closed)."""
+    text = "\n".join([lines[i][col:]] + lines[i + 1:i + 1 + MAX_CONTINUATION_LINES])
+    sub = balanced_collection(text, 0)
+    if sub is None:
+        return False, None
+    for cand in (sub, " ".join(x.strip() for x in sub.splitlines())):
+        try:
+            return True, yaml.safe_load(cand)
+        except yaml.YAMLError:
+            continue
+    return False, None
+
+
+def flow_verdict(lines: list[str], i: int, col: int, key: str, msg, leaves_ok) -> list[str]:
+    ok, val = multiline_flow(lines, i, col)
+    if not ok:
+        return [msg(key) + " (unclosed or unparseable multi-line collection)"]
+    return [] if leaves_ok(val) else [msg(key) + " (multi-line collection value)"]
+
+
+QUOTED_HEAD = re.compile(r"""^("(?:[^"\\]|\\.)*"|'[^']*')""")
+
+
+def next_line_value(lines: list[str], i: int, key: str, msg, leaves_ok) -> list[str]:
+    """The value of a key that ends line i: a flow collection or a quoted scalar starting the next non-blank line."""
+    j = next_nonblank(lines, i)
+    if j is None:
+        return []
+    nxt = lines[j].lstrip()
+    if opens_flow(nxt):
+        return flow_verdict(lines, j, indent_of(lines[j]), key, msg, leaves_ok)
+    if nxt[:1] not in "\"'":
+        return []
+    q = QUOTED_HEAD.match(nxt)
+    if not q:
+        return [msg(key) + " (unclosed quoted value on the next line)"]
+    try:
+        val = yaml.safe_load(q.group(1))
+    except yaml.YAMLError:
+        return [msg(key) + " (unparseable quoted value on the next line)"]
+    return [] if leaves_ok(val) else [msg(key) + " (value on the next line)"]
 
 
 def block_problems(lines: list[str], i: int) -> list[str]:
+    """Whole-line `key:` (YAML-ish) with a secret/SSID-named key: the value is followed statefully across lines —
+    a block scalar, an indented block, a sequence at the SAME indentation as the key (`api_key:\\n- x`, valid YAML),
+    or a flow collection that opens on this or the next line and closes lines later (review r7 P2)."""
     m = BLOCK_KEY.match(lines[i])
     if not m or not (is_secret_key(m.group(3)) or is_ssid_key(m.group(3))):
         return []
-    secret = is_secret_key(m.group(3))
+    key = m.group(3)
+    secret = is_secret_key(key)
     msg = kv_message if secret else ssid_message
     leaves_ok = secret_leaves_ok if secret else ssid_leaves_ok
     rest = m.group(4) or ""
     if not BLOCK_START.match(rest):
         return []  # a plain scalar: scan_line's KV rule handles it
+    if opens_flow(rest):
+        return flow_verdict(lines, i, lines[i].rindex(rest), key, msg, leaves_ok)
     base = len(m.group(1))
-    block = []
-    for nxt in lines[i + 1:]:
-        if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= base:
-            break
+    item = bool(m.group(2))  # `- key:` — a same-indent `- ` line is the NEXT item of the outer list, not our value
+    block: list[str] = []
+    same_seq = False
+    for nxt in lines[i + 1:i + 1 + MAX_CONTINUATION_LINES]:
+        if nxt.strip():
+            ind = indent_of(nxt)
+            if ind < base or (ind == base and (item or not re.match(r"-(\s|$)", nxt.lstrip()))):
+                break
+            if ind == base:
+                same_seq = True
         block.append(nxt[base:] if len(nxt) > base else "")
-    head = (" " * len(m.group(2) or "")) + m.group(3) + ": " + rest
+    while block and not block[-1].strip():
+        block.pop()
+    if not block and not rest.strip().startswith(("|", ">")):
+        # `"api_key":` then the collection / quoted scalar on the next line at any indentation (JSON-ish)
+        return next_line_value(lines, i, key, msg, leaves_ok)
+    head = (" " * len(m.group(2) or "")) + key + ": " + rest
     try:
         doc = yaml.safe_load("\n".join([head] + block))
     except yaml.YAMLError:
-        return [msg(m.group(3)) + " (unparseable block value)"]
-    val = doc.get(m.group(3)) if isinstance(doc, dict) else None
-    return [] if leaves_ok(val) else [msg(m.group(3)) + " (block/collection value)"]
+        return [msg(key) + " (unparseable block value)"]
+    val = doc.get(key) if isinstance(doc, dict) else None
+    if same_seq and not isinstance(val, list):
+        return [msg(key) + " (unparseable block value)"]
+    return [] if leaves_ok(val) else [msg(key) + " (block/collection value)"]
+
+
+
+
+def continuation_problems(lines: list[str], i: int) -> list[str]:
+    """Secret/SSID-named keys INSIDE a line (JSON / flow text, `{"auth": {"token":` ...) whose value does not end on
+    this line: an unclosed collection is followed to its closing bracket; an empty value takes the collection or the
+    quoted scalar that starts the next non-blank line. Context is kept through nested lists / maps (review r7 P2)."""
+    out: list[str] = []
+    line = lines[i]
+    bm = BLOCK_KEY.match(line)
+    whole = bm.group(3) if bm else None
+    for m in kv_matches(line):
+        key = m.group(1)
+        if key == whole and m.start(1) <= len(bm.group(1)) + len(bm.group(2) or "") + 1:
+            continue  # the whole-line key: block_problems
+        secret, ssid = is_secret_key(key), is_ssid_key(key)
+        if not (secret or ssid):
+            continue
+        msg = kv_message if secret else ssid_message
+        leaves_ok = secret_leaves_ok if secret else ssid_leaves_ok
+        rest = line[m.start(2):].strip()
+        if opens_flow(rest):
+            if balanced_collection(line, m.start(2)) is None:
+                out += flow_verdict(lines, i, m.start(2), key, msg, leaves_ok)
+            continue
+        if rest and not rest.startswith("#"):
+            continue  # a value on this line: scan_line
+        out += next_line_value(lines, i, key, msg, leaves_ok)
+    return out
 
 
 def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
@@ -464,10 +581,12 @@ def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
                 seen |= al
             aliases = frozenset(seen)
     for i, line in enumerate(lines):
-        for problem in scan_line(line, aliases):
+        for problem in scan_line(line, aliases, multiline=not structured):
             out.append((i + 1, problem))
         if not structured:
-            for problem in block_problems(lines, i):
+            # stateful multi-line values (review r7 P2): block / same-indent sequences / flow collections spanning
+            # lines, both for whole-line `key:` (YAML-ish) and keys inside a line (JSON / flow text)
+            for problem in block_problems(lines, i) + continuation_problems(lines, i):
                 out.append((i + 1, problem))
     return out
 
@@ -497,6 +616,7 @@ def selftest_scanner() -> int:
             errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
     # review r5 P2: structural (YAML/JSON, True) and line-mode (False) block / collection / alias-location samples
     alias = "ha_" + "token"
+    ssid = "Ranch" + "Wifi"
     pb = "kind: Playbook\nworkflow:\n  - step: s\n    tool: {kind: http, auth: {type: bearer, credential: %s}}\n"
     bad_docs = [
         (f"api_key: |\n  {v}\n", True), (f"password: >-\n  {v}\n", True), (f"api_key:\n  - {v}\n", True),
@@ -516,6 +636,17 @@ def selftest_scanner() -> int:
         ("ssid: Ranch" + "Wifi\n", True), ("ssid: Ranch" + "Wifi\n", False), ('{"wifi_ssid": "Ranch' + 'Wifi"}\n', True),
         ('Join `wifiSsid = Ranch' + 'Guest` first.\n', False), ("network:\n  ssid_guest: Ranch" + "Guest\n", True),
         ('{"ssid": ["<SSID>", "Ranch' + 'Wifi"]}\n', False), ("ssid: 12345\n", True),
+        # review r7 P2 (Codex PR #23 round 4): multi-line JSON / YAML-like values, continuation at the SAME indentation,
+        # secret / SSID context kept through nested lists and maps — exact probes, built at run time
+        (f"api_key:\n- {v}\n", False), (f"api_key:\n- {v}\n", True),
+        ('{\n  "api_key":\n  [\n    "%s"\n  ]\n}\n' % v, False), ('{\n"api_key": [\n"%s"\n]\n}\n' % v, False),
+        ('{"auth": {"token": {\n  "inner": {\n    "deeper": "%s"\n  }\n}}}\n' % v, False),
+        ('"token": {\n"inner": [\n{"x": "%s"}\n]\n}\n' % v, False), (f"auth:\n  token:\n  - inner: {v}\n", False),
+        ('{"api_key":\n  "%s"}\n' % v, False), ('{"token": [\n  "%s"\n' % v, False),
+        ('# config: {"client_secret": {\n#   "x": "%s"\n# }}\n' % v, False),
+        ("wifi_ssid:\n- " + ssid + "\n", False), ("wifi_ssid:\n- " + ssid + "\n", True),
+        ('{"wifi_ssid":\n  ["%s"]}\n' % ssid, False), ('{"network": {"wifi_ssid": [\n  {"name": "%s"}\n]}}\n' % ssid, False),
+        ("radio:\n  ssid_by_band:\n    b24:\n    - " + ssid + "\n", False),
     ]
     good_docs = [
         (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
@@ -528,6 +659,12 @@ def selftest_scanner() -> int:
         ("ssid: <GUEST_SSID>\n", True), ("ssid: <GUEST_SSID>\n", False), ("wifi_ssid: example-guest\n", False),
         ('{"ssid": "placeholder-iot"}\n', True), ("ssid_iot: REDACTED\n", True), ('ssid: "${WIFI_SSID}"\n', False),
         ('{"ssid": ["<A>", "example-b"]}\n', False), ("ssid:\n", True),
+        # review r7 P2: the same multi-line shapes with placeholders only, and prose that merely ends with `token:`
+        ("api_key:\n- <A>\n- gsm://<GCP_PROJECT>/k\nnext: 1\n", False), ('{\n  "api_key":\n  [\n    "<API_KEY>"\n  ]\n}\n', False),
+        ('{"auth": {"token": {\n  "inner": "{{ secret.x }}"\n}}}\n', False), ('{"api_key":\n  "<API_KEY>"}\n', False),
+        ("wifi_ssid:\n- example-guest\n- <IOT_SSID>\n", False), ('{"wifi_ssid":\n  ["<SSID>", "REDACTED"]}\n', False),
+        ("- api_key:\n- other: 1\n", False), ("The token:\n- is stored in Secret Manager\n", False),
+        ("api_key:\n\nnext: 1\n", False), ("radio:\n  ssid_by_band:\n    b24:\n    - <SSID>\n", False),
     ]
     for i, (text, structured) in enumerate(bad_docs):
         if not scan_text(text, structured):

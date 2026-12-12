@@ -40,6 +40,12 @@ workflow:
         mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 60 34 251 1 2 3)
         sed -e "s/@@REAL_LOOKING_IP@@/$priv/" -e "s/@@REAL_LOOKING_PUBLIC_IP@@/$pub/" -e "s/@@REAL_LOOKING_MAC@@/$mac/" \
           "{{ workload.fx }}/invalid_real_network_data.yaml" > "{{ workload.out }}/real_network.yaml"
+        # real-looking SSIDs inside lists / maps (review r7 P2), assembled here so none is ever committed
+        sn="Ranch""Wifi"
+        sf="{{ workload.fx }}/ssid_collections.yaml"
+        for t in SSID_LIST_REAL SSID_MAP_REAL SSID_NESTED_REAL; do grep -q "<$t>" "$sf"; done
+        sed -e "s/\"<SSID_LIST_REAL>\"/$sn/" -e "s/\"<SSID_MAP_REAL>\"/${sn}Guest/" -e "s/\"<SSID_NESTED_REAL>\"/${sn}Iot/" \
+          "$sf" > "{{ workload.out }}/ssid_collections_real.yaml"
         # new-device grace period variants (owner decision 2026-12-11): rewrite the one policy line of the fixture
         g="{{ workload.fx }}/health_new_device.yaml"; gl='  new_device_grace_minutes: 1440'
         grep -qx "$gl" "$g"
@@ -282,6 +288,40 @@ workflow:
         cfg_msg=$(grep -q "propane_warn_ppm / propane_critical_ppm must be positive numbers" "$o/badcfg.log" && echo true || echo false)
         "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set kind=propane --set propane_critical_ppm=abc > "$o/badcfg2.log" 2>&1; rc_cfg2=$?
         printf '{"rc":%d,"got":%s,"dispatch":"%s","tool":%s,"ingest_default_apply":"%s","rc_cfg":%d,"cfg_msg":%s,"rc_cfg2":%d}\n' $rc "$got" "$dispatch" "${args:-{\}}" "$dflt" $rc_cfg $cfg_msg $rc_cfg2
+    next: { arcs: [ { step: nested4 } ] }
+
+  # Review round 7 P1 (Codex PR #23 round 4): the ROUTING of device_event_ingest with apply="true". The playbook is copied
+  # with only the tools of the three side-effect steps replaced (upsert_state / reject = postgres, dispatch_safety =
+  # playbook -> rhai markers); its `normalize` code and every `next` arc are the real ones. apply="true" uses the system
+  # clock, so the timestamps are: a past RFC 3339 time (valid), "bad" (invalid) and 2099 (future). executed_steps shows
+  # which steps ran and in which order: a valid alarm with a rejected timestamp must still reach dispatch_safety, and
+  # dispatch runs BEFORE any database step.
+  - step: nested4
+    tool:
+      kind: shell
+      command: |
+        o="{{ workload.out }}"; nb="${NOETL:-noetl}"
+        rt="$o/route"; mkdir -p "$rt"
+        yq '(.workflow[] | select(.step == "upsert_state" or .step == "reject" or .step == "dispatch_safety") | .tool) |= {"kind": "rhai", "code": "\"stub\""}' \
+          playbooks/ingest/device_event_ingest.yaml > "$rt/device_event_ingest.yaml"
+        stubbed=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres" or .tool.kind == "playbook") | .step]' "$rt/device_event_ingest.yaml")
+        run() {
+          name=$1; dev=$2; kind=$3; ts=$4; pl=$5
+          "$nb" run "$rt/device_event_ingest.yaml" --runtime local --set apply=true --set device_id="$dev" --set kind="$kind" \
+            --set ts="$ts" --set correlation_id="test-route-$name" --set payload="$pl" --json > "$o/route_$name.json" 2>/dev/null
+          rc=$?
+          steps=$(sed -n '/^{/,$p' "$o/route_$name.json" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
+          printf '"%s":{"rc":%d,"steps":%s}' "$name" $rc "$steps"
+        }
+        printf '{"stubbed":%s,' "$stubbed"
+        run pw_bad_ts propane_utility_01 propane bad '{"ppm":750}'; printf ','
+        run pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'; printf ','
+        run leak_bad_ts leak_kitchen_01 leak 2026-12-09T24:00:00Z '{"water_leak":true}'; printf ','
+        run leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
+        run mal_bad_ts propane_utility_01 propane bad '{"ppm":"1250"}'; printf ','
+        run hb_ok leak_kitchen_01 heartbeat 2026-01-01T00:00:00Z '{"status":"ok"}'; printf ','
+        run hb_future leak_kitchen_01 heartbeat 2099-01-01T00:00:00Z '{"status":"ok"}'
+        printf '}\n'
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -406,6 +446,23 @@ workflow:
   - step: v_install_date
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
             args: { inventory: "{{ workload.fx }}/invalid_install_date.yaml" } }
+    next: { arcs: [ { step: v_dev_trunk } ] }
+  # ---- review round 7 (Codex PR #23 round 4) P2: device-level trunks, SSID collections ----
+  - step: v_dev_trunk
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/invalid_device_trunk_vlans.yaml" } }
+    next: { arcs: [ { step: v_ssid_placeholders } ] }
+  - step: v_ssid_placeholders
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/ssid_collections.yaml" } }
+    next: { arcs: [ { step: v_ssid_git } ] }
+  - step: v_ssid_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_collections_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_ssid_edge } ] }
+  - step: v_ssid_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_collections_real.yaml", mode: edge } }
     next: { arcs: [ { step: h_online } ] }
 
   # ---------------- health (inventory: health_small.yaml, now = workload.now) ----------------
@@ -710,6 +767,61 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
             args: { device_id: propane_utility_01, kind: motion, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0112", now: "{{ workload.now }}",
                     payload: 'not json at all' } }
+    next: { arcs: [ { step: i_ts_bad_pw } ] }
+  # review round 7 P1 (Codex PR #23 round 4): a valid alarm whose ONLY problem is its timestamp is still dispatched
+  # (invalid ts "2026-12-09T24:00:00Z", future ts "2027-01-01T00:00:00Z" = far beyond 300 s after `now`)
+  - step: i_ts_bad_pw
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2026-12-09T24:00:00Z", correlation_id: "test-corr-0201", now: "{{ workload.now }}",
+                    payload: '{"ppm":750}' } }
+    next: { arcs: [ { step: i_ts_bad_pc } ] }
+  - step: i_ts_bad_pc
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "not-a-timestamp", correlation_id: "test-corr-0202", now: "{{ workload.now }}",
+                    payload: '{"ppm":1250,"alarm_ppm":99999}' } }
+    next: { arcs: [ { step: i_ts_bad_leak } ] }
+  - step: i_ts_bad_leak
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2026-02-30T04:10:00Z", correlation_id: "test-corr-0203", now: "{{ workload.now }}",
+                    payload: '{"water_leak":true}' } }
+    next: { arcs: [ { step: i_ts_fut_pw } ] }
+  - step: i_ts_fut_pw
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2027-01-01T00:00:00Z", correlation_id: "test-corr-0204", now: "{{ workload.now }}",
+                    payload: '{"ppm":750}' } }
+    next: { arcs: [ { step: i_ts_fut_pc } ] }
+  - step: i_ts_fut_pc
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2026-12-09T04:20:01Z", correlation_id: "test-corr-0205", now: "{{ workload.now }}",
+                    payload: '{"ppm":1250}' } }
+    next: { arcs: [ { step: i_ts_fut_leak } ] }
+  - step: i_ts_fut_leak
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2027-01-01T00:00:00Z", correlation_id: "test-corr-0206", now: "{{ workload.now }}",
+                    payload: '{"water_leak":true}' } }
+    next: { arcs: [ { step: i_ts_bad_malformed } ] }
+  - step: i_ts_bad_malformed
+    # BOTH a malformed payload AND a bad timestamp: still a malformed safety event (critical), never dispatched
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2027-01-01T00:00:00Z", correlation_id: "test-corr-0207", now: "{{ workload.now }}",
+                    payload: '{"ppm":"1250"}' } }
+    next: { arcs: [ { step: i_ts_bad_malformed_leak } ] }
+  - step: i_ts_bad_malformed_leak
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "bad", correlation_id: "test-corr-0208", now: "{{ workload.now }}",
+                    payload: '{"water_leak":"yes"}' } }
+    next: { arcs: [ { step: i_ts_bad_low } ] }
+  - step: i_ts_bad_low
+    # below warn_ppm + bad timestamp: not an alarm -> plain warning rejection, no dispatch
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "bad", correlation_id: "test-corr-0209", now: "{{ workload.now }}",
+                    payload: '{"ppm":120}' } }
+    next: { arcs: [ { step: i_ts_bad_id } ] }
+  - step: i_ts_bad_id
+    # a valid alarm from a malformed device id cannot be routed to a response: rejected critical, alert, no dispatch
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: "Leak Kitchen", kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0210", now: "{{ workload.now }}",
+                    payload: '{"water_leak":true}' } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -838,6 +950,21 @@ workflow:
         j_l_link_guest: "{{ l_link_guest.data }}"
         j_l_vlan_contra: "{{ l_vlan_contra.data }}"
         j_v_install_date: "{{ v_install_date.data }}"
+        j_nested4: "{{ nested4.data }}"
+        j_v_dev_trunk: "{{ v_dev_trunk.data }}"
+        j_v_ssid_placeholders: "{{ v_ssid_placeholders.data }}"
+        j_v_ssid_git: "{{ v_ssid_git.data }}"
+        j_v_ssid_edge: "{{ v_ssid_edge.data }}"
+        j_i_ts_bad_pw: "{{ i_ts_bad_pw.data }}"
+        j_i_ts_bad_pc: "{{ i_ts_bad_pc.data }}"
+        j_i_ts_bad_leak: "{{ i_ts_bad_leak.data }}"
+        j_i_ts_fut_pw: "{{ i_ts_fut_pw.data }}"
+        j_i_ts_fut_pc: "{{ i_ts_fut_pc.data }}"
+        j_i_ts_fut_leak: "{{ i_ts_fut_leak.data }}"
+        j_i_ts_bad_malformed: "{{ i_ts_bad_malformed.data }}"
+        j_i_ts_bad_malformed_leak: "{{ i_ts_bad_malformed_leak.data }}"
+        j_i_ts_bad_low: "{{ i_ts_bad_low.data }}"
+        j_i_ts_bad_id: "{{ i_ts_bad_id.data }}"
       code: |
         fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
         fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
@@ -1082,7 +1209,48 @@ workflow:
         c.push(tc_case("reject-vlan-contradicting-access-link-and-end-device-trunk", "TC-001-34 review r6 P2", rejected(r, ["devices 'leak_room1_02': vlan 'iot' contradicts its uplink network_links[1] access vlan 'guest'", "devices 'cam_room1_01': vlan 'cameras' contradicts its uplink network_links[2] access vlan 'guest'", "'cam_room1_01': cameras/audio capture devices are never allowed in a guest room", "network_links[3] 'motion_room1_01'->'ap-guest-wing': vlans (a trunk list) is only allowed on infrastructure links"]) && r.errors.len() == 4 && !has(r.errors, "network_links[0]") && fx["l_vlan_contra/inventory_load.sql"] == false && fx["l_vlan_contra/topology.json"] == false, to_json(r.errors)));
         let vi = p(j_v_install_date);
         let dneedle = "install_date must be a real calendar date";
-        c.push(tc_case("install-date-real-calendar-date", "TC-001-35 review r6 P3", vi.ok == false && vi.errors.len() == 3 && has(vi.errors, "'motion_a': " + dneedle) && has(vi.errors, "'motion_b': " + dneedle) && has(vi.errors, "'motion_c': " + dneedle) && !has(vi.errors, "'motion_d'") && !has(vi.errors, "'motion_e'"), to_json(vi.errors)));
+        c.push(tc_case("install-date-real-calendar-date", "TC-001-35 review r6 P3", vi.ok == false && vi.errors.len() == 4 && has(vi.errors, "'motion_a': " + dneedle) && has(vi.errors, "'motion_b': " + dneedle) && has(vi.errors, "'motion_c': " + dneedle) && !has(vi.errors, "'motion_d'") && !has(vi.errors, "'motion_e'"), to_json(vi.errors)));
+        // --- review round 7 (Codex PR #23 round 4) ---
+        c.push(tc_case("install-date-year-0001-to-9999", "TC-001-35 review r7 P3", has(vi.errors, "'motion_f': " + dneedle) && has(vi.errors, "year 0001-9999") && !has(vi.errors, "'motion_g'"), to_json(vi.errors)));
+        // P1: valid alarms with an invalid / future timestamp are dispatched; only the state update is rejected (critical)
+        let ts_ok_all = true; let ts_all = [];
+        for tri in [[j_i_ts_bad_pw, "warning", "not an RFC 3339 timestamp"], [j_i_ts_bad_pc, "critical", "not an RFC 3339 timestamp"], [j_i_ts_bad_leak, "critical", "not an RFC 3339 timestamp"],
+                    [j_i_ts_fut_pw, "warning", "more than 300 s in the future"], [j_i_ts_fut_pc, "critical", "more than 300 s in the future"], [j_i_ts_fut_leak, "critical", "more than 300 s in the future"]] {
+          let x = p(tri[0]);
+          let xs = if type_of(x.sql) == "map" { x.sql } else { #{ reject: "" } };
+          let rj = if type_of(xs.reject) == "string" { xs.reject } else { "" };
+          ts_all.push(#{ valid: x.valid, sev: x.severity, d: x.dispatch, ar: x.alarm_rejected, rs: x.reject_severity, r: x.reject_reasons });
+          if !(x.valid == false && x.dispatch == true && x.alarm == true && x.alarm_rejected == true && x.malformed_safety == false && x.severity == tri[1] && type_of(x.ts) == "()" && x.reject_severity == "critical" && x.reject_alert_kind == "safety_event_rejected" && x.reject_reasons.len() == 1 && has(x.reject_reasons, tri[2]) && rj.contains("'rejected', 'critical'") && rj.contains("'safety_event_rejected'") && rj.contains("safety response DISPATCHED anyway") && rj.contains("\"dispatched\":true") && !rj.contains("'malformed_safety_event'") && rj.contains("ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET")) { ts_ok_all = false; }
+        }
+        let tpc = p(j_i_ts_bad_pc);
+        c.push(tc_case("ingest-safety-alarm-dispatched-despite-bad-timestamp", "TC-001-38 review r7 P1", ts_ok_all && tpc.safety_payload == #{ ppm: 1250 } && tpc.thresholds.propane_critical_ppm == 1000.0, to_json(ts_all)));
+        let tm = p(j_i_ts_bad_malformed); let tml = p(j_i_ts_bad_malformed_leak); let tlow = p(j_i_ts_bad_low); let tid = p(j_i_ts_bad_id);
+        let tms = if type_of(tm.sql) == "map" { tm.sql.reject } else { "" };
+        let tmls = if type_of(tml.sql) == "map" { tml.sql.reject } else { "" };
+        let tlows = if type_of(tlow.sql) == "map" { tlow.sql.reject } else { "" };
+        let tids = if type_of(tid.sql) == "map" { tid.sql.reject } else { "" };
+        c.push(tc_case("ingest-bad-payload-and-bad-timestamp-rejected-critical-no-dispatch", "TC-001-38 review r7 P1", tm.valid == false && tm.malformed_safety == true && tm.dispatch == false && tm.alarm == false && tm.severity == "critical" && has(tm.reject_reasons, "ppm must be a finite number") && has(tm.reject_reasons, "more than 300 s in the future") && tms.contains("'rejected', 'critical'") && tms.contains("'malformed_safety_event'") && !tms.contains("'safety_event_rejected'") && tml.valid == false && tml.malformed_safety == true && tml.dispatch == false && has(tml.reject_reasons, "water_leak must be true or false") && has(tml.reject_reasons, "not an RFC 3339 timestamp") && tmls.contains("'malformed_safety_event'"), to_json([tm.reject_reasons, tm.dispatch, tml.reject_reasons, tml.dispatch])));
+        c.push(tc_case("ingest-bad-timestamp-non-alarm-or-bad-device-id", "TC-001-38 review r7 P1", tlow.valid == false && tlow.dispatch == false && tlow.alarm == false && tlow.severity == "info" && tlow.reject_severity == "warning" && tlows.contains("'rejected', 'warning'") && !tlows.contains("INSERT INTO iot.alert") && tid.valid == false && tid.alarm == true && tid.dispatch == false && tid.reject_severity == "critical" && tids.contains("'safety_event_rejected'") && tids.contains("NOT dispatched (device id invalid)") && !tids.contains("Leak Kitchen"), to_json([tlow.reject_severity, tlow.dispatch, tid.dispatch, tid.reject_severity])));
+        let n4 = p(j_nested4);
+        fn route_ok(x, want) { type_of(x) == "map" && x.rc == 0 && x.steps == want }
+        let stub_ok = type_of(n4.stubbed) == "array" && n4.stubbed.len() == 0;
+        let r_ok = stub_ok
+          && route_ok(n4.pw_bad_ts, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
+          && route_ok(n4.pc_future, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
+          && route_ok(n4.leak_bad_ts, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
+          && route_ok(n4.leak_ok, ["start", "clock", "normalize", "dispatch_safety", "upsert_state", "end"])
+          && route_ok(n4.mal_bad_ts, ["start", "clock", "normalize", "reject", "end"])
+          && route_ok(n4.hb_ok, ["start", "clock", "normalize", "upsert_state", "end"])
+          && route_ok(n4.hb_future, ["start", "clock", "normalize", "reject", "end"]);
+        c.push(tc_case("ingest-apply-routing-dispatch-first-then-state-or-reject", "TC-001-38 review r7 P1", r_ok, to_json(n4)));
+        // P2: device-level trunks only on infrastructure
+        let vdt = p(j_v_dev_trunk);
+        let tneedle = "trunk_vlans is only allowed on infrastructure devices";
+        c.push(tc_case("reject-device-trunk-vlans-on-end-devices", "TC-001-36 review r7 P2", vdt.ok == false && vdt.errors.len() == 2 && has(vdt.errors, "'leak_kitchen_01': " + tneedle) && has(vdt.errors, "'cam_porch_01': " + tneedle) && !has(vdt.errors, "'edge-box'") && !has(vdt.errors, "'core-switch'") && !has(vdt.errors, "'ap-main-house'") && !has(vdt.errors, "'motion_kitchen_01'") && p(j_l_minimal).ok == true && p(j_l_example).ok == true, to_json(vdt.errors)));
+        // P2: SSID-named keys checked through lists / maps (git mode), edge mode unchanged
+        let vsp = p(j_v_ssid_placeholders); let vsg = p(j_v_ssid_git); let vse = p(j_v_ssid_edge);
+        let sneedle = "must be a <PLACEHOLDER> SSID in git";
+        c.push(tc_case("reject-real-ssid-inside-collections-git-mode", "TC-001-37 review r7 P2", vsp.ok == true && vsg.ok == false && vsg.errors.len() == 3 && has(vsg.errors, "'ap-guest-wing': field 'wifi_ssid' " + sneedle) && has(vsg.errors, "'ap-guest-wing': field 'ssid_map' " + sneedle) && has(vsg.errors, "'ap-main-house': field 'radio.ssid_by_band' " + sneedle) && !to_json(vsg).contains("Ranch") && vse.ok == true, to_json(vsp.errors) + " " + to_json(vsg.errors) + " " + to_json(vse.errors)));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

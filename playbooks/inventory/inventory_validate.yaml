@@ -33,7 +33,11 @@
 #     any other device type / vendor / cloud combination is an error (review r5 P2)
 #   - health_policy: window fields positive finite numbers, low_battery_pct in (0, 100]; new_device_grace_minutes (owner decision 2026-12-11,
 #     tunable) a non-negative number, 0 disables the grace period
-#   - install_date: YYYY-MM-DD or a <PLACEHOLDER> (a real date also starts the new-device grace period)
+#   - install_date: YYYY-MM-DD (real calendar date, year 0001..9999) or a <PLACEHOLDER> (a real date also starts the
+#     new-device grace period)
+#   - device-level trunk_vlans: only on infrastructure (edge_box, router, switch, access_point), like trunk `vlans`
+#     on links; an end device with trunk_vlans is an error (review r7 P2)
+#   - SSID-named keys in git mode: every leaf (lists / maps included) must be a <PLACEHOLDER> (review r7 P2)
 # Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
 apiVersion: noetl.io/v2
 kind: Playbook
@@ -269,6 +273,16 @@ workflow:
           }
           p
         }
+        // true if any leaf below an SSID-named key is not a <PLACEHOLDER> string (null / empty collections are fine;
+        // numbers, booleans and real-looking strings are not)
+        fn ssid_leaves_bad(v) {
+          let t = type_of(v);
+          if t == "()" { return false; }
+          if t == "string" { return !is_angle(v); }
+          if t == "array" { for x in v { if ssid_leaves_bad(x) { return true; } } return false; }
+          if t == "map" { for k in v.keys() { if ssid_leaves_bad(v[k]) { return true; } } return false; }
+          true
+        }
         // recursive scan of keys and values; returns [ [location, message], ... ]
         fn scan(location, value, path, strict, skip) {
           let errs = [];
@@ -285,8 +299,11 @@ workflow:
                 errs.push([location, "field '" + sub + "' looks like a literal secret; store secrets in Google Secret Manager and reference them via credential_alias (gsm://<GCP_PROJECT>/...)"]);
                 continue;
               }
-              if strict && k.to_lower().contains("ssid") && type_of(v) == "string" && !is_angle(v) {
-                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git"]);
+              // SSID-named keys (review r7 P2): EVERY leaf below the key (strings in lists / maps, any depth) must be a
+              // <PLACEHOLDER> in git mode; a list or map holding a real-looking SSID is rejected like a plain string.
+              // Edge mode (real SSIDs on the edge box) is unchanged.
+              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v) {
+                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value, also inside lists / maps)"]);
                 continue;
               }
               errs += scan(location, v, sub, strict, []);
@@ -502,6 +519,12 @@ workflow:
               let bad = type_of(trunk) != "array";
               if !bad { for t in trunk { if !vlans.contains(t) { bad = true; } } }
               if bad { errs.push([l, "trunk_vlans must be a list of declared VLANs"]); }
+              // review r7 P2 (Codex PR #23 round 4): a device-level trunk is only allowed on network infrastructure (the
+              // same INFRA_TYPES as trunk `vlans` on links). An end device (sensor, camera, lock, HVAC, coordinator, IO
+              // module, ...) with trunk_vlans: [guest] would otherwise sit on the guest VLAN unnoticed.
+              else if type_of(trunk) == "array" && trunk.len() > 0 && !INFRA_TYPES.contains(d.device_type) {
+                errs.push([l, "trunk_vlans is only allowed on infrastructure devices (" + join(INFRA_TYPES, ", ") + "); an end device has exactly one vlan"]);
+              }
             }
             // network data
             let ip = d.ip;
@@ -548,9 +571,10 @@ workflow:
               // health_evaluate, whose RFC 3339 parser rejects impossible dates such as 2026-02-31 (grace silently lost)
               if okd {
                 let yr = parse_int(inst.sub_string(0, 4)); let mo = parse_int(inst.sub_string(5, 2)); let dy = parse_int(inst.sub_string(8, 2));
-                if mo < 1 || mo > 12 || dy < 1 || dy > mdays(yr, mo) { okd = false; }
+                // year 0001..9999 (review r7 P3): PostgreSQL `date` has no year 0000
+                if yr < 1 || mo < 1 || mo > 12 || dy < 1 || dy > mdays(yr, mo) { okd = false; }
               }
-              if !okd { errs.push([l, "install_date must be a real calendar date YYYY-MM-DD (month length and leap years checked) or a <PLACEHOLDER>"]); }
+              if !okd { errs.push([l, "install_date must be a real calendar date YYYY-MM-DD (year 0001-9999, month length and leap years checked) or a <PLACEHOLDER>"]); }
             }
             errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"]);
           }

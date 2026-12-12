@@ -79,7 +79,10 @@ Event subscriptions dispatch `playbooks/ingest/device_event_ingest_subscribe.yam
 `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) in the ingest playbook (the same values as
 `propane_leak_response.yaml`); an event's own `alarm_ppm` / threshold fields are ignored. A malformed propane / leak
 event (payload not an object, `ppm` missing / not a finite number, `water_leak` not a boolean) is rejected as
-**critical** and raises a `malformed_safety_event` alert — it is never downgraded to info. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+**critical** and raises a `malformed_safety_event` alert — it is never downgraded to info. A *valid* alarm (propane
+≥ 500 ppm or `water_leak: true`) whose timestamp is invalid or more than 300 s in the future is still dispatched to
+the safety response (clock skew never blocks a shutoff); only the device-state update is rejected, logged as critical
+with a `safety_event_rejected` alert. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
 per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
 `[A-Za-z0-9_./-]`.
 

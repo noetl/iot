@@ -32,6 +32,13 @@
 #     critical `malformed_safety_event` alert per device (details.count = how many were received). It is never
 #     downgraded to info and never silently dropped. It does not trigger a shutoff on its own (hardware / HA-local
 #     interlocks stay primary); the dedicated propane subscription is spec 005 (still open, tasks.md).
+#   - safety actuation is separate from event-time validation (review r7 P1 = Codex PR #23 round 4): a VALID alarm
+#     (propane ppm >= warn_ppm, or water_leak: true) from a well-formed device id is DISPATCHED (dispatch: true) even
+#     when its `ts` is not RFC 3339 or is > 300 s in the future. Only the iot.device state update is rejected (no bad
+#     last_seen_at / event time is stored): valid = false, alarm_rejected = true, and the rejection is logged as a
+#     critical `rejected` event plus one open critical `safety_event_rejected` alert per device and kind (counted,
+#     details.dispatched). With apply == "true" the response runs FIRST, before any database write. A payload that is
+#     malformed AND has a bad timestamp is still a malformed safety event (critical, no dispatch).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -194,9 +201,13 @@ workflow:
         }
         let malformed_safety = safety && malformed.len() > 0;
         if malformed_safety { severity = "critical"; }
-        // propane: the response playbook acts from warn_ppm (closes gas); leak: on water_leak == true
-        let dispatch = !malformed_safety && ((kind == "leak" && severity == "critical") || (kind == "propane" && (severity == "warning" || severity == "critical")));
+        // a VALID safety alarm payload: propane >= warn_ppm (the response closes gas from warn on), leak water_leak == true
+        let alarm = !malformed_safety && ((kind == "leak" && severity == "critical") || (kind == "propane" && (severity == "warning" || severity == "critical")));
         let id_ok = ok_id(workload.device_id);
+        // review r7 P1 (Codex PR #23 round 4): safety actuation is SEPARATE from state/event-time validation. A valid
+        // alarm from a well-formed device id is dispatched even when its timestamp is invalid or > 300 s in the future
+        // (clock skew / broken metadata must never prevent the shutoff); only the iot.device state update is rejected.
+        let dispatch = alarm && id_ok;
         let t_ms = ts_ms(workload.ts);
         let ts_ok = type_of(t_ms) != "()";
         let future = ts_ok && t_ms > now_ms + MAX_FUTURE_SKEW_MS;
@@ -220,34 +231,48 @@ workflow:
         let raw = workload.payload;
         let raw_s = if type_of(raw) == "string" { raw } else { to_json(raw) };
         if raw_s.len() > 4096 { raw_s = raw_s.sub_string(0, 4096); }
-        // rejected events: a malformed safety event is critical (event + one open alert per device, counted); any other
-        // rejection stays a warning event
-        let rej_sev = if malformed_safety { "critical" } else { "warning" };
-        let raw_lit = jlit(#{ raw: raw_s, kind: knd, reject_reasons: reasons, malformed_safety: malformed_safety });
+        // rejected events: a malformed safety event, or a valid safety ALARM whose state update was rejected (bad /
+        // future timestamp, bad device id), is critical (event + one open alert per device and kind, counted); any
+        // other rejection stays a warning event
+        let alarm_rejected = alarm && reasons.len() > 0;
+        let rej_sev = if malformed_safety || alarm_rejected { "critical" } else { "warning" };
+        let raw_lit = jlit(#{ raw: raw_s, kind: knd, reject_reasons: reasons, malformed_safety: malformed_safety, dispatched: dispatch });
         let rej = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
                   "VALUES (" + lit(dev) + ", 'rejected', " + lit(rej_sev) + ", " + lit(corr) + ", now(), " + raw_lit + ");\n";
+        let alert_kind = ""; let msg = "";
         if malformed_safety {
-          let msg = "malformed " + knd + " safety event from " + dev + " rejected: " + reasons[0];
+          alert_kind = "malformed_safety_event";
+          msg = "malformed " + knd + " safety event from " + dev + " rejected: " + reasons[0];
+        } else if alarm_rejected {
+          alert_kind = "safety_event_rejected";
+          msg = knd + " safety ALARM from " + dev + " (" + severity + "): state update rejected (" + reasons[0] + "); " +
+                (if dispatch { "safety response DISPATCHED anyway" } else { "safety response NOT dispatched (device id invalid)" });
+        }
+        if alert_kind != "" {
           rej += "INSERT INTO iot.alert AS a (device_id, kind, alert_key, severity, status, correlation_id, message, details)\n" +
-                 "VALUES (" + lit(dev) + ", 'malformed_safety_event', " + lit(knd) + ", 'critical', 'open', " + lit(corr) + ", " + lit(msg) + ", " +
-                 jlit(#{ count: 1, reject_reasons: reasons }) + ")\n" +
+                 "VALUES (" + lit(dev) + ", " + lit(alert_kind) + ", " + lit(knd) + ", 'critical', 'open', " + lit(corr) + ", " + lit(msg) + ", " +
+                 jlit(#{ count: 1, reject_reasons: reasons, dispatched: dispatch }) + ")\n" +
                  "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET\n" +
-                 "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reject_reasons', EXCLUDED.details->'reject_reasons'),\n" +
+                 "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reject_reasons', EXCLUDED.details->'reject_reasons', 'dispatched', EXCLUDED.details->'dispatched'),\n" +
                  "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
         }
         let safety_payload = if kind == "propane" && type_of(ppm) != "()" { #{ ppm: ppm } } else { payload };
         #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons,
            device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
-           severity: severity, malformed_safety: malformed_safety, dispatch: dispatch && reasons.len() == 0,
+           severity: severity, malformed_safety: malformed_safety, alarm: alarm, alarm_rejected: alarm_rejected,
+           dispatch: dispatch, reject_severity: rej_sev, reject_alert_kind: alert_kind,
            thresholds: #{ propane_warn_ppm: warn_ppm, propane_critical_ppm: crit_ppm },
            correlation_id: corr, payload: payload, safety_payload: safety_payload, state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
                    ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
                    reject: rej } }
     next:
+      # review r7 P1: a dispatchable safety alarm goes to the response FIRST (before any database write, valid or not);
+      # the state update (valid) or the critical rejection log + alert (invalid timestamp / device id) follows
       arcs:
-        - { step: upsert_state, when: "{{ workload.apply == 'true' and normalize.valid }}" }
-        - { step: reject, when: "{{ workload.apply == 'true' and not normalize.valid }}" }
+        - { step: dispatch_safety, when: "{{ workload.apply == 'true' and normalize.dispatch }}" }
+        - { step: upsert_state, when: "{{ workload.apply == 'true' and not normalize.dispatch and normalize.valid }}" }
+        - { step: reject, when: "{{ workload.apply == 'true' and not normalize.dispatch and not normalize.valid }}" }
         - { step: end, when: "{{ workload.apply != 'true' }}" }
 
   - step: upsert_state
@@ -266,13 +291,12 @@ workflow:
                last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text({{ normalize.sql.state_remove }})))
                               || {{ normalize.sql.state_patch }}
          WHERE device_id = {{ normalize.sql.device_id }};
-    next:
-      arcs:
-        - { step: dispatch_safety, when: "{{ normalize.dispatch }}" }
-        - { step: end, when: "{{ not normalize.dispatch }}" }
+    next: { arcs: [ { step: end } ] }
 
   - step: dispatch_safety
     # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
+    # Runs for every valid alarm payload from a well-formed device id, also when the event's timestamp was rejected
+    # (review r7 P1): event-time validation gates the iot.device state update, never the safety response.
     tool:
       kind: playbook
       path: "{{ 'iot/safety/water_leak_response' if normalize.kind == 'leak' else 'iot/safety/propane_leak_response' }}"
@@ -283,13 +307,17 @@ workflow:
         payload: "{{ normalize.safety_payload }}"
         warn_ppm: "{{ normalize.thresholds.propane_warn_ppm }}"
         critical_ppm: "{{ normalize.thresholds.propane_critical_ppm }}"
-    next: { arcs: [ { step: end } ] }
+    next:
+      arcs:
+        - { step: upsert_state, when: "{{ normalize.valid }}" }
+        - { step: reject, when: "{{ not normalize.valid }}" }
 
   - step: reject
     # invalid kind / device id / timestamp, ts too far in the future, or a malformed safety event: logged, NOT applied
     # to iot.device. normalize.sql.reject (built and escaped in rhai) inserts the `rejected` event (critical for a
-    # malformed safety event, else warning) and, for a malformed safety event, raises/refreshes the open critical
-    # `malformed_safety_event` alert (details.count incremented per event).
+    # malformed safety event or a rejected safety alarm, else warning) and raises/refreshes the open critical alert
+    # (details.count incremented per event): `malformed_safety_event` for a malformed payload, `safety_event_rejected`
+    # for a valid alarm whose timestamp / device id was rejected (details.dispatched says whether the response ran).
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"
