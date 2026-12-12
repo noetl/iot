@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
 """Lightweight repo checks (stdlib + PyYAML). Exit non-zero on any failure.
 
-- playbooks/**/*.yaml: apiVersion/kind/metadata.name, workflow with `start`, every `next` target exists,
-  known tool kinds, DRAFT header.
+- playbooks/**/*.yaml (+ tests/playbooks/**/*.yaml): apiVersion/kind/metadata.name, workflow with `start`, every
+  `next` target exists, known tool kinds, DRAFT header (playbooks/ only), `kind: playbook` relative paths exist.
 - subscriptions/**/*.yaml: apiVersion/kind/metadata.name, spec.stream/consumer, dispatch.playbook exists.
-- config/*.yaml: parses.
-- All text files: no secret-looking strings, real private IPs, real MACs, rtsp:// with credentials.
+- config/*.yaml: parses; config/devices.example.yaml static sanity only (sections present, unique device ids,
+  credentials are gsm:// references). Inventory VALIDATION lives in playbooks/inventory/inventory_validate.yaml
+  (run by tests/run_local.sh), not here.
+- Spec 001 is playbook-native: no Python package (`iot/`), no `tests/unit/`, no `kind: python` in
+  playbooks/inventory or playbooks/ingest, no .py files besides this checker and spec-kit tooling.
+- All text files: no non-placeholder value (any length) under a secret-named key (same vocabulary as `is_secret_key`
+  in playbooks/inventory/inventory_validate.yaml), no token shapes, real IPv4/IPv6 addresses, real MACs, rtsp:// with
+  credentials. YAML/JSON files are PARSED and every leaf under a secret-named
+  key is checked — block scalars (`|`, `>`), lists and nested mappings included (review r5 P2). A generic
+  `credential:` alias is allowed only where NoETL resolves it: `workflow[*].tool.auth.credential` in a Playbook, with a
+  plain alias id. Other text files are scanned line by line, with the same rule for block scalars / flow collections.
+  A collection embedded anywhere on a line (`{"api_key": ["..."]}` in markdown, comments, fixtures) is extracted
+  (balanced brackets, quotes respected) and parsed; every leaf must be a placeholder, and an unparseable or unclosed
+  embedded collection under a secret-named key fails closed (review r6 P2). Multi-line values are followed
+  statefully (review r7 P2): a whole-line `key:` with a sequence at the same indentation, an indented block, or a
+  flow collection opening on that / the next line and closing lines later, and keys inside a line (JSON) whose value
+  continues on following lines; the secret / SSID context is kept through nested lists and maps.
+- SSIDs (SC-004): any value under an SSID-named key (ssid, wifi_ssid, ssid_guest, wifiSsid, ...) must be a
+  placeholder: <...>, ${...}, {{ ... }}, example-/placeholder-/dummy- prefixed names or REDACTED (structural + line).
+  A built-in self-test pins the scanner on bad/good samples built at run time.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
 from __future__ import annotations
@@ -14,6 +32,7 @@ import ipaddress
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 try:
     import yaml
@@ -25,7 +44,9 @@ ROOT = Path(__file__).resolve().parent.parent
 errors: list[str] = []
 
 TOOL_KINDS = {"noop", "shell", "http", "postgres", "duckdb", "python", "playbook", "sink", "rhai", "agent", "mcp", "auth"}
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
+SPEC001_PLAYBOOK_DIRS = ("playbooks/inventory", "playbooks/ingest")  # local-runnable: no `kind: python`
+# .noetl/ is the git-ignored local output dir (generated SQL, topology, test fixtures with runtime-built values)
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".noetl"}
 TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".json", ".sql", ".py", ".sh", ".txt", ".toml", ".cfg", ".ini", ""}
 
 SPEC_SECTIONS = [
@@ -86,9 +107,10 @@ def next_targets(nxt) -> list[str]:
 
 
 def check_playbooks() -> int:
-    files = sorted((ROOT / "playbooks").glob("**/*.yaml"))
+    files = sorted((ROOT / "playbooks").glob("**/*.yaml")) + sorted((ROOT / "tests" / "playbooks").glob("**/*.yaml"))
     for path in files:
-        if "DRAFT" not in path.read_text(encoding="utf-8").splitlines()[0]:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("playbooks/") and "DRAFT" not in path.read_text(encoding="utf-8").splitlines()[0]:
             err(path, "first line must be the DRAFT header comment")
         doc = load_yaml(path)
         if doc is None or not check_header(path, doc, "noetl.io/v2", "Playbook"):
@@ -106,9 +128,17 @@ def check_playbooks() -> int:
             if not isinstance(step, dict) or not step.get("step"):
                 err(path, "every workflow item needs `step`")
                 continue
-            kind = (step.get("tool") or {}).get("kind")
+            tool = step.get("tool") or {}
+            kind = tool.get("kind")
             if kind not in TOOL_KINDS:
                 err(path, f"step {step['step']}: unknown tool kind {kind!r}")
+            if kind == "python" and rel.startswith(SPEC001_PLAYBOOK_DIRS):
+                err(path, f"step {step['step']}: `kind: python` is not allowed in spec 001 playbooks "
+                          "(must run with `noetl run --runtime local`; use kind: rhai)")
+            sub = tool.get("path")
+            if kind == "playbook" and isinstance(sub, str) and "{{" not in sub and sub.endswith(".yaml") \
+                    and not (path.parent / sub).resolve().is_file():
+                err(path, f"step {step['step']}: sub-playbook {sub!r} not found")
             for t in next_targets(step.get("next")):
                 if t not in names:
                     err(path, f"step {step['step']}: next target {t!r} does not exist")
@@ -132,16 +162,733 @@ def check_subscriptions() -> int:
 
 
 # --- secret / real-data scan -------------------------------------------------
-PLACEHOLDER = re.compile(r"^(<[^>]*>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
-SECRET_KV = re.compile(
-    r"""(?ix)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|bearer)\b["']?\s*[:=]\s*["']?([^\s"',}]+)""")
+PLACEHOLDER = re.compile(r"^(<[^<>]+>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
+# Secret-key vocabulary: the SAME rule as `is_secret_key` in playbooks/inventory/inventory_validate.yaml (keep the two
+# in sync; selftest_scanner() pins it). The key is snake-cased first (wifiPassword -> wifi_password, api-key -> api_key).
+SECRET_FRAGMENTS = (
+    "passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key", "accesskey",
+    "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code", "lockcode", "credential",
+    "otp_seed", "client_key", "bearer",
+    # Zigbee / Z-Wave / Thread / BLE key material
+    "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode", "link_key", "linkkey",
+)
+SECRET_PARTS = {"pw", "pin", "pincode", "passwd"}
+NOT_PASS = ("bypass", "compass")
+# `key: value` / `key = value` / `"key": "value"` pairs anywhere on a line (YAML block + flow, JSON, env/shell)
+KV = re.compile(r"""(?:^|[\s{,\[(`])["'`]?([A-Za-z][A-Za-z0-9_-]*)["'`]?\s*[:=](?![:=/])[ \t]*("[^"]*"|'[^']*'|[^\s,}\]#`]*)""")
+# values that are not secret material: empty, YAML null/bool, block scalar markers, nested flow collections
+NON_SECRET_VALUES = re.compile(r"^(|null|~|true|false|\||>|[\[{(].*)$", re.I)
+# `credential: ha_token` names an alias the runtime resolves: allowed ONLY at workflow[*].tool.auth.credential of a
+# Playbook (structural scan) and only as a plain lower-case alias id; anywhere else it is a secret-named key
+ALIAS_VALUE = re.compile(r"^[a-z][a-z0-9_]*$")
+# SSID values (SC-004): the generic placeholders plus example-/placeholder-/dummy- names and REDACTED
+SSID_PLACEHOLDER = re.compile(r"^(?:(?:example|placeholder|dummy)[-_][A-Za-z0-9_-]*|redacted)$", re.I)
+STRUCTURED_SUFFIXES = {".yaml", ".yml", ".json"}
+
+
+def snake(key: str) -> str:
+    out, prev = [], ""
+    for c in key:
+        if c.isupper() and (prev.islower() or prev.isdigit()):
+            out.append("_")
+        out.append(c)
+        prev = c
+    return "".join(out).lower().replace("-", "_")
+
+
+def is_secret_key(key: str) -> bool:
+    s = snake(key)
+    if s == "credential_alias":
+        return False
+    if any(f in s for f in SECRET_FRAGMENTS):
+        return True
+    # run-together `*pass` tokens (adminpass, wifipass, rootPass) but not bypass / compass; pw / pin / passwd parts
+    return any(p in SECRET_PARTS or (p.endswith("pass") and p not in NOT_PASS) for p in s.split("_"))
+
+
+def is_ssid_key(key: str) -> bool:
+    return "ssid" in snake(key)
+
+
+def ssid_message(key: str) -> str:
+    return f"SSID-like `{key}` with a real-looking value (use <SSID>, example-..., placeholder-... or REDACTED)"
+
+
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
-IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# dotted quads, parsed by hand (review r8 P2): an address may end a sentence (`10.1.2.3.`), but not continue a longer
+# dotted number (`1.2.3.4.5`)
+IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
+# `v1.0.0.1` / `V10.20.30.40`: a version token (a lone v/V right before the quad), not an address
+IPV4_VERSION_PREFIX = re.compile(r"(?:^|[^A-Za-z0-9_])[vV]$")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 RTSP_CRED = re.compile(r"rtsps?://[^/\s:@]+:[^/\s@]+@", re.I)
-DOC_NET = ipaddress.ip_network("192.0.2.0/24")
+DOC_PREFIXES = ((192, 0, 2), (198, 51, 100), (203, 0, 113))  # RFC 5737 documentation ranges, as octets
+DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
+# IPv6 candidates: hex groups with >= 2 colons, validated with ipaddress (MACs and clock times are not valid IPv6)
+IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z_:])")
+# Review r11 P2 (Codex PR #23 round 8): credentials in URL QUERY parameters / FRAGMENTS. Every `name=value` after the
+# first `?` or `#` on a line (separators ? # & ;, so form-encoded fields inside a fragment count too) is checked; the
+# SAME rule as query_secret_params in playbooks/inventory/inventory_validate.yaml (keep both in sync): a secret-named
+# parameter (is_secret_key vocabulary + QUERY_SECRET_NAMES + *_sig / *_signature; case-insensitive, '-' read as '_',
+# percent-decoded) whose value is not an approved placeholder is reported by NAME, never by value.
+QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%\[\]-]{1,64})=([^&#;?\s\"'`]*)")
+QUERY_SECRET_NAMES = frozenset({
+    "key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd",
+    "pwd", "credential", "credentials", "bearer", "secret", "password"})
+QUERY_PLACEHOLDER_PREFIXES = ("example-", "example_", "placeholder-", "placeholder_", "dummy-", "dummy_")
+FIELD_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def is_secret_param(name: str) -> bool:
+    n = snake(unquote(name)).replace("[]", "").replace(".", "_")
+    return bool(n) and (is_secret_key(n) or n in QUERY_SECRET_NAMES or n.endswith(("_sig", "_signature")))
+
+
+def is_query_placeholder(value: str) -> bool:
+    """Approved placeholder values: empty, <...>, ${...}, {{ ... }}, gsm://..., REDACTED, example- / placeholder- /
+    dummy- prefixes (percent-decoded first)."""
+    s = unquote(value).strip()
+    if not s or s.startswith(("${", "{{", "gsm://")) or (s.startswith("<") and s.find(">") > 1):
+        return True
+    low = s.lower()
+    return low == "redacted" or low.startswith(QUERY_PLACEHOLDER_PREFIXES)
+
+
+def query_secret_params(line: str) -> list[str]:
+    starts = [i for i in (line.find("?"), line.find("#")) if i >= 0]
+    if not starts:
+        return []
+    names: list[str] = []
+    for m in QUERY_PARAM.finditer(line, min(starts)):
+        name = unquote(m.group(1))
+        if is_secret_param(name) and not is_query_placeholder(m.group(2)):
+            label = name if FIELD_NAME.match(name) else "<param>"
+            if label not in names:
+                names.append(label)
+    return names
+
+
+def ipv4_problem(line: str, m) -> str | None:
+    """Review r8 P2 (Codex PR #23 round 5): EVERY valid dotted quad is a real-looking address except the explicit
+    allowlist — RFC 5737 documentation ranges, loopback 127.0.0.0/8 and the unspecified 0.0.0.0. Parsed by hand, so
+    CGNAT 100.64.0.0/10 (neither `is_private` nor `is_global` for ipaddress), multicast / reserved ranges and
+    leading-zero forms (`010.000.000.001`, which ipaddress refuses) are no longer skipped. A leading-zero octet is
+    rejected even inside the allowlist (ambiguous: some parsers read it as octal). Not addresses: an octet > 255
+    (`1.2.3.400`), five or more parts (`1.2.3.4.5`), a `v`/`V` version token (`v1.0.0.1`)."""
+    parts = m.group(1).split(".")
+    octs = [int(p) for p in parts]
+    if any(n > 255 for n in octs) or IPV4_VERSION_PREFIX.search(line[:m.start(1)]):
+        return None
+    if any(len(p) > 1 and p[0] == "0" for p in parts):
+        return "non-canonical IPv4 address with leading-zero octets (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)"
+    if tuple(octs[:3]) in DOC_PREFIXES or octs[0] == 127 or octs == [0, 0, 0, 0]:
+        return None
+    return f"real-looking IP {m.group(1)} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)"
+
+
+def kv_message(key: str) -> str:
+    return f"credential-like `{key}` with a non-placeholder value (use <PLACEHOLDER> or gsm://<GCP_PROJECT>/...)"
+
+
+def kv_matches(line: str):
+    """Every `key: value` pair, overlapping ones included: the search resumes at the START of each value, so the keys
+    inside an embedded collection (`example: {"token": ...}`) are matched too (review r6 P2)."""
+    pos = 0
+    while True:
+        m = KV.search(line, pos)
+        if not m:
+            return
+        yield m
+        pos = max(m.start(2), m.start() + 1)
+
+
+def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = False) -> list[str]:
+    """Problems on one text line. Messages name the key, never the value. `alias_ok`: alias ids the structural pass
+    saw at a validated NoETL auth location of the same file (only those may follow `credential:` on a line).
+    `multiline`: the caller follows collections that do not close on this line (block_problems /
+    continuation_problems); otherwise such a collection fails closed here, unless it is a whole-line `key: [`."""
+    out: list[str] = []
+    for m in kv_matches(line):
+        key, raw = m.group(1), m.group(2).strip()
+        secret, ssid = is_secret_key(key), is_ssid_key(key)
+        if not (secret or ssid):
+            continue
+        quoted = len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'"
+        val = raw[1:-1].strip() if quoted else raw
+        if not quoted and opens_flow(raw):
+            # an embedded flow collection (review r6 P2): extract it (balanced, quotes respected) and check every leaf
+            verdict = embedded_collection_ok(line, m.start(2), leaves_check(key, secret))
+            if verdict is None:
+                # unclosed on this line: followed across lines by block_problems / continuation_problems
+                bm = BLOCK_KEY.match(line)
+                if multiline or (bm and bm.group(3) == key):
+                    continue
+                out.append((kv_message(key) if secret else ssid_message(key)) + " (unparseable embedded collection)")
+            elif not verdict:
+                out.append((kv_message(key) if secret else ssid_message(key)) + " (embedded collection)")
+            continue
+        if not quoted and NON_SECRET_VALUES.match(val):
+            continue
+        if quoted and val == "":
+            continue
+        if secret:
+            if PLACEHOLDER.match(val) or (snake(key) == "credential" and val in alias_ok):
+                continue
+            # any non-placeholder value under a secret-named key, regardless of length (PIN 1234, short tokens)
+            out.append(kv_message(key))
+        elif not is_ssid_placeholder(val):
+            out.append(ssid_message(key))
+    if TOKEN_SHAPES.search(line):
+        out.append("string looks like a real credential/token")
+    if RTSP_CRED.search(line):
+        out.append("rtsp:// URL with embedded credentials")
+    for name in query_secret_params(line):
+        out.append(f"literal credential in URL query/fragment parameter `{name}` (use <PLACEHOLDER>, ${{VAR}} or a gsm:// alias)")
+    for m in IPV4.finditer(line):
+        problem = ipv4_problem(line, m)
+        if problem:
+            out.append(problem)
+    for m in IPV6.finditer(line):
+        try:
+            ip6 = ipaddress.IPv6Address(m.group(1))
+        except ValueError:
+            continue
+        if any(ip6 in net for net in DOC_NETS6) or ip6.is_loopback or ip6.is_unspecified:
+            continue
+        out.append("real-looking IPv6 address (use the 2001:db8::/32 documentation range)")
+    for m in MAC.finditer(line):
+        if not m.group(1).lower().replace("-", ":").startswith("aa:bb:cc"):
+            out.append(f"MAC {m.group(1)} must use aa:bb:cc:.. placeholder prefix")
+    return out
+
+
+# --- structural secret scan (review r5 P2) -----------------------------------------------------------------
+def is_placeholder_scalar(v) -> bool:
+    """A leaf under a secret-named key: null / bool / empty / <PLACEHOLDER> / {{ template }} / gsm:// / ${VAR}.
+    Numbers are NOT placeholders (PIN 1234); a multi-line block scalar is checked as one stripped string."""
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return False
+    s = str(v).strip()
+    return s == "" or bool(PLACEHOLDER.match(s))
+
+
+def is_ssid_placeholder(v) -> bool:
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return False
+    s = str(v).strip()
+    return s == "" or bool(PLACEHOLDER.match(s)) or bool(SSID_PLACEHOLDER.match(s))
+
+
+# Review r8 P2 (Codex PR #23 round 5): mapping KEYS under an SSID- or secret-named key are data too (`ssid_map:
+# {<real SSID>: ...}`, `api_keys: {<short key>: ...}`), at any depth. Review r9 P2 (Codex PR #23 round 6): the
+# exceptions are PATH-SPECIFIC, each valid only in its own declared field (keep in sync with `ssid_leaves_bad` in
+# playbooks/inventory/inventory_validate.yaml, which checks ssid_by_vlan keys against the inventory's DECLARED VLANs):
+#   - VLAN names (mgmt, iot, cameras, guest) only as the DIRECT keys of `ssid_by_vlan`;
+#   - radio band ids only as the DIRECT keys of `ssid_by_band`;
+#   - credential metadata names (`ref`, `value`, `type`, ...) only inside a REFERENCE OBJECT: a mapping made of those
+#     names alone, with placeholder values, whose `ref` / `value` is a reference (gsm://..., {{ template }}, ${VAR});
+#   - alias ids only as the keys of the declared credential-alias map `credentials:` whose value is a gsm:// reference
+#     or a reference object.
+# Every other key below an SSID- or secret-named key must itself be a placeholder (<...>, {{...}}, ${...}, example-,
+# placeholder-, dummy-, REDACTED).
+VLAN_KEYS = frozenset({"mgmt", "iot", "cameras", "guest"})
+BAND_KEYS = frozenset({"b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz"})
+SSID_FIELD_KEYS = {"ssid_by_vlan": VLAN_KEYS, "ssid_by_band": BAND_KEYS}
+SECRET_META_KEYS = frozenset({"value", "ref", "type", "kind", "alias", "source", "provider", "format", "name", "env",
+                              "path", "version"})
+REF_FIELDS = frozenset({"ref", "value"})
+REFERENCE = re.compile(r"^(\{\{.*\}\}|gsm://\S+|\$\{?[A-Z_][A-Z0-9_]*\}?)$")
+ALIAS_MAP_KEYS = frozenset({"credentials"})
+
+
+def is_reference_object(v) -> bool:
+    """A credential reference object: only metadata keys, placeholder values, and a `ref` / `value` that IS a
+    reference (gsm://..., {{ template }}, ${VAR}) — not merely a <PLACEHOLDER>."""
+    if not isinstance(v, dict) or not v:
+        return False
+    if not all(isinstance(k, str) and snake(k) in SECRET_META_KEYS and is_placeholder_scalar(x) for k, x in v.items()):
+        return False
+    return any(snake(k) in REF_FIELDS and isinstance(x, str) and bool(REFERENCE.match(x.strip())) for k, x in v.items())
+
+
+def ssid_leaves_ok(v, field=None) -> bool:
+    """Every key and leaf below the SSID-named key `field` is a placeholder; the direct keys of ssid_by_vlan /
+    ssid_by_band may also be VLAN names / band ids (and only those)."""
+    allowed = SSID_FIELD_KEYS.get(snake(field), frozenset()) if isinstance(field, str) else frozenset()
+    if isinstance(v, dict):
+        return all((is_ssid_placeholder(k) or (isinstance(k, str) and snake(k) in allowed)) and ssid_leaves_ok(x)
+                   for k, x in v.items())
+    if isinstance(v, list):
+        return all(ssid_leaves_ok(x) for x in v)
+    return is_ssid_placeholder(v)
+
+
+def balanced_collection(line: str, start: int):
+    """The flow collection starting at line[start] ('[' or '{'), up to its matching close bracket, quotes respected;
+    None when it is not closed on this line."""
+    depth, quote, i = 0, "", start
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return line[start:i + 1]
+        i += 1
+    return None
+
+
+def embedded_collection_ok(line: str, start: int, leaves_ok):
+    """True / False for a parsed embedded collection, None when it is unclosed on the line. Unparseable => False
+    (fail closed)."""
+    sub = balanced_collection(line, start)
+    if sub is None:
+        return None
+    try:
+        val = yaml.safe_load(sub)
+    except yaml.YAMLError:
+        return False
+    return leaves_ok(val)
+
+
+def secret_leaves_ok(v, parent=None) -> bool:
+    """Every key and leaf below the secret-named key `parent` is a placeholder; reference objects and the declared
+    credential-alias map are the only places where non-placeholder keys are allowed (see is_reference_object)."""
+    if isinstance(v, dict):
+        if is_reference_object(v):
+            return True
+        alias_map = isinstance(parent, str) and snake(parent) in ALIAS_MAP_KEYS
+        for k, x in v.items():
+            if alias_map and isinstance(k, str) and ALIAS_VALUE.match(k) and (
+                    (isinstance(x, str) and x.startswith("gsm://")) or is_reference_object(x)):
+                continue
+            if not is_placeholder_scalar(k) or not secret_leaves_ok(x):
+                return False
+        return True
+    if isinstance(v, list):
+        return all(secret_leaves_ok(x) for x in v)
+    return is_placeholder_scalar(v)
+
+
+def leaves_check(key: str, secret: bool):
+    """The key/leaf check for the value of `key` (secret wins over SSID, as everywhere in this scanner)."""
+    return (lambda val: secret_leaves_ok(val, key)) if secret else (lambda val: ssid_leaves_ok(val, key))
+
+
+def is_auth_alias_location(doc, path: tuple) -> bool:
+    """`credential` is resolved as an alias by NoETL only at workflow[i].tool.auth.credential of a Playbook."""
+    return (isinstance(doc, dict) and doc.get("kind") == "Playbook" and len(path) == 5 and path[0] == "workflow"
+            and isinstance(path[1], int) and path[2:] == ("tool", "auth", "credential"))
+
+
+def dotted(path: tuple) -> str:
+    return "".join(f"[{p}]" if isinstance(p, int) else (f".{p}" if i else str(p)) for i, p in enumerate(path))
+
+
+def structural_problems(doc) -> tuple[list[str], set[str]]:
+    """Every value under a secret-named key (any depth; block scalars and collections included) must consist of
+    placeholders only. Returns (problems naming the key path, alias ids seen at validated auth locations)."""
+    problems: list[str] = []
+    aliases: set[str] = set()
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kp = path + (k,)
+                if isinstance(k, str) and is_ssid_key(k) and not is_secret_key(k):
+                    if not ssid_leaves_ok(v, k):
+                        problems.append(ssid_message(dotted(kp)) + " (structural)")
+                    continue
+                if isinstance(k, str) and is_secret_key(k):
+                    if snake(k) == "credential" and is_auth_alias_location(doc, kp) and isinstance(v, str) \
+                            and ALIAS_VALUE.match(v):
+                        aliases.add(v)
+                        continue
+                    if not secret_leaves_ok(v, k):
+                        problems.append(kv_message(dotted(kp)) + " (structural)")
+                    continue
+                walk(v, kp)
+        elif isinstance(node, list):
+            for i, x in enumerate(node):
+                walk(x, path + (i,))
+
+    walk(doc, ())
+    return problems, aliases
+
+
+# line mode (non-YAML text): a secret-named key whose value is a block scalar, a block collection or a flow collection
+BLOCK_KEY = re.compile(r"""^(\s*)(-\s+)?["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*:(?:\s+(.*?))?\s*$""")
+BLOCK_START = re.compile(r"^([|>][+-]?[0-9]?\s*(#.*)?|[\[{].*|#.*)?$")
+# a multi-line value is followed for at most this many lines; an unclosed collection beyond it fails closed
+MAX_CONTINUATION_LINES = 400
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def opens_flow(s: str) -> bool:
+    """`s` (left-stripped) starts a flow collection ('[' / '{'), not a `{{ template }}`."""
+    return s[:1] != "" and s[:1] in "[{" and not s.startswith("{{")
+
+
+def next_nonblank(lines: list[str], i: int):
+    for j in range(i + 1, min(len(lines), i + 1 + MAX_CONTINUATION_LINES)):
+        if lines[j].strip():
+            return j
+    return None
+
+
+def multiline_flow(lines: list[str], i: int, col: int):
+    """The flow collection starting at lines[i][col], possibly spanning lines (balanced brackets, quotes respected).
+    (True, value) when it parses, (False, None) when unclosed or unparseable (callers fail closed)."""
+    text = "\n".join([lines[i][col:]] + lines[i + 1:i + 1 + MAX_CONTINUATION_LINES])
+    sub = balanced_collection(text, 0)
+    if sub is None:
+        return False, None
+    for cand in (sub, " ".join(x.strip() for x in sub.splitlines())):
+        try:
+            return True, yaml.safe_load(cand)
+        except yaml.YAMLError:
+            continue
+    return False, None
+
+
+def flow_verdict(lines: list[str], i: int, col: int, key: str, msg, leaves_ok) -> list[str]:
+    ok, val = multiline_flow(lines, i, col)
+    if not ok:
+        return [msg(key) + " (unclosed or unparseable multi-line collection)"]
+    return [] if leaves_ok(val) else [msg(key) + " (multi-line collection value)"]
+
+
+QUOTED_HEAD = re.compile(r"""^("(?:[^"\\]|\\.)*"|'[^']*')""")
+
+
+def next_line_value(lines: list[str], i: int, key: str, msg, leaves_ok) -> list[str]:
+    """The value of a key that ends line i: a flow collection or a quoted scalar starting the next non-blank line."""
+    j = next_nonblank(lines, i)
+    if j is None:
+        return []
+    nxt = lines[j].lstrip()
+    if opens_flow(nxt):
+        return flow_verdict(lines, j, indent_of(lines[j]), key, msg, leaves_ok)
+    if nxt[:1] not in "\"'":
+        return []
+    q = QUOTED_HEAD.match(nxt)
+    if not q:
+        return [msg(key) + " (unclosed quoted value on the next line)"]
+    try:
+        val = yaml.safe_load(q.group(1))
+    except yaml.YAMLError:
+        return [msg(key) + " (unparseable quoted value on the next line)"]
+    return [] if leaves_ok(val) else [msg(key) + " (value on the next line)"]
+
+
+def block_problems(lines: list[str], i: int) -> list[str]:
+    """Whole-line `key:` (YAML-ish) with a secret/SSID-named key: the value is followed statefully across lines —
+    a block scalar, an indented block, a sequence at the SAME indentation as the key (`api_key:\\n- x`, valid YAML),
+    or a flow collection that opens on this or the next line and closes lines later (review r7 P2)."""
+    m = BLOCK_KEY.match(lines[i])
+    if not m or not (is_secret_key(m.group(3)) or is_ssid_key(m.group(3))):
+        return []
+    key = m.group(3)
+    secret = is_secret_key(key)
+    msg = kv_message if secret else ssid_message
+    leaves_ok = leaves_check(key, secret)
+    rest = m.group(4) or ""
+    if not BLOCK_START.match(rest):
+        return []  # a plain scalar: scan_line's KV rule handles it
+    if opens_flow(rest):
+        return flow_verdict(lines, i, lines[i].rindex(rest), key, msg, leaves_ok)
+    base = len(m.group(1))
+    item = bool(m.group(2))  # `- key:` — a same-indent `- ` line is the NEXT item of the outer list, not our value
+    block: list[str] = []
+    same_seq = False
+    for nxt in lines[i + 1:i + 1 + MAX_CONTINUATION_LINES]:
+        if nxt.strip():
+            ind = indent_of(nxt)
+            if ind < base or (ind == base and (item or not re.match(r"-(\s|$)", nxt.lstrip()))):
+                break
+            if ind == base:
+                same_seq = True
+        block.append(nxt[base:] if len(nxt) > base else "")
+    while block and not block[-1].strip():
+        block.pop()
+    if not block and not rest.strip().startswith(("|", ">")):
+        # `"api_key":` then the collection / quoted scalar on the next line at any indentation (JSON-ish)
+        return next_line_value(lines, i, key, msg, leaves_ok)
+    head = (" " * len(m.group(2) or "")) + key + ": " + rest
+    try:
+        doc = yaml.safe_load("\n".join([head] + block))
+    except yaml.YAMLError:
+        return [msg(key) + " (unparseable block value)"]
+    val = doc.get(key) if isinstance(doc, dict) else None
+    if same_seq and not isinstance(val, list):
+        return [msg(key) + " (unparseable block value)"]
+    return [] if leaves_ok(val) else [msg(key) + " (block/collection value)"]
+
+
+
+
+def continuation_problems(lines: list[str], i: int) -> list[str]:
+    """Secret/SSID-named keys INSIDE a line (JSON / flow text, `{"auth": {"token":` ...) whose value does not end on
+    this line: an unclosed collection is followed to its closing bracket; an empty value takes the collection or the
+    quoted scalar that starts the next non-blank line. Context is kept through nested lists / maps (review r7 P2)."""
+    out: list[str] = []
+    line = lines[i]
+    bm = BLOCK_KEY.match(line)
+    whole = bm.group(3) if bm else None
+    for m in kv_matches(line):
+        key = m.group(1)
+        if key == whole and m.start(1) <= len(bm.group(1)) + len(bm.group(2) or "") + 1:
+            continue  # the whole-line key: block_problems
+        secret, ssid = is_secret_key(key), is_ssid_key(key)
+        if not (secret or ssid):
+            continue
+        msg = kv_message if secret else ssid_message
+        leaves_ok = leaves_check(key, secret)
+        rest = line[m.start(2):].strip()
+        if opens_flow(rest):
+            if balanced_collection(line, m.start(2)) is None:
+                out += flow_verdict(lines, i, m.start(2), key, msg, leaves_ok)
+            continue
+        if rest and not rest.startswith("#"):
+            continue  # a value on this line: scan_line
+        out += next_line_value(lines, i, key, msg, leaves_ok)
+    return out
+
+
+def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
+    """(line, problem) for one file; line 0 = structural finding. YAML/JSON files are parsed (structural rule) and also
+    scanned line by line (comments, embedded scripts, token shapes, IPs, MACs); other text is scanned line by line,
+    including block / collection values under secret-named keys."""
+    out: list[tuple[int, str]] = []
+    lines = text.splitlines()
+    aliases: frozenset = frozenset()
+    if structured:
+        try:
+            docs = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            structured = False
+        else:
+            seen: set[str] = set()
+            for doc in docs:
+                probs, al = structural_problems(doc)
+                out += [(0, p) for p in probs]
+                seen |= al
+            aliases = frozenset(seen)
+    for i, line in enumerate(lines):
+        for problem in scan_line(line, aliases, multiline=not structured):
+            out.append((i + 1, problem))
+        if not structured:
+            # stateful multi-line values (review r7 P2): block / same-indent sequences / flow collections spanning
+            # lines, both for whole-line `key:` (YAML-ish) and keys inside a line (JSON / flow text)
+            for problem in block_problems(lines, i) + continuation_problems(lines, i):
+                out.append((i + 1, problem))
+    return out
+
+
+def selftest_scanner() -> int:
+    """The scanner must flag the `bad` samples and pass the `good` ones. Bad samples are assembled at run time from
+    harmless parts, so no secret- or address-shaped literal is committed (this file is also excluded from the scan)."""
+    v = "-".join(["not", "a", "real", "value"])
+
+    def q(*parts) -> str:
+        return ".".join(str(x) for x in parts)
+
+    bad = [
+        f"wifi_psk: {v}", f"psk: {v}", f"doorPin: {12 * 100 + 34}", f"pin: '{40 + 2}'", f"lock_code: {v}",
+        f"wifi_key: {v}", f"apiToken: ab{1}", f"token: {'x' + 'y9'}", f'"client_secret": "{v}"', f"adminpass: {v}",
+        f"network_key: {v}", f"rootPass={v}", f"  - {{ device_id: d1, wpa_passphrase: {v} }}", f"credential: {v}",
+        f"api-key: {v}", "host: " + ":".join(["fe80", "", "1"]), "ip: " + ":".join(["2600", "1f18", "", "7"]),
+        "credential: " + "ha_" + "token",
+        # review r8 P2 (Codex PR #23 round 5): CGNAT 100.64.0.0/10 (both ends + inside), its neighbours, leading-zero
+        # (non-canonical) dotted quads, also of a documentation address, and an address ending a sentence
+        "ip: " + q(100, 64, 0, 0), "ip: " + q(100, 127, 255, 255), "host " + q(100, 100, 12, 34), "ip: " + q(100, 63, 255, 255),
+        "ip: " + q(100, 128, 0, 0), "ip: " + q("010", "000", "000", "001"), "ip: " + q("192", "000", "002", "010"),
+        "see " + q(100, 64, 12, 34) + ".", "gw=" + q(100, "064", 1, 1), "x " + q(224, 0, 0, 1),
+        # review r8 P2: mapping KEYS under secret-named keys are data (flow collection on one line)
+        "api_keys: {actualshortkey: <VALUE>}", '{"token": {"' + "actual" + 'shortkey": "<VALUE>"}}', "pin_codes: {1234: <VALUE>}",
+        "ssid_map: {" + "Ranch" + 'Wifi: "<IOT_SSID>"}',
+        # review r9 P2 (Codex PR #23 round 6): the exceptions are path-specific — exact probes, then neighbours
+        'ssid_map: {guest: "<IOT_SSID>"}', "api_keys: {name: <VALUE>}", "ssid_by_vlan: {staff: <SSID>}",
+        "ssid_by_vlan: {b5: <SSID>}", "ssid_by_band: {guest: <SSID>}", "ssid_by_band: {b5: {primary: <SSID>}}",
+        "ssid_map: {primary: <SSID>}", "wifi_ssid: [{name: <SSID>}]", "token: {type: <TOKEN_TYPE>}",
+        "api_keys: {value: <VALUE>}", "token: {ref: <NOT_A_REFERENCE>}", "secrets: {name: '{{ secret.x }}'}",
+        "credentials: {lock_api: {name: <VALUE>}}", "ssid_by_vlan: {guest: {name: <SSID>}}",
+    ]
+    # review r11 P2 (Codex PR #23 round 8): literal credentials in URL query parameters / fragments — the exact Codex
+    # probe, multi-parameter, fragment, form-encoded fields in a fragment, case / '-' normalisation, percent-encoded
+    # names, ';' separators, and every supported secret parameter name
+    lit = "short" + "secret"
+    host = "http://" + q(192, 0, 2, 36)
+    bad += [
+        f"stream_url: {host}/live?token={lit}", f"url: {host}/snap?channel=1&api_key={lit}&size=hd",
+        f"url: https://<NVR_HOST>/view#access_token={lit}&expires_in=3600", f"url: {host}/cgi#/callback?state=1&id_token={lit}",
+        f"url: {host}/s?Client-Secret={lit}", f"url: {host}/s?X-Amz-Signature={lit}", f"see {host}/x?%74oken={lit} for more",
+        f'"{host}/x?a=1;sid={lit}"', f"u: /api/v1?page=2&key={lit}",
+    ]
+    bad += [f"u: {host}/x?{n}={lit}" for n in (
+        "token", "Token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "api-key", "key", "secret",
+        "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "sig", "signature", "session",
+        "sessionid", "session_id", "sid", "credential", "credentials", "bearer", "pin", "x_amz_sig")]
+    # review r11 P3: raw IPv6 (the runtime validator now mirrors this rule in git mode)
+    bad += ["notes: " + ":".join(["fd00", "", "1"]), "ip6: " + ":".join(["2001", "4860", "", "1"]),
+            "m: " + ":".join(["", "", "ffff", q(198, 51, 100, 7)]), "u: http://[" + ":".join(["fd00", "", "1"]) + "]:80/live",
+            "z: " + ":".join(["fe80", "", "1"]) + "%eth0", "f: " + ":".join(["2001", "4860", "4860", "0", "0", "0", "0", "8888"])]
+    good = [
+        "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
+        'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
+        "spin_rate: 3", 'ip: "2001:db8::10"', "time: 04:15:00", 'mac: "aa:bb:cc:00:01:01"', "pin:",
+        'doorPin: "<DUMMY_VALUE_5>"', "std::fs", "'[\"cloud_reachable\"]'::jsonb", "passive: true", "x = ::1",
+        # review r8 P2: non-IP dotted numbers stay allowed (versions, dates, identifiers, out-of-range / 5-part numbers),
+        # and the explicit allowlist (RFC 5737 documentation, loopback, unspecified, 10.0.X.Y)
+        "version: 1.2.3", "firmware: v1.0.0.1", "release V10.20.30.40", "date: 2026.12.11", "oid 1.2.3.4.5",
+        "build 1.2.3.400", "x 999.1.1.1", "ip: 192.0.2.10", "ip: 198.51.100.7", "ip: 203.0.113.250", "lo 127.0.0.1",
+        "any 0.0.0.0", "ip: 10.0.X.Y", "section 4.1.2.", "id: sensor_v2.3.4",
+        # review r8 P2: placeholder / metadata / declared-alias keys under secret / SSID keys
+        'ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}', '{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}',
+        "ssid_by_vlan: {guest: <GUEST_SSID>, iot: <IOT_SSID>}", "ssid_by_band: {b24: <SSID>, b5: [<SSID>]}",
+        'api_keys: {"<KEY_NAME>": "<VALUE>"}', "credentials: {mrcool_api: 'gsm://<GCP_PROJECT>/x'}",
+        "token: {value: '{{ secret.x }}'}",
+        # review r9 P2 (Codex PR #23 round 6): metadata keys only in their own field — VLAN names directly under
+        # ssid_by_vlan, band ids directly under ssid_by_band, credential metadata only inside a reference object
+        "ssidByVlan: {mgmt: <SSID>, cameras: example-cam}", "ssid_by_band: {6ghz: REDACTED, 2_4ghz: '${SSID_IOT}'}",
+        "token: {ref: 'gsm://<GCP_PROJECT>/t', type: <TOKEN_TYPE>}", "api_keys: {'<KEY_NAME>': {ref: 'gsm://<GCP_PROJECT>/k'}}",
+        "credentials: {lock_api: {ref: 'gsm://<GCP_PROJECT>/lock', version: <VERSION>}}",
+        # review r11 P2: placeholder / template / REDACTED / example- values and non-secret parameters stay allowed
+        "u: http://192.0.2.36/live?token=<CAMERA_TOKEN>", "u: http://192.0.2.36/s?api_key={{ secret.cam }}&x=1",
+        "u: http://192.0.2.36/s?key=${CAM_KEY}", "u: http://192.0.2.36/s?password=REDACTED&sid=example-session",
+        "u: http://192.0.2.36/s?page=2&sort=asc", "u: http://192.0.2.36/s?token=", "u: http://192.0.2.36/s?token=%3CTOKEN%3E",
+        "u: http://192.0.2.36/s#section-2", "u: http://192.0.2.36/s?monkey=1&spin=3&channel=1",
+        "u: https://<NVR_HOST>/v#access_token=dummy-token", "a && token=x is not a URL query",
+        # review r11 P3: documentation range (also bracketed in a URL), loopback, MACs, times, ratios, C++ scopes
+        "notes: 2001:db8::1", "u: http://[2001:db8::10]:8080/x", "mac: aa:bb:cc:00:00:01", "at 12:30:45", "ratio 16:9",
+        "lo ::1", "see std::fs", "tag: 2001:db8:0:0:0:0:0:1",
+    ]
+    for i, line in enumerate(bad):
+        if not scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: scanner missed bad sample #{i}")
+    for line in good:
+        if scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
+    # review r5 P2: structural (YAML/JSON, True) and line-mode (False) block / collection / alias-location samples
+    alias = "ha_" + "token"
+    ssid = "Ranch" + "Wifi"
+    pb = "kind: Playbook\nworkflow:\n  - step: s\n    tool: {kind: http, auth: {type: bearer, credential: %s}}\n"
+    bad_docs = [
+        (f"api_key: |\n  {v}\n", True), (f"password: >-\n  {v}\n", True), (f"api_key:\n  - {v}\n", True),
+        (f"token:\n  inner:\n    deeper: {v}\n", True), (f"settings: {{credential: {alias}}}\n", True),
+        (pb % v, True), (f"workload:\n  credential: {alias}\n", True), (f"apiKey: [{v}]\n", True),
+        ('{"auth": {"client_secret": ["%s"]}}' % v, True), (f"pin: {40 + 2}\n", True),
+        (f"secret_block: |\n  {v}\n", False), (f"api_key:\n  - {v}\n", False), (f"token: [<A>, {v}]\n", False),
+        (f"  - lock_code: >\n      {v}\n", False), (f"psk: {{inner: {v}}}\n", False),
+        # review r6 P2: collections embedded in non-YAML text (JSON in markdown, comments, fixtures) — exact probes
+        ('{"api_key": ["not-a-placeholder"]}\n', False), ('{"token": {"inner": "not-a-placeholder"}}\n', False),
+        ('See `{"api_key": ["not-a-placeholder"]}` in the log.\n', False),
+        ('# example: {"token": {"inner": "not-a-placeholder"}}\n', False),
+        ('    payload = {"client_secret": [1, {"x": "%s"}]}\n' % v, False), ('{"api_key": "[%s]"}\n' % v, False),
+        ('{"token": {"inner": "not-a-placeholder"\n', False), ('{"token": [unclosed: "x"}\n', False),
+        ('{"api_key": ["not-a-placeholder"]}\n', True),
+        # SC-004 SSIDs: structured and text
+        ("ssid: Ranch" + "Wifi\n", True), ("ssid: Ranch" + "Wifi\n", False), ('{"wifi_ssid": "Ranch' + 'Wifi"}\n', True),
+        ('Join `wifiSsid = Ranch' + 'Guest` first.\n', False), ("network:\n  ssid_guest: Ranch" + "Guest\n", True),
+        ('{"ssid": ["<SSID>", "Ranch' + 'Wifi"]}\n', False), ("ssid: 12345\n", True),
+        # review r7 P2 (Codex PR #23 round 4): multi-line JSON / YAML-like values, continuation at the SAME indentation,
+        # secret / SSID context kept through nested lists and maps — exact probes, built at run time
+        (f"api_key:\n- {v}\n", False), (f"api_key:\n- {v}\n", True),
+        ('{\n  "api_key":\n  [\n    "%s"\n  ]\n}\n' % v, False), ('{\n"api_key": [\n"%s"\n]\n}\n' % v, False),
+        ('{"auth": {"token": {\n  "inner": {\n    "deeper": "%s"\n  }\n}}}\n' % v, False),
+        ('"token": {\n"inner": [\n{"x": "%s"}\n]\n}\n' % v, False), (f"auth:\n  token:\n  - inner: {v}\n", False),
+        ('{"api_key":\n  "%s"}\n' % v, False), ('{"token": [\n  "%s"\n' % v, False),
+        ('# config: {"client_secret": {\n#   "x": "%s"\n# }}\n' % v, False),
+        ("wifi_ssid:\n- " + ssid + "\n", False), ("wifi_ssid:\n- " + ssid + "\n", True),
+        ('{"wifi_ssid":\n  ["%s"]}\n' % ssid, False), ('{"network": {"wifi_ssid": [\n  {"name": "%s"}\n]}}\n' % ssid, False),
+        ("radio:\n  ssid_by_band:\n    b24:\n    - " + ssid + "\n", False),
+        # review r8 P2 (Codex PR #23 round 5): mapping KEYS under SSID / secret contexts are data — exact probes
+        ("ssid_map: {%s: \"<IOT_SSID>\"}\n" % ssid, True), ("ssid_map: {%s: \"<IOT_SSID>\"}\n" % ssid, False),
+        ('{"ssid_map": {"%s": "<IOT_SSID>"}}\n' % ssid, True), ('{"ssid_map": {"%s": "<IOT_SSID>"}}\n' % ssid, False),
+        ("ssid_map:\n  %s: <IOT_SSID>\n" % ssid, True), ("ssid_map:\n  %s: <IOT_SSID>\n" % ssid, False),
+        ("radio:\n  ssid_by_band:\n    b5:\n      %s: <SSID>\n" % ssid, True),
+        ("radio:\n  ssid_by_band:\n    b5:\n      %s: <SSID>\n" % ssid, False),
+        ("wifi_ssid:\n- {%s: <SSID>}\n" % ssid, False), ('{"ssid_map": {\n  "%s":\n    "<IOT_SSID>"\n}}\n' % ssid, False),
+        ("api_keys: {actualshortkey: <VALUE>}\n", True), ("api_keys: {actualshortkey: <VALUE>}\n", False),
+        ('{"api_keys": {"actualshortkey": "<VALUE>"}}\n', True), ('{"token": {\n  "actualshortkey": "<VALUE>"\n}}\n', False),
+        ("api_keys:\n  actualshortkey: <VALUE>\n", True), ("api_keys:\n  actualshortkey: <VALUE>\n", False),
+        ("auth:\n  token:\n  - {actualshortkey: <A>}\n", False), ("credentials:\n  actualshortkey: <VALUE>\n", True),
+        ("lock_codes:\n  %d: <VALUE>\n" % (1200 + 34), True), ("token:\n  inner: '{{ secret.x }}'\n", True),
+        # review r9 P2 (Codex PR #23 round 6): context-free exceptions are gone — exact probes, structured + line mode,
+        # flow, block and multi-line JSON
+        ('ssid_map: {guest: "<IOT_SSID>"}\n', True), ('ssid_map: {guest: "<IOT_SSID>"}\n', False),
+        ('ssid_map:\n  guest: "<IOT_SSID>"\n', True), ('ssid_map:\n  guest: "<IOT_SSID>"\n', False),
+        ('{"ssid_map": {\n  "guest": "<IOT_SSID>"\n}}\n', False), ('{"ssid_map": {"guest": "<IOT_SSID>"}}\n', True),
+        ("api_keys: {name: <VALUE>}\n", True), ("api_keys: {name: <VALUE>}\n", False),
+        ("api_keys:\n  name: <VALUE>\n", True), ("api_keys:\n  name: <VALUE>\n", False),
+        ('{"api_keys": {\n  "name": "<VALUE>"\n}}\n', False), ('{"api_keys": {"name": "<VALUE>"}}\n', True),
+        ("ssid_by_vlan:\n  staff: <SSID>\n", True), ("ssid_by_vlan:\n  b5: <SSID>\n", False),
+        ("radio:\n  ssid_by_band:\n    guest: <SSID>\n", True), ("radio:\n  ssid_by_band:\n    guest: <SSID>\n", False),
+        ("radio:\n  ssid_by_band:\n    b5:\n    - {primary: <SSID>, hidden: false}\n", True),
+        ("radio:\n  ssid_by_band:\n    b5:\n      primary: <SSID>\n", False),
+        ("token:\n  type: <TOKEN_TYPE>\n", True), ("credentials:\n  lock_api:\n    name: <VALUE>\n", True),
+        ("wifi:\n  ssid_by_vlan:\n    lobby: <SSID>\n", True),
+    ]
+    good_docs = [
+        (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
+        ("password: null\n", True), ("credentials: {mrcool_api: 'gsm://<GCP_PROJECT>/x'}\n", True),
+        ("secret_block: |\n  <PLACEHOLDER>\n", True), ("bypass_mode: false\npin:\n", True),
+        ("secret_block: |\n  <PLACEHOLDER>\nnext: 1\n", False),
+        ("api_key:\n  - <A>\n  - gsm://<GCP_PROJECT>/k\n", False), ("token: [<A>, '{{ x }}']\npin:\nother: 1\n", False),
+        ('{"api_key": ["<API_KEY>"]}\n', False), ('{"token": {"value": "{{ secret.x }}"}}\n', False),
+        ('See `{"api_key": ["<A>", "gsm://<GCP_PROJECT>/k"]}` here.\n', False), ('token: "{{ workload.t }}"\n', False),
+        ("ssid: <GUEST_SSID>\n", True), ("ssid: <GUEST_SSID>\n", False), ("wifi_ssid: example-guest\n", False),
+        ('{"ssid": "placeholder-iot"}\n', True), ("ssid_iot: REDACTED\n", True), ('ssid: "${WIFI_SSID}"\n', False),
+        ('{"ssid": ["<A>", "example-b"]}\n', False), ("ssid:\n", True),
+        # review r7 P2: the same multi-line shapes with placeholders only, and prose that merely ends with `token:`
+        ("api_key:\n- <A>\n- gsm://<GCP_PROJECT>/k\nnext: 1\n", False), ('{\n  "api_key":\n  [\n    "<API_KEY>"\n  ]\n}\n', False),
+        ('{"auth": {"token": {\n  "value": "{{ secret.x }}"\n}}}\n', False), ('{"api_key":\n  "<API_KEY>"}\n', False),
+        ("wifi_ssid:\n- example-guest\n- <IOT_SSID>\n", False), ('{"wifi_ssid":\n  ["<SSID>", "REDACTED"]}\n', False),
+        ("- api_key:\n- other: 1\n", False), ("The token:\n- is stored in Secret Manager\n", False),
+        ("api_key:\n\nnext: 1\n", False), ("radio:\n  ssid_by_band:\n    b24:\n    - <SSID>\n", False),
+        # review r8 P2: placeholder keys, the declared credential-alias map (alias id -> gsm:// reference) and the
+        # metadata keys in their own field (review r9: VLAN names under ssid_by_vlan, bands under ssid_by_band,
+        # `value` / `ref` ... inside a reference object) stay allowed
+        ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', True), ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', False),
+        ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', True), ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', False),
+        ('ssid_map:\n  "<IOT_SSID>": "<IOT_SSID>"\n', False), ("ssid_by_vlan:\n  guest: <GUEST_SSID>\n  iot: <IOT_SSID>\n", True),
+        ('api_keys: {"<KEY_NAME>": "<VALUE>"}\n', True), ('{"api_keys": {"<KEY_NAME>": "<VALUE>"}}\n', False),
+        ("credentials:\n  mrcool_api: gsm://<GCP_PROJECT>/iot-mrcool\n  lock_api: gsm://<GCP_PROJECT>/iot-lock\n", False),
+        ('{"token": {"value": "{{ secret.x }}"}}\n', False), ("token:\n  ref: gsm://<GCP_PROJECT>/t\n", True),
+        # review r9 P2: each exception inside its own field, structured + line mode
+        ("ssid_by_vlan:\n  guest: <GUEST_SSID>\n  iot: <IOT_SSID>\n", False), ('{"ssid_by_vlan": {"guest": "<SSID>"}}\n', True),
+        ("radio:\n  ssid_by_band:\n    b5:\n    - <SSID>\n    b24: example-iot\n", True),
+        ("radio:\n  ssid_by_band:\n    b5: [<SSID>]\n", False),
+        ("credentials:\n  lock_api:\n    ref: gsm://<GCP_PROJECT>/lock\n    type: <TYPE>\n", True),
+        ("credentials:\n  lock_api:\n    ref: gsm://<GCP_PROJECT>/lock\n", False),
+        ('{"token": {"ref": "gsm://<GCP_PROJECT>/t", "version": "<V>"}}\n', True),
+        ("ssid_map:\n  '<IOT_SSID>': '<IOT_SSID>'\n", True),
+    ]
+    for i, (text, structured) in enumerate(bad_docs):
+        if not scan_text(text, structured):
+            errors.append(f"tests/check_repo.py self-test: scanner missed bad document #{i}")
+    for text, structured in good_docs:
+        if scan_text(text, structured):
+            errors.append(f"tests/check_repo.py self-test: false positive on document {text!r}")
+    return len(bad) + len(good) + len(bad_docs) + len(good_docs)
 
 
 def scan_secrets() -> int:
@@ -156,32 +903,8 @@ def scan_secrets() -> int:
         except UnicodeDecodeError:
             continue
         n += 1
-        for lineno, line in enumerate(text.splitlines(), 1):
-            where = f"line {lineno}"
-            for m in SECRET_KV.finditer(line):
-                val = m.group(2).strip()
-                key = m.group(1).lower()
-                if key in ("password", "passwd", "pwd") and not PLACEHOLDER.match(val):
-                    err(path, f"{where}: credential-like `{key}:` with non-placeholder value")
-                elif len(val) >= 16 and re.fullmatch(r"[A-Za-z0-9_\-./+=]+", val) and re.search(r"\d", val) \
-                        and re.search(r"[A-Za-z]", val) and not PLACEHOLDER.match(val):
-                    err(path, f"{where}: token-like value for `{key}`")
-            if TOKEN_SHAPES.search(line):
-                err(path, f"{where}: string looks like a real credential/token")
-            if RTSP_CRED.search(line):
-                err(path, f"{where}: rtsp:// URL with embedded credentials")
-            for m in IPV4.finditer(line):
-                try:
-                    ip = ipaddress.ip_address(m.group(1))
-                except ValueError:
-                    continue  # version strings etc.
-                if ip in DOC_NET or ip.is_loopback or ip.is_unspecified:
-                    continue
-                if ip.is_private or ip.is_global:
-                    err(path, f"{where}: real-looking IP {ip} (use 192.0.2.x or 10.0.X.Y)")
-            for m in MAC.finditer(line):
-                if not m.group(1).lower().replace("-", ":").startswith("aa:bb:cc"):
-                    err(path, f"{where}: MAC {m.group(1)} must use aa:bb:cc:.. placeholder prefix")
+        for lineno, problem in scan_text(text, path.suffix in STRUCTURED_SUFFIXES):
+            err(path, f"line {lineno}: {problem}" if lineno else problem)
     return n
 
 
@@ -228,16 +951,82 @@ def check_acceptance(spec_names: set[str]) -> int:
     return len(files)
 
 
+# --- spec 001 inventory -----------------------------------------------------------------------------------
+def check_inventory_example() -> int:
+    """Static sanity only. The real validation is playbooks/inventory/inventory_validate.yaml (tests/run_local.sh)."""
+    path = ROOT / "config" / "devices.example.yaml"
+    if not path.is_file():
+        err(path, "missing inventory template")
+        return 0
+    inv = load_yaml(path)
+    if not isinstance(inv, dict):
+        err(path, "inventory template must be a mapping")
+        return 0
+    for section in ("zones", "rooms", "vlans", "devices", "network_links"):
+        if not isinstance(inv.get(section), list) or not inv[section]:
+            err(path, f"section {section!r} must be a non-empty list")
+    ids = [d.get("device_id") for d in inv.get("devices") or [] if isinstance(d, dict)]
+    if len(ids) != len(set(ids)):
+        err(path, "duplicate device_id")
+    for alias, ref in (inv.get("credentials") or {}).items():
+        if not (isinstance(ref, str) and ref.startswith("gsm://<GCP_PROJECT>/")):
+            err(path, f"credentials {alias}: must be a gsm://<GCP_PROJECT>/... reference")
+    return len(ids)
+
+
+def check_no_python_package() -> None:
+    """Spec 001 is implemented as NoETL playbooks (owner, 2026-12-11): keep a Python package from sneaking back."""
+    for d in ("iot", "tests/unit"):
+        if (ROOT / d).exists() and any((ROOT / d).rglob("*.py")):
+            errors.append(f"{d}/: Python code for spec 001 is not allowed (implement it as playbooks)")
+    allowed = {Path(__file__).resolve()}
+    for path in ROOT.rglob("*.py"):
+        rel = path.relative_to(ROOT)
+        if any(p in SKIP_DIRS for p in rel.parts) or rel.parts[0] == ".specify" or path.resolve() in allowed:
+            continue
+        err(path, "unexpected Python file (spec 001 logic lives in playbooks/inventory/*.yaml)")
+    for name in ("inventory_validate.yaml", "topology_check.yaml", "health_evaluate.yaml", "inventory_load.yaml",
+                 "device_health_sweep.yaml"):
+        if not (ROOT / "playbooks" / "inventory" / name).is_file():
+            errors.append(f"playbooks/inventory/{name}: missing spec 001 playbook")
+    for f in ("tests/playbooks/spec001_suite.yaml", "tests/run_local.sh"):
+        if not (ROOT / f).is_file():
+            errors.append(f"{f}: missing spec 001 test entry point")
+    check_shell_args()
+
+
+# A shell step's command is one argv entry of `bash -c` (Linux: max 128 KiB per argument). Step results that grow
+# with the inventory (SQL, JSON, Mermaid) must be written with `kind: sink`, never rendered into a shell command.
+BIG_IN_SHELL = re.compile(r"\{\{\s*[a-z_]+\.(sql|data|mermaid|result)\b")
+
+
+def check_shell_args() -> None:
+    for path in sorted((ROOT / "playbooks").rglob("*.yaml")):
+        doc = load_yaml(path)
+        if not isinstance(doc, dict):
+            continue
+        for step in doc.get("workflow") or []:
+            tool = step.get("tool") if isinstance(step, dict) else None
+            if isinstance(tool, dict) and tool.get("kind") == "shell":
+                m = BIG_IN_SHELL.search(str(tool.get("command") or ""))
+                if m:
+                    err(path, f"step {step.get('step')!r}: shell command renders step output `{m.group(0)}...`; "
+                              "write it with kind: sink instead (argv size limit)")
+
+
 def main() -> int:
     n_pb = check_playbooks()
     n_sub = check_subscriptions()
     for cfg in sorted((ROOT / "config").glob("*.yaml")):
         load_yaml(cfg)
+    n_dev = check_inventory_example()
+    check_no_python_package()
+    n_self = selftest_scanner()
     n_txt = scan_secrets()
     specs = check_specs()
     n_acc = check_acceptance(specs)
     print(f"checked: {n_pb} playbooks, {n_sub} subscriptions, {len(specs)} specs, {n_acc} acceptance files, "
-          f"{n_txt} text files scanned")
+          f"{n_dev} example devices, {n_txt} text files scanned, {n_self} scanner self-test samples")
     if errors:
         print(f"FAIL: {len(errors)} problem(s)")
         for e in errors:

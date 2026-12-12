@@ -1,0 +1,73 @@
+# Test fixture (spec 001, TC-001-46, Codex PR #23 round 6 / review r9 P2): map-key exceptions below SSID-named keys are
+# PATH-SPECIFIC. Declared VLAN names are allowed as keys ONLY directly under `ssid_by_vlan`, radio band ids ONLY directly
+# under `ssid_by_band`; every other key below an SSID-named key must be a <PLACEHOLDER>. As committed, every key below is
+# a placeholder or sits in its own declared field (ap-c), so the inventory validates in git mode. The suite's `prep`
+# step replaces the five quoted <CTX_*> tokens into .noetl/test/ssid_context_keys_real.yaml (git-ignored), which git
+# mode must reject (5 errors) and edge mode must accept:
+#   ap-a  ssid_map      key guest     -> a VLAN name outside ssid_by_vlan
+#   ap-a  ssid_by_band  key guest     -> a VLAN name under ssid_by_band
+#   ap-b  ssid_by_vlan  key b5        -> a band id under ssid_by_vlan
+#   ap-b  radio.ssid_by_band.b5 key primary -> a structural name below a band (no generic exception any more)
+#   ap-d  ssid_by_vlan  key cameras   -> not a VLAN DECLARED by this inventory (no cameras VLAN here)
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - device_id: ap-a
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.5
+    ssid_map: { "<CTX_VLAN_KEY>": "<IOT_SSID>" }
+    ssid_by_band: { "<CTX_VLAN_AS_BAND>": "<IOT_SSID>" }
+    safety_critical: false
+  - device_id: ap-b
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.6
+    ssid_by_vlan: { "<CTX_BAND_AS_VLAN>": "<IOT_SSID>" }
+    radio:
+      ssid_by_band:
+        b5: { "<CTX_STRUCT_KEY>": "<IOT_SSID>" }
+    safety_critical: false
+  - device_id: ap-c
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.7
+    ssid_by_vlan: { guest: "<GUEST_SSID>", iot: "<IOT_SSID>" }
+    ssid_by_band: { b24: "<IOT_SSID>", b5: ["<IOT_SSID>", "<GUEST_SSID>"] }
+    safety_critical: false
+  - device_id: ap-d
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.8
+    ssid_by_vlan: { "<CTX_UNDECLARED_VLAN>": "<IOT_SSID>", iot: "<IOT_SSID>" }
+    safety_critical: false
+network_links:
+  - { from: ap-a, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
+  - { from: ap-b, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
+  - { from: ap-c, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
+  - { from: ap-d, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }

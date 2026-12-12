@@ -1,0 +1,1043 @@
+# DRAFT — tested locally against fixtures (tests/run_local.sh); not yet run with the real inventory (#18).
+# Inventory validation (spec 001, FR-001/FR-002, Constitution III/IV). Runs with `noetl run --runtime local`
+# (noetl CLI >= 9.19); no database, no device or network calls.
+#
+#   noetl run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory=config/devices.example.yaml
+#
+# Steps: `load_yaml` (shell: yq turns the YAML file into JSON) -> `validate` (rhai: every rule below).
+# Result of `validate` (also what a parent gets with `kind: playbook` + `return_result: true`, `result_step: validate`):
+#   { ok, mode, errors: [..], warnings: [..], counts: {..}, inventory: <parsed inventory> }
+# Rules (all-or-nothing; a caller must not write anything when ok == false):
+#   - required sections/fields, unique ids (zones, rooms, vlans, cloud services, devices), unique MACs
+#   - valid protocol / VLAN / room / zone / safety class / power / link medium references
+#   - credentials only as gsm://<GCP_PROJECT>/... aliases; no secret-like keys (camelCase, passphrase, pw, token, psk,
+#     pin, run-together *pass like adminpass/wifipass but not bypass/compass, network_key, encryption_key,
+#     install_code, link_key, ...) or token-shaped values anywhere: every section is scanned, vlan_routes,
+#     health_policy and unknown top-level sections included
+#   - no control characters (newline, tab, CR, NUL, DEL, ...) in any key or string
+#   - the inventory path itself must match [A-Za-z0-9_./-] (it is rendered into the yq shell command)
+#   - mode "git" (default, anything committed): placeholder-only network data (RFC 5737 192.0.2.x / 198.51.100.x /
+#     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts)
+#     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
+#   - mode "edge" ip: strict IPv4 (the same rule inventory_load stores); IPv6 is rejected in both modes until supported
+#   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
+#     owner decision 2026-12-10). device_type must be in the controlled DEVICE_TYPES vocabulary (unknown / misspelled
+#     types are errors, so the rule cannot be bypassed by naming); capture = camera / doorbell_camera / microphone type
+#     OR captures_video / captures_audio: true (booleans) OR (review r9 P1) any capture-specific field at any depth
+#     (stream_url, rtsp_url, snapshot_url, audio_url, camera_url, camera_* / video_* / audio_* keys, fov_tags,
+#     privacy_masks, an rtsp:// value, ...) OR (review r10 P1) a non-empty bare capture CONTAINER at any depth in maps
+#     and lists (camera: {url: ...}, video, audio, microphone, mic, stream(s), rtsp, webcam, cctv, nvr, dvr, snapshot(s),
+#     onvif, intercom, doorbell_camera, ...; case-insensitive, '-' read as '_'). Recording keys count only when about
+#     media (review r10 P2: recording_url, video_recording, recording.url — not recording_interval_seconds /
+#     recording_mode / recording_retention_days). Capture fields on a device NOT declared capture-capable are an
+#     error. A guest-VLAN safety device still only ALERTS (topology_check), it never blocks.
+#   - network_links form a directed tree towards the edge box (`from` child -> `to` parent): the edge box has no
+#     parent, a device has at most one parent link, no parent cycles, every device's parent chain ENDS at the edge box
+#     (disconnected components are errors, review r5 P2), and only infrastructure (edge_box, router, switch,
+#     access_point, zigbee_coordinator, zwave_controller, io_module) can be a parent (an end device as parent = a link
+#     reversed inside a component)
+#   - cloud_dependency (owner decision D5, 2026-12-10): only MRCOOL hvac -> mrcool-cloud and lock -> lock-vendor-cloud;
+#     any other device type / vendor / cloud combination is an error (review r5 P2)
+#   - health_policy: window fields positive finite numbers, low_battery_pct in (0, 100]; new_device_grace_minutes (owner decision 2026-12-11,
+#     tunable) a non-negative number, 0 disables the grace period
+#   - install_date: YYYY-MM-DD (real calendar date, year 0001..9999) or a <PLACEHOLDER> (a real date also starts the
+#     new-device grace period)
+#   - device-level trunk_vlans: only on infrastructure (edge_box, router, switch, access_point), like trunk `vlans`
+#     on links; an end device with trunk_vlans is an error (review r7 P2)
+#   - SSID-named keys in git mode: every leaf (lists / maps included) must be a <PLACEHOLDER> (review r7 P2)
+#   - review r11 (Codex PR #23 round 8):
+#     * EXPLICIT DEVICE SCHEMA (P1, owner-approved): a device entry holds only DEVICE_FIELDS, CAPTURE_FIELDS (capture-
+#       capable devices only) and WIFI_FIELDS (access_point / router only); any other key is an error naming the entry
+#       and the key. Typed: notes / ids strings, tags / fov_tags / privacy_masks lists of strings, audio_alarm /
+#       record_* booleans, retention_days a positive integer, radio only SSID maps. Free-form extras go in
+#       `attributes`: scalar values only, no URLs, <= 64 keys; on a guest-room device only GUEST_ATTRIBUTE_KEYS.
+#       The capture-evidence scan stays as defence in depth (now also capture / media_capture / recorder containers,
+#       capture_* names, codec / path / file below `recording`); audio_alarm (a local siren) is not capture.
+#     * credentials in URL QUERY parameters / FRAGMENTS (P2): rejected in both modes, parameter named, value never shown
+#     * raw IPv6 in any value / key (P3, git mode; the check_repo.py rule): allowed 2001:db8::/32, ::1, ::
+# Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: inventory_validate
+  path: iot/inventory/inventory_validate
+  description: Validate the spec 001 device inventory (placeholder-only in git, secrets never).
+workload:
+  inventory: config/devices.example.yaml
+  mode: git            # git (placeholder-only) | edge (real network data allowed, still no secrets)
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    # The inventory path is rendered into the yq shell command below: only [A-Za-z0-9_./-] (no quotes, spaces, `$`,
+    # backticks, globs, control characters) may reach it. Anything else becomes "" and a validation error.
+    tool:
+      kind: rhai
+      code: |
+        fn safe_path(p) {
+          if type_of(p) != "string" || p.len() == 0 || p.len() > 512 || p.starts_with("-") { return false; }
+          for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
+          true
+        }
+        let p = workload.inventory;
+        if safe_path(p) { #{ ok: true, path: p } } else { #{ ok: false, path: "" } }
+    next: { arcs: [ { step: load_yaml } ] }
+
+  - step: load_yaml
+    tool:
+      kind: shell
+      command: |
+        f="{{ guard.path }}"
+        if [ -z "$f" ]; then echo '{"__load_error__":"inventory path must match [A-Za-z0-9_./-]{1,512} (no spaces, quotes or shell metacharacters)"}'; exit 0; fi
+        if [ ! -r "$f" ]; then echo '{"__load_error__":"inventory file not readable"}'; exit 0; fi
+        yq -o=json -I=0 '.' "$f" 2>/dev/null || echo '{"__load_error__":"inventory file is not valid YAML"}'
+    next: { arcs: [ { step: validate } ] }
+
+  - step: validate
+    tool:
+      kind: rhai
+      code: |
+        // ---------- helpers (no regex in rhai: hand-written matchers) ----------
+        fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
+        fn is_digit(c) { c >= '0' && c <= '9' }
+        // calendar (review r6 P3): the same leap-year / month-length rules as the RFC 3339 parser in
+        // health_evaluate.yaml and device_event_ingest.yaml, so a date accepted here is a date health_evaluate can parse
+        fn leap(y) { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+        fn mdays(y, m) { if m == 2 { if leap(y) { 29 } else { 28 } } else if [4, 6, 9, 11].contains(m) { 30 } else { 31 } }
+        fn is_hex(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+        fn is_id(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 64 { return false; }
+          for (c, i) in v.chars() {
+            let ok = (c >= 'a' && c <= 'z') || is_digit(c) || (i > 0 && (c == '_' || c == '-'));
+            if !ok { return false; }
+          }
+          true
+        }
+        fn is_field(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 64 { return false; }
+          for c in v.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-') { return false; }
+          }
+          true
+        }
+        fn show(v) { if type_of(v) == "()" { "None" } else if is_id(v) { "'" + v + "'" } else { "(value not shown)" } }
+        fn key_label(k) { if is_field(k) { k } else { "<key>" } }
+        fn loc(section, i, e, key) {
+          let id = if type_of(e) == "map" { e[key] } else { () };
+          if is_id(id) { section + "[" + i + "] '" + id + "'" } else { section + "[" + i + "]" }
+        }
+        fn is_angle(v) {
+          if type_of(v) != "string" || v.len() < 3 || !v.starts_with("<") || !v.ends_with(">") { return false; }
+          let inner = v.sub_string(1, v.len() - 2);
+          !(inner.contains("<") || inner.contains(">"))
+        }
+        fn has_angle_token(v) { let a = v.index_of("<"); a >= 0 && v.index_of(">") > a + 1 }
+        fn octets(s) {
+          // [a,b,c,d] as ints if s is a dotted quad, else ()
+          let parts = s.split(".");
+          if parts.len() != 4 { return (); }
+          let out = [];
+          for p in parts {
+            if p.len() == 0 || p.len() > 3 { return (); }
+            for c in p.chars() { if !is_digit(c) { return (); } }
+            let n = parse_int(p);
+            if n > 255 { return (); }
+            out.push(n);
+          }
+          out
+        }
+        fn is_doc_octets(o) {
+          (o[0] == 192 && o[1] == 0 && o[2] == 2) || (o[0] == 198 && o[1] == 51 && o[2] == 100) || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        }
+        fn is_ten_zero(s) {
+          let p = s.split(".");
+          if p.len() != 4 || p[0] != "10" || p[1] != "0" || p[2].len() == 0 || p[3].len() == 0 { return false; }
+          for c in (p[2] + p[3]).chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false; } }
+          true
+        }
+        // review r8 P2 (Codex PR #23 round 5): a dotted quad with a leading-zero (0-prefixed) octet is
+        // non-canonical (some parsers read it as octal): never a placeholder, always reported in git mode
+        fn has_leading_zero(s) { for p in s.split(".") { if p.len() > 1 && p.starts_with("0") { return true; } } false }
+        fn is_placeholder_ip(s) {
+          if is_angle(s) || is_ten_zero(s) { return true; }
+          let o = octets(s);
+          type_of(o) == "array" && is_doc_octets(o) && !has_leading_zero(s)
+        }
+        // strict IPv4 only — the same rule inventory_load uses to fill the inet column (review r4 P3); IPv6 is rejected
+        // explicitly below until it is supported end to end
+        fn is_ip(s) { type_of(octets(s)) == "array" }
+        fn norm_mac(s) { let m = s.to_lower(); m.replace("-", ":"); m }
+        fn is_valid_mac(s) {
+          let m = norm_mac(s);
+          if m.len() != 17 { return false; }
+          for (c, i) in m.chars() { if i % 3 == 2 { if c != ':' { return false; } } else if !is_hex(c) { return false; } }
+          true
+        }
+        fn is_placeholder_mac(s) { is_angle(s) || (is_valid_mac(s) && norm_mac(s).starts_with("aa:bb:cc:")) }
+        fn is_doc_network(s) {
+          let p = s.split("/");
+          if p.len() != 2 || p[1].len() == 0 || p[1].len() > 2 { return false; }
+          for c in p[1].chars() { if !is_digit(c) { return false; } }
+          let o = octets(p[0]);
+          type_of(o) == "array" && is_doc_octets(o) && parse_int(p[1]) >= 24 && parse_int(p[1]) <= 32
+        }
+        fn is_gsm_ref(v, strict) {
+          if type_of(v) != "string" { return false; }
+          let pre = "gsm://<GCP_PROJECT>/";
+          let rest = "";
+          if v.starts_with(pre) { rest = v.sub_string(pre.len()); }
+          else if !strict && v.starts_with("gsm://") {
+            let tail = v.sub_string(6);
+            let slash = tail.index_of("/");
+            if slash < 6 { return false; }
+            let proj = tail.sub_string(0, slash);
+            for c in proj.chars() { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '-') { return false; } }
+            rest = tail.sub_string(slash + 1);
+          } else { return false; }
+          if rest.len() == 0 { return false; }
+          for c in rest.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '.' || c == '-') { return false; } }
+          true
+        }
+        fn snake(k) {
+          let out = "";
+          let prev = ' ';
+          for c in k.chars() {
+            let upper = c >= 'A' && c <= 'Z';
+            if upper && ((prev >= 'a' && prev <= 'z') || is_digit(prev)) { out += "_"; }
+            out += c;
+            prev = c;
+          }
+          out.to_lower()
+        }
+        fn is_secret_key(k) {
+          if type_of(k) != "string" { return false; }
+          // same vocabulary as SECRET_FRAGMENTS / SECRET_PARTS in tests/check_repo.py (keep both in sync)
+          let s = snake(k); s.replace("-", "_");
+          if s == "credential_alias" { return false; }
+          for frag in ["passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key",
+                       "accesskey", "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code",
+                       "lockcode", "credential", "otp_seed", "client_key", "bearer",
+                       // Zigbee / Z-Wave / Thread / BLE key material
+                       "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode",
+                       "link_key", "linkkey"] {
+            if s.contains(frag) { return true; }
+          }
+          for part in s.split("_") {
+            if ["pw", "pin", "pincode", "passwd"].contains(part) { return true; }
+            // run-together `*pass` (pass, adminpass, wifipass, rootpass) but not bypass / compass
+            if part.ends_with("pass") && part != "bypass" && part != "compass" { return true; }
+          }
+          false
+        }
+        // review r11 P2 (Codex PR #23 round 8): credentials in URL QUERY parameters and FRAGMENTS. Every `name=value`
+        // after a `?` or `#` (separators & ; ?, so form-encoded fields inside a fragment count too) is checked: a
+        // secret-named parameter (the is_secret_key vocabulary — token, *_token, secret, client_secret, password, pwd,
+        // passwd, api_key, apikey, credential(s), bearer, pin, ... — plus key, sig, signature, *_sig, *_signature, auth,
+        // authorization, session, sessionid, session_id, sid, pass; case-insensitive, '-' read as '_', percent-decoded)
+        // whose value is not an approved placeholder (empty, <...>, ${...}, a template expression, gsm://..., REDACTED,
+        // example- / placeholder- / dummy- prefixes) is rejected. Same rule as query_secret_params in
+        // tests/check_repo.py. The message names the parameter, never the value.
+        fn pct_decode(s) {
+          if !s.contains("%") { return s; }
+          let T = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+          let out = ""; let i = 0; let n = s.len();
+          while i < n {
+            let c = s.sub_string(i, 1);
+            if c == "%" && i + 2 < n {
+              let h = s.sub_string(i + 1, 2);
+              let hx = true; for hc in h.chars() { if !is_hex(hc) { hx = false; } }
+              if hx { let code = parse_int(h, 16); if code >= 32 && code < 127 { out += T.sub_string(code - 32, 1); i += 3; continue; } }
+            }
+            out += c; i += 1;
+          }
+          out
+        }
+        fn is_query_placeholder(v) {
+          let s = v; s.trim();
+          if s.len() == 0 || s.starts_with("${") || s.starts_with("{" + "{") || s.starts_with("gsm://") { return true; }
+          if s.starts_with("<") && s.index_of(">") > 1 { return true; }
+          let l = s.to_lower();
+          if l == "redacted" { return true; }
+          for pre in ["example-", "example_", "placeholder-", "placeholder_", "dummy-", "dummy_"] { if l.starts_with(pre) { return true; } }
+          false
+        }
+        fn is_secret_param(name) {
+          let n = snake(name); n.replace("-", "_"); n.replace("[]", ""); n.replace(".", "_");
+          if n.len() == 0 { return false; }
+          if is_secret_key(n) { return true; }
+          if ["key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd", "pwd",
+              "credential", "credentials", "bearer", "secret", "password"].contains(n) { return true; }
+          n.ends_with("_sig") || n.ends_with("_signature")
+        }
+        fn query_secret_params(v) {
+          let names = [];
+          let q = v.index_of("?"); let h = v.index_of("#");
+          if q < 0 && h < 0 { return names; }
+          let parts = [];
+          if q >= 0 { parts.push(if h > q { v.sub_string(q + 1, h - q - 1) } else { v.sub_string(q + 1) }); }
+          if h >= 0 { parts.push(v.sub_string(h + 1)); }
+          for part in parts {
+            for a in part.split("&") { for b in a.split(";") { for seg in b.split("?") {
+              let eq = seg.index_of("=");
+              if eq <= 0 { continue; }
+              let name = pct_decode(seg.sub_string(0, eq));
+              if is_secret_param(name) && !is_query_placeholder(pct_decode(seg.sub_string(eq + 1))) {
+                let lbl = if is_field(name) { name } else { "<param>" };
+                if !names.contains(lbl) { names.push(lbl); }
+              }
+            } } }
+          }
+          names
+        }
+        fn secret_value_problems(v) {
+          let p = [];
+          for qn in query_secret_params(v) {
+            p.push("has a literal credential in URL query/fragment parameter '" + qn + "' (value not shown); use a <PLACEHOLDER> or a gsm://<GCP_PROJECT>/... credential alias");
+          }
+          let shapes = ["ghp_", "github_pat_", "AKIA", "xoxb-", "xoxa-", "xoxp-", "AIza", "-----BEGIN", "sk-"];
+          for sh in shapes {
+            let at = v.index_of(sh);
+            if at >= 0 && (sh == "-----BEGIN" || v.len() - at >= 20) {
+              p.push("looks like a real credential/token; use a gsm://<GCP_PROJECT>/... credential alias"); break;
+            }
+          }
+          if v.contains("eyJ") && v.split(".").len() >= 3 && v.len() >= 40 { p.push("looks like a JWT; use a credential alias"); }
+          let at = v.index_of("://");
+          if at > 0 {
+            let auth = v.sub_string(at + 3);
+            let slash = auth.index_of("/");
+            if slash >= 0 { auth = auth.sub_string(0, slash); }
+            if auth.contains("@") { p.push("URL embeds credentials (user:password@); use a credential alias"); }
+          }
+          p
+        }
+        // review r11 P3 (Codex PR #23 round 8): IPv6 in git mode, the same rule as IPV6 / DOC_NETS6 in tests/check_repo.py.
+        // v6_groups parses one candidate (hex groups, at most one '::', an optional trailing dotted quad = 2 groups) into
+        // 8 integers, () if it is not an IPv6 address (MACs, clock times, ratios have too few groups / no '::').
+        // Allowed: the 2001:db8::/32 documentation range (RFC 3849), loopback ::1, unspecified ::.
+        fn v6_groups(t) {
+          let s = t;
+          if s.contains(".") {
+            let li = -1; for (c, i) in s.chars() { if c == ':' { li = i; } }
+            if li < 0 { return (); }
+            let q4 = s.sub_string(li + 1);
+            if type_of(octets(q4)) != "array" || has_leading_zero(q4) { return (); }
+            s = s.sub_string(0, li + 1) + "0:0";
+          }
+          let colons = 0; for c in s.chars() { if c == ':' { colons += 1; } }
+          if colons < 2 { return (); }
+          let dbl = s.index_of("::");
+          let head = s; let tail = "";
+          if dbl >= 0 { head = s.sub_string(0, dbl); tail = s.sub_string(dbl + 2); if tail.contains("::") { return (); } }
+          let hg = if head == "" { [] } else { head.split(":") };
+          let tg = if tail == "" { [] } else { tail.split(":") };
+          let all = hg + tg;
+          for g in all { if g.len() == 0 || g.len() > 4 { return (); } for c in g.chars() { if !is_hex(c) { return (); } } }
+          let n = all.len();
+          if dbl >= 0 { if n > 7 { return (); } } else if n != 8 { return (); }
+          let out = [];
+          for g in hg { out.push(parse_int(g, 16)); }
+          for z in 0..(8 - n) { out.push(0); }
+          for g in tg { out.push(parse_int(g, 16)); }
+          out
+        }
+        fn v6_allowed(g) {
+          if g[0] == 0x2001 && g[1] == 0x0db8 { return true; }
+          for i in 0..7 { if g[i] != 0 { return false; } }
+          g[7] == 0 || g[7] == 1
+        }
+        fn is_word(c) { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' }
+        fn real_network_problems(v) {
+          let p = [];
+          // IPv6 candidates (review r11 P3): maximal runs of hex digits, ':' and '.', not glued to a word character on
+          // either side (`std::fs`, `T04:15:00`), with >= 2 colons; a run whose dotted tail is not an IPv4 address is
+          // retried up to its first '.' (an address ending a sentence). Zone ids (`%eth0`), brackets and ports
+          // are separators, so a bracketed URL host with a port and a link-local address with a zone id are found.
+          let t6 = ""; let pre6 = ' '; let prev6 = ' ';
+          for c in (v + " ").chars() {
+            if is_hex(c) || c == ':' || c == '.' { if t6.len() == 0 { pre6 = prev6; } t6 += c; prev6 = c; continue; }
+            if t6.len() > 2 && t6.contains(":") && !is_word(pre6) && !is_word(c) {
+              let g = v6_groups(t6);
+              if type_of(g) != "array" && t6.index_of(".") > 0 { g = v6_groups(t6.sub_string(0, t6.index_of("."))); }
+              if type_of(g) == "array" && !v6_allowed(g) {
+                p.push("contains a real-looking IPv6 address (use the 2001:db8::/32 documentation range)");
+                break;
+              }
+            }
+            t6 = ""; prev6 = c;
+          }
+          // dotted quads anywhere in the text (parsed by hand): every valid quad except RFC 5737 documentation and
+          // loopback 127/8 is reported — CGNAT 100.64/10 and any other range included (review r8 P2) — and so is
+          // any leading-zero form, even of a documentation address. Not addresses: octets > 255, 5+ parts, and a
+          // version token `v1.0.0.1` / `V10.20.30.40` (a lone v/V right before the digits)
+          let run = ""; let p1 = ' '; let p2 = ' '; let b1 = ' '; let b2 = ' ';
+          for c in (v + " ").chars() {
+            if is_digit(c) || c == '.' {
+              if run.len() == 0 { b1 = p1; b2 = p2; }
+              run += c; p2 = p1; p1 = c; continue;
+            }
+            if run.len() > 0 {
+              let r = run;
+              while r.ends_with(".") { r = r.sub_string(0, r.len() - 1); }
+              while r.starts_with(".") { r = r.sub_string(1); }
+              let o = octets(r);
+              let vtok = (b1 == 'v' || b1 == 'V') && !(is_digit(b2) || (b2 >= 'a' && b2 <= 'z') || (b2 >= 'A' && b2 <= 'Z') || b2 == '_');
+              if type_of(o) == "array" && !vtok && has_leading_zero(r) {
+                p.push("contains a non-canonical IPv4 address with leading-zero octets (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y placeholders)");
+                break;
+              }
+              if type_of(o) == "array" && !vtok && !is_doc_octets(o) && o[0] != 127 {
+                p.push("contains a real-looking IPv4 address (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y placeholders)");
+                break;
+              }
+            }
+            run = ""; p2 = p1; p1 = c;
+          }
+          // MAC-shaped tokens
+          let tok = "";
+          for c in (v + " ").chars() {
+            if is_hex(c) || c == ':' || c == '-' { tok += c; continue; }
+            if tok.len() == 17 && is_valid_mac(tok) && !norm_mac(tok).starts_with("aa:bb:cc") {
+              p.push("contains a real-looking MAC address (use the aa:bb:cc:xx:xx:xx placeholder prefix)");
+              break;
+            }
+            tok = "";
+          }
+          // URL hosts
+          let at = v.index_of("://");
+          // a bracketed IPv6 literal host (`http://[2001:db8::10]:8080/`) is judged by the IPv6 rule above (review r11 P3)
+          if at > 0 && !v.starts_with("gsm://") && !has_angle_token(v) && !v.sub_string(at + 3).starts_with("[") {
+            let host = v.sub_string(at + 3);
+            for sep in ["/", " ", "?", "#"] { let i = host.index_of(sep); if i >= 0 { host = host.sub_string(0, i); } }
+            let atsign = host.index_of("@");
+            if atsign >= 0 { host = host.sub_string(atsign + 1); }
+            let colon = host.index_of(":");
+            if colon >= 0 { host = host.sub_string(0, colon); }
+            if !(is_placeholder_ip(host) || host == "localhost") {
+              p.push("contains a real-looking URL host (use a <PLACEHOLDER> or 10.0.X.Y)");
+            }
+          }
+          p
+        }
+        // true if any leaf below an SSID-named key is not a <PLACEHOLDER> string (null / empty collections are fine;
+        // numbers, booleans and real-looking strings are not). Review r8 P2 (Codex PR #23 round 5): mapping KEYS are
+        // data too (`ssid_map: {<real SSID>: ...}`). Review r9 P2 (Codex PR #23 round 6): the exceptions are
+        // PATH-SPECIFIC — the direct keys of `ssid_by_vlan` may be the inventory's DECLARED VLAN names (`vlans`), the
+        // direct keys of `ssid_by_band` radio band ids (`bands`); every other key below an SSID-named key, at any depth,
+        // must be a <PLACEHOLDER> (keep in sync with ssid_leaves_ok in tests/check_repo.py)
+        fn ssid_leaves_bad(v, field, vlans, bands) {
+          let t = type_of(v);
+          if t == "()" { return false; }
+          if t == "string" { return !is_angle(v); }
+          if t == "array" { for x in v { if ssid_leaves_bad(x, "", vlans, bands) { return true; } } return false; }
+          if t == "map" {
+            let f = if type_of(field) == "string" { snake(field) } else { "" };
+            f.replace("-", "_");
+            let allowed = if f == "ssid_by_vlan" { vlans } else if f == "ssid_by_band" { bands } else { [] };
+            for k in v.keys() {
+              if !is_angle(k) && !allowed.contains(k) { return true; }
+              if ssid_leaves_bad(v[k], "", vlans, bands) { return true; }
+            }
+            return false;
+          }
+          true
+        }
+        // recursive scan of keys and values; returns [ [location, message], ... ]
+        fn scan(location, value, path, strict, skip, meta) {
+          let errs = [];
+          let t = type_of(value);
+          if t == "map" {
+            for k in value.keys() {
+              if skip.contains(k) { continue; }
+              let v = value[k];
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              for pr in secret_value_problems(k) { errs.push([location, "key '" + sub + "' " + pr]); }
+              if strict { for pr in real_network_problems(k) { errs.push([location, "key '" + sub + "' " + pr]); } }
+              let empty = type_of(v) == "()" || v == "" || (type_of(v) == "array" && v.len() == 0) || (type_of(v) == "map" && v.len() == 0);
+              if is_secret_key(k) && !empty {
+                errs.push([location, "field '" + sub + "' looks like a literal secret; store secrets in Google Secret Manager and reference them via credential_alias (gsm://<GCP_PROJECT>/...)"]);
+                continue;
+              }
+              // SSID-named keys (review r7 P2): EVERY leaf below the key (strings in lists / maps, any depth) must be a
+              // <PLACEHOLDER> in git mode; a list or map holding a real-looking SSID is rejected like a plain string.
+              // Edge mode (real SSIDs on the edge box) is unchanged.
+              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v, k, meta.vlans, meta.bands) {
+                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value and map key, also inside lists / maps)"]);
+                continue;
+              }
+              errs += scan(location, v, sub, strict, [], meta);
+            }
+          } else if t == "array" {
+            for (v, i) in value { errs += scan(location, v, path + "[" + i + "]", strict, [], meta); }
+          } else if t == "string" {
+            for pr in secret_value_problems(value) { errs.push([location, "field '" + path + "' " + pr]); }
+            if strict { for pr in real_network_problems(value) { errs.push([location, "field '" + path + "' " + pr]); } }
+          }
+          errs
+        }
+        // Capture EVIDENCE in a device entry (review r9 P1, review r10 P1/P2 — Codex PR #23 rounds 6/7), path-aware, at
+        // any depth (maps AND lists). A key is normalised (camelCase -> snake_case, '-' -> '_', lower case) and matched
+        // as a WHOLE name or a documented prefix / suffix — never as a substring (upstream, micro_usb, dynamic_range,
+        // event_stream_topic are not evidence). Evidence:
+        //  1. a bare capture CONTAINER (capture_container: camera, video, audio, microphone, mic, stream(s), rtsp, rtmp,
+        //     webcam, cctv, nvr, dvr, snapshot(s), onvif, intercom, doorbell_camera, ... and plurals) or a
+        //     `*_camera(s)` / `*_microphone(s)` / `*_mic` / `*_webcam` name, WHEN IT HOLDS SOMETHING (present): a
+        //     non-empty map / list / string, `true` or a number. null / false / "" / [] / {} mean "not there", so
+        //     `video: false` or `has_camera: false` on a motion sensor is not evidence (review r10 P1)
+        //  2. a capture-specific name whatever its value (review r9): CAPTURE_NAMES, a camera_ / video_ / audio_ /
+        //     rtsp_ / stream_ / snapshot_ / mic_ / microphone_ / ... prefix or a _stream_url / _rtsp_url / ... suffix
+        //     (`stream_count` is stream configuration, which only capture devices have: evidence)
+        //  3. MEDIA recording keys only (review r10 P2): recording_* / *_recording(s) with a media token (url, uri,
+        //     stream, video, audio, clip, footage, camera, rtsp, snapshot, mic, microphone, media), record_video /
+        //     record_audio, and below a bare `recording(s)` container a url / uri / media-named key. Generic settings
+        //     (recording_interval_seconds, recording_mode, recording_retention_days, recordings.interval_seconds) are NOT
+        //     evidence: on a non-capture device they are telemetry/config, on a capture device they are allowed anyway
+        //  4. a string value starting with rtsp:// / rtsps:// / rtmp://
+        // Exception (path-specific, like the SSID keys): the DIRECT keys of a map whose own key names a VLAN map
+        // (`*vlan*`, e.g. ssid_by_vlan) may be VLAN names (the VLAN_NAMES vocabulary or a declared VLAN) — the VLAN
+        // `cameras` there is a network name, not a container; its contents are still scanned.
+        // Returns the sorted field paths (a container is reported once, its contents are not walked).
+        fn norm_key(k) { let s = snake(k); s.replace("-", "_"); s }
+        fn present(v) {
+          let t = type_of(v);
+          if t == "()" { return false; }
+          if t == "bool" { return v; }
+          if t == "string" || t == "array" || t == "map" { return v.len() > 0; }
+          true
+        }
+        fn capture_container(s) {
+          ["camera", "cameras", "video", "videos", "audio", "microphone", "microphones", "mic", "mics", "rtsp", "rtsps",
+           "rtmp", "stream", "streams", "webcam", "webcams", "cctv", "nvr", "dvr", "snapshot", "snapshots", "onvif",
+           "intercom", "doorbell_camera", "ip_camera", "livestream", "live_stream", "live_view", "liveview", "hls",
+           "mjpeg", "webrtc", "footage",
+           // review r11 P1 (Codex PR #23 round 8): generic capture / media / recorder containers
+           "capture", "captures", "media_capture", "media_captures", "media", "recorder", "recorders"].contains(s)
+            || s.ends_with("_camera") || s.ends_with("_cameras") || s.ends_with("_microphone") || s.ends_with("_microphones")
+            || s.ends_with("_mic") || s.ends_with("_webcam")
+        }
+        fn media_token(parts) {
+          for p in parts {
+            if ["url", "urls", "uri", "uris", "stream", "streams", "video", "videos", "audio", "clip", "clips", "footage",
+                "camera", "cameras", "rtsp", "rtmp", "hls", "snapshot", "snapshots", "mic", "microphone", "media"].contains(p) { return true; }
+          }
+          false
+        }
+        fn capture_name(s, in_rec) {
+          // the capability flags, and `audio_alarm` (review r11: a local siren / buzzer, a schema field, NOT capture)
+          if s == "captures_video" || s == "captures_audio" || s == "audio_alarm" { return false; }
+          if ["stream_url", "stream_urls", "rtsp_url", "rtsps_url", "rtmp_url", "hls_url", "mjpeg_url", "webrtc_url",
+              "onvif_url", "snapshot_url", "video_url", "audio_url", "camera_url", "fov_tags", "privacy_masks",
+              "record_video", "record_audio"].contains(s) { return true; }
+          for pre in ["camera_", "cameras_", "video_", "audio_", "rtsp_", "rtsps_", "rtmp_", "stream_", "streams_", "snapshot_",
+                      "mic_", "microphone_", "webcam_", "cctv_", "nvr_", "dvr_", "onvif_", "intercom_", "doorbell_camera_",
+                      "livestream_", "live_stream_", "capture_", "media_capture_", "recorder_"] { if s.starts_with(pre) { return true; } }
+          for suf in ["_stream_url", "_rtsp_url", "_snapshot_url", "_video_url", "_audio_url", "_camera_url"] { if s.ends_with(suf) { return true; } }
+          let parts = s.split("_");
+          // media recording keys only (review r10 P2)
+          if (s.starts_with("recording_") || s.starts_with("recordings_")) && media_token(parts) { return true; }
+          if (s.ends_with("_recording") || s.ends_with("_recordings")) && media_token(parts) { return true; }
+          // below a bare recording(s) container: its media location / media-named keys
+          // (review r11 P1: also its codec / path / file — `recording: {enabled: true, codec: h264, path: ...}`)
+          if in_rec && (["url", "urls", "uri", "uris", "codec", "codecs", "path", "paths", "file", "files"].contains(s) || media_token(parts)) { return true; }
+          false
+        }
+        fn is_rtsp_value(x) {
+          if type_of(x) != "string" { return false; }
+          let lx = x.to_lower();
+          lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://")
+        }
+        fn capture_fields(v, path, in_rec, vkeys, vnames) {
+          let out = [];
+          let t = type_of(v);
+          if t == "map" {
+            for k in v.keys() {
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              let x = v[k];
+              let s = norm_key(k);
+              let vlan_key = vkeys.contains(k);
+              if !vlan_key && (capture_name(s, in_rec) || (capture_container(s) && present(x))) { out.push(sub); continue; }
+              if is_rtsp_value(x) { out.push(sub + " (rtsp:// value)"); continue; }
+              if vlan_key { out += capture_fields(x, sub, in_rec, [], vnames); continue; }
+              out += capture_fields(x, sub, in_rec || s == "recording" || s == "recordings", if s.contains("vlan") { vnames } else { [] }, vnames);
+            }
+          } else if t == "array" {
+            for (x, i) in v {
+              if is_rtsp_value(x) { out.push(path + "[" + i + "] (rtsp:// value)"); continue; }
+              out += capture_fields(x, path + "[" + i + "]", in_rec, [], vnames);
+            }
+          }
+          out
+        }
+        // control characters (newline, tab, CR, NUL, DEL, ...) in any key or string value: rejected everywhere so they
+        // can never reach SQL comments, Mermaid labels, log lines or a shell; the path names the field, never the value
+        fn has_ctrl(s) { for c in s.chars() { if c < ' ' || c == '\x7f' { return true; } } false }
+        fn ctrl_scan(value, path) {
+          let errs = [];
+          let t = type_of(value);
+          if t == "map" {
+            for k in value.keys() {
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              if has_ctrl(k) { errs.push(["inventory", "key '" + sub + "' contains control characters"]); }
+              errs += ctrl_scan(value[k], sub);
+            }
+          } else if t == "array" {
+            for (v, i) in value { errs += ctrl_scan(v, path + "[" + i + "]"); }
+          } else if t == "string" && has_ctrl(value) {
+            errs.push(["inventory", "field '" + path + "' contains control characters (newline/tab/...); use single-line values"]);
+          }
+          errs
+        }
+        // rhai passes arguments by value: helpers return [result, new_errors]
+        fn entries(inv, name, required) {
+          let v = inv[name];
+          let out = [];
+          let errs = [];
+          if type_of(v) == "()" { if required { errs.push([name, "section is required"]); } return [out, errs]; }
+          if type_of(v) != "array" { errs.push([name, "must be a list"]); return [out, errs]; }
+          for (e, i) in v { if type_of(e) == "map" { out.push([i, e]); } else { errs.push([name + "[" + i + "]", "must be a mapping"]); } }
+          [out, errs]
+        }
+        fn unique_ids(section, ents, key) {
+          let errs = [];
+          let seen = #{};
+          for pair in ents {
+            let i = pair[0]; let e = pair[1];
+            let l = loc(section, i, e, key);
+            let id = e[key];
+            if type_of(id) != "string" || id == "" { errs.push([l, key + " is required"]); continue; }
+            if !is_id(id) { errs.push([l, key + " must match [a-z0-9][a-z0-9_-]*"]); }
+            if id in seen { errs.push([l, "duplicate " + key + " (first defined at " + section + "[" + seen[id] + "])"]); continue; }
+            seen[id] = i;
+          }
+          [seen, errs]
+        }
+        // positive AND finite (NaN / inf rejected: v - v == 0.0 only for finite floats)
+        fn is_pos_num(v) { (type_of(v) == "i64" && v > 0) || (type_of(v) == "f64" && v > 0.0 && v - v == 0.0) }
+
+        // ---------- vocabulary ----------
+        let VLAN_NAMES = ["mgmt", "iot", "cameras", "guest"];
+        let ROUTE_TARGETS = ["mgmt", "iot", "cameras", "guest", "internet"];
+        let PROTOCOLS = ["zigbee", "zwave", "wifi", "poe", "ethernet", "wired", "wired_relay", "usb", "thread", "ble"];
+        let IP_PROTOCOLS = ["wifi", "poe", "ethernet"];
+        let LINK_MEDIA = ["ethernet", "poe", "wifi", "zigbee", "zwave", "usb", "wired", "wan", "thread", "ble"];
+        let ROOM_KINDS = ["guest_room", "common", "utility", "exterior", "staff"];
+        let CAPTURE_TYPES = ["camera", "doorbell_camera", "microphone"];
+        // Controlled device-type vocabulary (review r4 P2): an unknown or misspelled type (webcam, camra, ...) is an error,
+        // so the guest-room capture ban cannot be bypassed by naming. A new type is added here deliberately, together
+        // with its capture class (CAPTURE_TYPES) when it records video/audio. Any device may also declare
+        // captures_video / captures_audio: true, which makes it a capture device for the guest-room rule.
+        let DEVICE_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller",
+                            "io_module", "hvac", "lock", "water_leak", "water_valve", "propane_detector", "gas_valve",
+                            "motion", "window_contact", "energy_monitor", "camera", "doorbell_camera", "microphone"];
+        // device types that may be the `to` (parent) end of a device link (review r5 P2)
+        let PARENT_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller", "io_module"];
+        // network infrastructure (switch / AP / router-firewall / edge box): the only link ends that may carry a trunk
+        // `vlans` list (review r6 P2); every other link is an access link with at most one `vlan`
+        let INFRA_TYPES = ["edge_box", "router", "switch", "access_point"];
+        let POWER = ["battery", "mains", "poe", "usb"];
+        // ---- explicit device schema (review r11 P1, Codex PR #23 round 8; owner-approved 2026-12-11) ----
+        // A device entry may hold ONLY these top-level fields (data-model.md "Device entry" table); any other key is an
+        // error naming the entry and the key (never the value). This replaces the capture-key denylist as the primary
+        // guard: a new container name (capture, media_capture, recording, ...) can no longer slip through. The
+        // capture-evidence scan (capture_fields) stays as defence in depth. A later spec adds a device field HERE and in
+        // data-model.md (specs 002-014 define no further inventory device keys as of 2026-12-11).
+        let DEVICE_FIELDS = ["device_id", "device_type", "room_id", "protocol", "safety_critical", "vlan", "trunk_vlans", "ip", "mac",
+                             "credential_alias", "cloud_dependency", "monitored", "heartbeat_window_minutes", "power", "install_date",
+                             "vendor", "model", "ha_entity_id", "vendor_device_ref", "ieee", "captures_video", "captures_audio",
+                             "audio_alarm", "notes", "tags", "attributes"];
+        // capture-specific schema fields (spec 009 cameras): ONLY on capture-capable devices (capture type or a
+        // captures_* flag); anywhere else they are capture evidence + an error, and in a guest room they block
+        let CAPTURE_FIELDS = ["stream_url", "snapshot_url", "fov_tags", "privacy_masks", "retention_days", "record_audio", "record_video"];
+        // SSID fields (SC-004 placeholder rules apply to every leaf): only on Wi-Fi infrastructure
+        let WIFI_FIELDS = ["ssid_guest", "ssid_iot", "ssid_mgmt", "wifi_ssid", "ssid_map", "ssid_by_vlan", "ssid_by_band", "radio"];
+        let WIFI_TYPES = ["access_point", "router"];
+        let RADIO_KEYS = ["ssid_by_band", "ssid_by_vlan", "ssid_map", "wifi_ssid"];
+        // `attributes` = free-form vendor extras: field-shaped keys, SCALAR values only (no nested maps / lists, so no
+        // capture container can hide in it), no URLs, at most 64 keys / 256 characters per string; scanned for secrets,
+        // real network data and capture evidence like everything else. On a guest-room device only these keys:
+        let GUEST_ATTRIBUTE_KEYS = ["label", "firmware_version", "hardware_version", "battery_type", "mount", "placement",
+                                    "sensitivity", "report_interval_seconds", "recording_interval_seconds"];
+        let SECTIONS = ["version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services", "devices",
+                        "network_links", "health_policy"];
+
+        let mode = workload.mode;
+        let strict = mode != "edge";
+        // keys allowed below SSID-named keys besides <PLACEHOLDER>s, each ONLY in its own field (review r9 P2): radio
+        // band ids directly under ssid_by_band, the inventory's declared VLAN names (added once it is parsed) directly
+        // under ssid_by_vlan
+        let meta = #{ bands: ["b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz"], vlans: [] };
+        let errs = [];
+        let warns = [];
+        let raw = if type_of(load_yaml.result) == "string" { load_yaml.result } else { load_yaml.data };
+        let inv = if type_of(raw) == "string" { parse_json(raw) } else { () };
+        if type_of(inv) == "map" && "__load_error__" in inv {
+          errs.push(["inventory", inv["__load_error__"]]);
+        } else if type_of(inv) != "map" {
+          errs.push(["inventory", "top level must be a mapping"]);
+        } else {
+          errs += ctrl_scan(inv, "");
+          if type_of(inv.vlans) == "array" {
+            for vl in inv.vlans { if type_of(vl) == "map" && type_of(vl.name) == "string" && vl.name != "" { meta.vlans.push(vl.name); } }
+          }
+          if inv.version != 1 { errs.push(["version", "must be 1"]); }
+          // zones
+          let r = entries(inv, "zones", true); let zents = r[0]; errs += r[1];
+          r = unique_ids("zones", zents, "zone_id"); let zones = r[0]; errs += r[1];
+          for pair in zents {
+            let l = loc("zones", pair[0], pair[1], "zone_id");
+            if type_of(pair[1].name) == "()" || pair[1].name == "" { errs.push([l, "name is required"]); }
+            errs += scan(l, pair[1], "", strict, [], meta);
+          }
+          // rooms
+          r = entries(inv, "rooms", true); let rents = r[0]; errs += r[1];
+          r = unique_ids("rooms", rents, "room_id"); let rooms_seen = r[0]; errs += r[1];
+          let rooms = #{};
+          for pair in rents {
+            let r = pair[1];
+            let l = loc("rooms", pair[0], r, "room_id");
+            if !(type_of(r.zone_id) == "string" && r.zone_id in zones) { errs.push([l, "zone_id " + show(r.zone_id) + " is not a declared zone"]); }
+            if !ROOM_KINDS.contains(r.kind) { errs.push([l, "kind " + show(r.kind) + " must be one of " + join(ROOM_KINDS, ", ")]); }
+            errs += scan(l, r, "", strict, [], meta);
+            if type_of(r.room_id) == "string" && rooms_seen[r.room_id] == pair[0] { rooms[r.room_id] = r; }
+          }
+          // vlans
+          r = entries(inv, "vlans", true); let vents = r[0]; errs += r[1];
+          r = unique_ids("vlans", vents, "name"); let vnames = r[0]; errs += r[1];
+          let vids = #{};
+          for pair in vents {
+            let v = pair[1];
+            let l = loc("vlans", pair[0], v, "name");
+            if !VLAN_NAMES.contains(v.name) { errs.push([l, "name must be one of " + join(VLAN_NAMES, ", ")]); }
+            let vid = v.vlan_id;
+            if type_of(vid) != "i64" || vid < 1 || vid > 4094 { errs.push([l, "vlan_id must be an integer 1..4094"]); }
+            else if ("" + vid) in vids { errs.push([l, "duplicate vlan_id (also used by " + show(vids["" + vid]) + ")"]); }
+            else { vids["" + vid] = v.name; }
+            let subnet = v.subnet;
+            if type_of(subnet) != "()" {
+              if type_of(subnet) != "string" { errs.push([l, "subnet must be a string"]); }
+              else if strict && !(is_doc_network(subnet) || is_angle(subnet)) { errs.push([l, "subnet must be an RFC 5737 documentation range or <PLACEHOLDER> in git"]); }
+            }
+            if "isolated" in v && type_of(v.isolated) != "bool" { errs.push([l, "isolated must be true/false"]); }
+            errs += scan(l, v, "", strict, ["subnet"], meta);
+          }
+          let vlans = [];
+          for n in vnames.keys() { if VLAN_NAMES.contains(n) { vlans.push(n); } }
+          let missing = [];
+          for n in VLAN_NAMES { if !vlans.contains(n) { missing.push(n); } }
+          if vents.len() > 0 && missing.len() > 0 { warns.push(["vlans", "expected the four VLANs mgmt, iot, cameras, guest; missing " + join(missing, ", ")]); }
+          // routes
+          r = entries(inv, "vlan_routes", false); errs += r[1];
+          for pair in r[0] {
+            let r = pair[1];
+            let l = "vlan_routes[" + pair[0] + "]";
+            for end in ["from", "to"] { if !ROUTE_TARGETS.contains(r[end]) { errs.push([l, end + " " + show(r[end]) + " must be one of " + join(ROUTE_TARGETS, ", ")]); } }
+            if r["from"] == r["to"] { errs.push([l, "from and to must differ"]); }
+            errs += scan(l, r, "", strict, [], meta);
+          }
+          // credentials
+          let creds = [];
+          let c = inv.credentials;
+          if type_of(c) == "map" {
+            for alias in c.keys() {
+              let l = "credentials " + show(alias);
+              let ok_alias = alias.len() > 0 && alias.sub_string(0, 1) >= "a" && alias.sub_string(0, 1) <= "z" && is_id(alias) && !alias.contains("-");
+              if !ok_alias { errs.push([l, "alias must match [a-z][a-z0-9_]*"]); continue; }
+              if !is_gsm_ref(c[alias], strict) {
+                errs.push([l, "value must be a Secret Manager reference " + (if strict { "gsm://<GCP_PROJECT>/<secret>" } else { "gsm://<project>/<secret>" }) + ", never a secret value"]);
+                continue;
+              }
+              creds.push(alias);
+            }
+          } else if type_of(c) != "()" { errs.push(["credentials", "must be a mapping alias -> gsm:// reference"]); }
+          // cloud services
+          r = entries(inv, "cloud_services", false); let cents = r[0]; errs += r[1];
+          r = unique_ids("cloud_services", cents, "service_id"); let clouds = r[0]; errs += r[1];
+          for pair in cents { errs += scan(loc("cloud_services", pair[0], pair[1], "service_id"), pair[1], "", strict, [], meta); }
+          // devices
+          r = entries(inv, "devices", true); let dents = r[0]; errs += r[1];
+          if dents.len() == 0 && type_of(inv.devices) == "array" { errs.push(["devices", "at least one device is required"]); }
+          r = unique_ids("devices", dents, "device_id"); let dev_ids = r[0]; errs += r[1];
+          for id in dev_ids.keys() { if id in clouds { errs.push(["devices " + show(id), "device_id collides with a cloud_services service_id"]); } }
+          let macs = #{};
+          let dtype = #{};
+          let edge_count = 0;
+          let edge_id = ();
+          for pair in dents {
+            let d = pair[1];
+            let l = loc("devices", pair[0], d, "device_id");
+            for key in ["device_type", "room_id", "protocol", "vendor", "model", "ha_entity_id", "cloud_dependency", "power",
+                        "vendor_device_ref", "ieee", "notes", "stream_url", "snapshot_url"] {
+              if type_of(d[key]) != "()" && type_of(d[key]) != "string" { errs.push([l, key + " must be a string"]); d[key] = (); }
+            }
+            // explicit device schema (review r11 P1): unknown top-level keys are rejected outright
+            for k in d.keys() {
+              if DEVICE_FIELDS.contains(k) || CAPTURE_FIELDS.contains(k) { continue; }
+              if WIFI_FIELDS.contains(k) {
+                if !WIFI_TYPES.contains(d.device_type) { errs.push([l, "SSID field '" + k + "' is only allowed on access_point / router devices"]); }
+                continue;
+              }
+              errs.push([l, "unknown field '" + key_label(k) + "' (not in the device schema, specs/001-device-inventory-topology/data-model.md; device-specific extras go in `attributes`, scalar values only)"]);
+            }
+            for key in ["tags", "fov_tags", "privacy_masks"] {
+              let x = d[key];
+              if type_of(x) != "()" {
+                let bad = type_of(x) != "array";
+                if !bad { for t in x { if type_of(t) != "string" { bad = true; } } }
+                if bad { errs.push([l, key + " must be a list of strings"]); d[key] = (); }
+              }
+            }
+            for key in ["audio_alarm", "record_audio", "record_video"] {
+              if key in d && type_of(d[key]) != "bool" { errs.push([l, key + " must be true or false"]); }
+            }
+            let rdays = d.retention_days;
+            if type_of(rdays) != "()" && !(type_of(rdays) == "i64" && rdays > 0) { errs.push([l, "retention_days must be a positive integer"]); }
+            let rad = d.radio;
+            if type_of(rad) != "()" {
+              if type_of(rad) != "map" { errs.push([l, "radio must be a mapping of " + join(RADIO_KEYS, " / ")]); }
+              else { for rk in rad.keys() { if !RADIO_KEYS.contains(rk) { errs.push([l, "radio key '" + key_label(rk) + "' is not allowed (only " + join(RADIO_KEYS, ", ") + ")"]); } } }
+            }
+            let attrs = d.attributes;
+            if type_of(attrs) != "()" {
+              if type_of(attrs) != "map" { errs.push([l, "attributes must be a mapping of scalar values"]); d.attributes = (); }
+              else {
+                let in_guest = type_of(d.room_id) == "string" && d.room_id in rooms && rooms[d.room_id].kind == "guest_room";
+                if attrs.len() > 64 { errs.push([l, "attributes may hold at most 64 keys"]); }
+                for ak in attrs.keys() {
+                  if !is_field(ak) { errs.push([l, "attributes keys must match [A-Za-z0-9_-]{1,64}"]); continue; }
+                  let al = "attributes." + ak;
+                  if in_guest && !GUEST_ATTRIBUTE_KEYS.contains(ak) {
+                    errs.push([l, "attributes key '" + ak + "' is not allowed on a guest-room device (allowed there: " + join(GUEST_ATTRIBUTE_KEYS, ", ") + ")"]);
+                    continue;
+                  }
+                  let av = attrs[ak]; let tv = type_of(av);
+                  if !(tv == "()" || tv == "string" || tv == "bool" || tv == "i64" || tv == "f64") {
+                    errs.push([l, al + " must be a scalar (string, number, boolean or null; no nested maps or lists)"]);
+                  } else if tv == "string" && av.contains("://") { errs.push([l, al + " must not hold a URL"]); }
+                  else if tv == "string" && av.len() > 256 { errs.push([l, al + " must be at most 256 characters"]); }
+                }
+              }
+            }
+            for key in ["device_type", "room_id", "protocol", "safety_critical"] {
+              if type_of(d[key]) == "()" || d[key] == "" { errs.push([l, key + (if key == "room_id" { " (room assignment)" } else { "" }) + " is required"]); }
+            }
+            if d.device_type == "edge_box" { edge_count += 1; edge_id = d.device_id; }
+            if type_of(d.device_id) == "string" { dtype[d.device_id] = d.device_type; }
+            if type_of(d.device_type) == "string" && d.device_type != "" && !DEVICE_TYPES.contains(d.device_type) {
+              errs.push([l, "device_type " + show(d.device_type) + " is not a known device type (one of " + join(DEVICE_TYPES, ", ") + ")"]);
+            }
+            for cap in ["captures_video", "captures_audio"] {
+              if cap in d && type_of(d[cap]) != "bool" { errs.push([l, cap + " must be true or false"]); }
+            }
+            // review r9 P1 / r10 P1 (Codex PR #23 rounds 6/7): capture EVIDENCE is the declared capability (capture
+            // device_type or captures_video / captures_audio: true) OR any capture field anywhere in the device entry
+            // (capture_fields above: bare containers such as camera: {url: ...}, capture-specific names, media recording
+            // keys, an rtsp:// / rtmp:// value). Capture fields on a device that is NOT declared capture-capable are an
+            // error, so the guest-room ban cannot be dodged by picking another device_type.
+            let capable = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
+            let cap_fields = capture_fields(d, "", false, [], VLAN_NAMES + meta.vlans);
+            // the capture-specific SCHEMA fields count as capture evidence whatever their name matching says (review r11:
+            // retention_days on a motion sensor)
+            for k in CAPTURE_FIELDS { if type_of(d[k]) != "()" && !cap_fields.contains(k) { cap_fields.push(k); } }
+            cap_fields.sort();
+            if cap_fields.len() > 0 && !capable {
+              errs.push([l, "capture-specific field(s) " + join(cap_fields, ", ") + " require a capture-capable device (device_type " + join(CAPTURE_TYPES, " / ") + ", or captures_video / captures_audio: true)"]);
+            }
+            let capture = capable || cap_fields.len() > 0;
+            let room = d.room_id;
+            if type_of(room) == "string" && room != "" {
+              if !(room in rooms) { errs.push([l, "room_id " + show(room) + " is not a declared room"]); }
+              else if rooms[room].kind == "guest_room" && capture {
+                errs.push([l, "cameras/audio capture devices are never allowed in a guest room (Constitution III)"]);
+              }
+            }
+            let proto = d.protocol;
+            if type_of(proto) == "string" && proto != "" && !PROTOCOLS.contains(proto) { errs.push([l, "protocol " + show(proto) + " must be one of " + join(PROTOCOLS, ", ")]); }
+            if "safety_critical" in d && type_of(d.safety_critical) != "bool" { errs.push([l, "safety_critical must be true or false"]); }
+            // vlan
+            let vlan = d.vlan;
+            if type_of(vlan) == "array" { errs.push([l, "vlan must name exactly one VLAN (use trunk_vlans for tagged uplinks)"]); }
+            else if type_of(vlan) != "()" && !vlans.contains(vlan) { errs.push([l, "vlan " + show(vlan) + " is not a declared VLAN"]); }
+            else if type_of(vlan) == "()" && IP_PROTOCOLS.contains(proto) { errs.push([l, "vlan is required for IP devices (wifi/poe/ethernet)"]); }
+            let trunk = d.trunk_vlans;
+            if type_of(trunk) != "()" {
+              let bad = type_of(trunk) != "array";
+              if !bad { for t in trunk { if !vlans.contains(t) { bad = true; } } }
+              if bad { errs.push([l, "trunk_vlans must be a list of declared VLANs"]); }
+              // review r7 P2 (Codex PR #23 round 4): a device-level trunk is only allowed on network infrastructure (the
+              // same INFRA_TYPES as trunk `vlans` on links). An end device (sensor, camera, lock, HVAC, coordinator, IO
+              // module, ...) with trunk_vlans: [guest] would otherwise sit on the guest VLAN unnoticed.
+              else if type_of(trunk) == "array" && trunk.len() > 0 && !INFRA_TYPES.contains(d.device_type) {
+                errs.push([l, "trunk_vlans is only allowed on infrastructure devices (" + join(INFRA_TYPES, ", ") + "); an end device has exactly one vlan"]);
+              }
+            }
+            // network data
+            let ip = d.ip;
+            if type_of(ip) != "()" {
+              if type_of(ip) != "string" { errs.push([l, "ip must be a quoted string"]); }
+              else if !is_angle(ip) && ip.contains(":") { errs.push([l, "IPv6 addresses are not supported yet (use the device's IPv4 address)"]); }
+              else if strict && !is_placeholder_ip(ip) { errs.push([l, "ip is not a placeholder (use 192.0.2.x / 198.51.100.x / 203.0.113.x, 10.0.X.Y or <PLACEHOLDER>; real values belong in config/devices.yaml on the edge box)"]); }
+              else if !strict && !(is_ip(ip) || is_placeholder_ip(ip)) { errs.push([l, "ip is not a valid IPv4 address"]); }
+              else if type_of(proto) == "string" && !IP_PROTOCOLS.contains(proto) { warns.push([l, "ip set on a non-IP protocol device"]); }
+            }
+            let mac = d.mac;
+            if type_of(mac) != "()" {
+              if type_of(mac) != "string" { errs.push([l, "mac must be a quoted string"]); }
+              else if strict && !is_placeholder_mac(mac) { errs.push([l, "mac is not a placeholder (use aa:bb:cc:xx:xx:xx or <PLACEHOLDER>)"]); }
+              else if !is_angle(mac) && !is_valid_mac(mac) { errs.push([l, "mac is not a valid MAC address"]); }
+              else if !is_angle(mac) {
+                let n = norm_mac(mac);
+                if n in macs { errs.push([l, "duplicate mac (same value as " + show(macs[n]) + ")"]); } else { macs[n] = d.device_id; }
+              }
+            }
+            let alias = d.credential_alias;
+            if type_of(alias) != "()" && !is_gsm_ref(alias, strict) && !creds.contains(alias) {
+              errs.push([l, "credential_alias must be a declared alias in `credentials` or a gsm://<GCP_PROJECT>/... reference (never a literal secret)"]);
+            }
+            let dep = d.cloud_dependency;
+            if type_of(dep) != "()" && !(dep in clouds) { errs.push([l, "cloud_dependency " + show(dep) + " is not a declared cloud_services entry"]); }
+            else if type_of(dep) != "()" {
+              // owner decision D5 (2026-12-10, review r5 P2): only MRCOOL HVAC units depend on mrcool-cloud and locks on
+              // lock-vendor-cloud. Anything else (a leak/propane sensor, a non-MRCOOL HVAC, a lock on the wrong cloud) is an
+              // error: a cloud-unreachable status must never replace a safety device's offline alert.
+              let vend = if type_of(d.vendor) == "string" { d.vendor.to_lower() } else { "" };
+              let allowed = (dep == "mrcool-cloud" && d.device_type == "hvac" && vend == "mrcool") || (dep == "lock-vendor-cloud" && d.device_type == "lock");
+              if !allowed { errs.push([l, "cloud_dependency " + show(dep) + " is not allowed for this device: only MRCOOL hvac devices may depend on mrcool-cloud and locks on lock-vendor-cloud (owner decision D5)"]); }
+            }
+            if "monitored" in d && type_of(d.monitored) != "bool" { errs.push([l, "monitored must be true or false"]); }
+            let hb = d.heartbeat_window_minutes;
+            if type_of(hb) != "()" && !(type_of(hb) == "i64" && hb > 0) { errs.push([l, "heartbeat_window_minutes must be a positive integer"]); }
+            if type_of(d.power) != "()" && !POWER.contains(d.power) { errs.push([l, "power must be one of " + join(POWER, ", ")]); }
+            let inst = d.install_date;
+            if type_of(inst) != "()" && !is_angle(inst) {
+              let okd = type_of(inst) == "string" && inst.len() == 10;
+              if okd { for (ch, i) in inst.chars() { if i == 4 || i == 7 { if ch != '-' { okd = false; } } else if !is_digit(ch) { okd = false; } } }
+              // a REAL calendar date (month lengths, leap years): install_date starts the new-device grace period in
+              // health_evaluate, whose RFC 3339 parser rejects impossible dates such as 2026-02-31 (grace silently lost)
+              if okd {
+                let yr = parse_int(inst.sub_string(0, 4)); let mo = parse_int(inst.sub_string(5, 2)); let dy = parse_int(inst.sub_string(8, 2));
+                // year 0001..9999 (review r7 P3): PostgreSQL `date` has no year 0000
+                if yr < 1 || mo < 1 || mo > 12 || dy < 1 || dy > mdays(yr, mo) { okd = false; }
+              }
+              if !okd { errs.push([l, "install_date must be a real calendar date YYYY-MM-DD (year 0001-9999, month length and leap years checked) or a <PLACEHOLDER>"]); }
+            }
+            errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"], meta);
+          }
+          if dents.len() > 0 && edge_count != 1 { errs.push(["devices", "exactly one device_type: edge_box is required (found " + edge_count + ")"]); }
+          // links
+          let seen_pairs = #{};
+          let up = #{}; let up_idx = #{}; let multi = #{}; let up_vlan = #{};
+          r = entries(inv, "network_links", true); errs += r[1];
+          for pair in r[0] {
+            let k = pair[1];
+            let l = "network_links[" + pair[0] + "] " + show(k["from"]) + "->" + show(k["to"]);
+            for end in ["from", "to"] {
+              let n = k[end];
+              if !(type_of(n) == "string" && (n in dev_ids || n in clouds)) { errs.push([l, end + " " + show(n) + " is not a declared device or cloud service"]); }
+            }
+            if k["from"] == k["to"] { errs.push([l, "self-link"]); }
+            if !LINK_MEDIA.contains(k.medium) { errs.push([l, "medium " + show(k.medium) + " must be one of " + join(LINK_MEDIA, ", ")]); }
+            if type_of(k.vlan) != "()" && !vlans.contains(k.vlan) { errs.push([l, "vlan " + show(k.vlan) + " is not a declared VLAN"]); }
+            if type_of(k.vlans) != "()" {
+              let bad = type_of(k.vlans) != "array";
+              if !bad { for t in k.vlans { if !vlans.contains(t) { bad = true; } } }
+              if bad { errs.push([l, "vlans must be a list of declared VLANs"]); }
+              // trunks only between infrastructure devices (review r6 P2): a `vlans` list on an end-device (or cloud)
+              // link would let a sensor/camera sit on several VLANs at once, including guest
+              let ft = if type_of(k["from"]) == "string" && k["from"] in dtype { dtype[k["from"]] } else { () };
+              let tt = if type_of(k["to"]) == "string" && k["to"] in dtype { dtype[k["to"]] } else { () };
+              if !(INFRA_TYPES.contains(ft) && INFRA_TYPES.contains(tt)) {
+                errs.push([l, "vlans (a trunk list) is only allowed on infrastructure links between " + join(INFRA_TYPES, ", ") + " devices; an end-device link is an access link with a single vlan"]);
+              }
+            }
+            if type_of(k.vlan) != "()" && type_of(k.vlans) != "()" { errs.push([l, "set either vlan (access link) or vlans (trunk), not both"]); }
+            let a = "" + k["from"]; let b = "" + k["to"];
+            let key = if a < b { a + "|" + b } else { b + "|" + a };
+            if key in seen_pairs { errs.push([l, "duplicate link (also network_links[" + seen_pairs[key] + "])"]); }
+            seen_pairs[key] = pair[0];
+            errs += scan(l, k, "", strict, [], meta);
+            // directed tree (review r4 P2): `from` is the child, `to` its parent towards the edge box (device links
+            // only; links to/from cloud services are WAN dependencies, not LAN parents)
+            if type_of(k["from"]) == "string" && type_of(k["to"]) == "string" && k["from"] in dev_ids && k["to"] in dev_ids && a != b {
+              if a == edge_id { errs.push([l, "the edge box has no parent: links point child -> parent (towards the edge box); reverse this link"]); }
+              else if a in up { if !(a in multi) { multi[a] = [up_idx[a]]; } multi[a].push(pair[0]); }
+              else { up[a] = b; up_idx[a] = pair[0]; if type_of(k.vlan) == "string" { up_vlan[a] = k.vlan; } }
+              // review r5 P2 (internally reversed component): only network infrastructure carries child devices. An
+              // end device (sensor, lock, HVAC, camera, ...) as a parent means the link points the wrong way.
+              let pt = if b in dtype { dtype[b] } else { () };
+              if a != edge_id && !PARENT_TYPES.contains(pt) {
+                errs.push([l, "parent " + show(b) + " (device_type " + show(pt) + ") cannot carry child devices: only " + join(PARENT_TYPES, ", ") + " can be a parent; links point child -> parent (reverse this link?)"]);
+              }
+            }
+          }
+          for pair in dents {
+            let id = pair[1].device_id;
+            if type_of(id) != "string" { continue; }
+            // the access link decides the effective VLAN (topology_check.yaml); a device whose own `vlan` contradicts its
+            // uplink's access `vlan` is ambiguous (e.g. declared iot, patched into guest) and blocks the load (review r6 P2)
+            let ov = pair[1].vlan;
+            if id in up_vlan && type_of(ov) == "string" && vlans.contains(ov) && up_vlan[id] != ov {
+              errs.push(["devices " + show(id), "vlan " + show(ov) + " contradicts its uplink network_links[" + up_idx[id] + "] access vlan " + show(up_vlan[id]) + "; the access link decides the effective VLAN, fix one of them"]);
+            }
+            if id in multi {
+              let refs = []; for i in multi[id] { refs.push("network_links[" + i + "]"); }
+              errs.push(["devices " + show(id), "more than one parent link (" + join(refs, ", ") + "); links point child -> parent and must form a tree towards the edge box"]);
+            }
+            // walk the single parent chain: it must END at the edge box (review r5 P2). A chain that returns to its start
+            // is a cycle; one that stops at a device without a parent (disconnected component) or runs into another
+            // cycle never reaches the edge box. Bounded by the device count.
+            if id == edge_id || edge_count != 1 { continue; }
+            let chain = [id]; let cur = id; let reached = false; let cyc = false;
+            while cur in up && chain.len() <= dents.len() {
+              cur = up[cur];
+              if cur == edge_id { reached = true; break; }
+              if cur == id { cyc = true; chain.push(cur); break; }
+              if chain.contains(cur) { chain.push(cur); break; }
+              chain.push(cur);
+            }
+            let names = []; for x in chain { names.push(if is_id(x) { x } else { "?" }); }
+            if cyc { errs.push(["devices " + show(id), "parent chain forms a cycle (" + join(names, " -> ") + ")"]); }
+            else if !reached { errs.push(["devices " + show(id), "parent chain does not reach the edge box (" + join(names, " -> ") + "); every device needs a child -> parent link chain ending at the edge box"]); }
+          }
+          // health policy
+          let pol = inv.health_policy;
+          if type_of(pol) == "map" {
+            for key in ["default_window_minutes", "safety_critical_window_minutes"] {
+              if type_of(pol[key]) != "()" && !is_pos_num(pol[key]) { errs.push(["health_policy", key + " must be a positive number"]); }
+            }
+            // same constraint as the health_evaluate workload override (review r4 P2)
+            let lb = pol.low_battery_pct;
+            if type_of(lb) != "()" && !(is_pos_num(lb) && lb <= 100) { errs.push(["health_policy", "low_battery_pct must be a number in (0, 100]"]); }
+            let bt = pol.window_minutes_by_type;
+            if type_of(bt) != "()" {
+              let bad = type_of(bt) != "map";
+              if !bad { for t in bt.keys() { if !is_pos_num(bt[t]) { bad = true; } } }
+              if bad { errs.push(["health_policy", "window_minutes_by_type must map device_type -> positive minutes"]); }
+            }
+            // new-device grace period (owner decision 2026-12-11, tunable): finite number >= 0, 0 disables it.
+            // Booleans / strings / negatives are rejected; the message never echoes the value.
+            let g = pol.new_device_grace_minutes;
+            if "new_device_grace_minutes" in pol {
+              let okg = (type_of(g) == "i64" && g >= 0) || (type_of(g) == "f64" && g >= 0.0 && g - g == 0.0);
+              if !okg { errs.push(["health_policy.new_device_grace_minutes", "must be a non-negative number of minutes (0 disables the new-device grace period)"]); }
+            }
+            errs += scan("health_policy", pol, "", strict, [], meta);
+          } else if type_of(pol) != "()" { errs.push(["health_policy", "must be a mapping"]); }
+          // unknown sections: warned AND scanned (must not smuggle secrets / real network data into git)
+          for key in inv.keys() {
+            if !SECTIONS.contains(key) {
+              warns.push([key_label(key), "unknown top-level section (ignored)"]);
+              let wrapped = #{};
+              wrapped[key] = inv[key];
+              errs += scan(key_label(key), wrapped, "", strict, [], meta);
+            }
+          }
+        }
+        let e = []; for x in errs { e.push(x[0] + ": " + x[1]); }
+        let w = []; for x in warns { w.push(x[0] + ": " + x[1]); }
+        let counts = #{};
+        if type_of(inv) == "map" {
+          for s in ["zones", "rooms", "devices", "network_links"] { counts[s] = if type_of(inv[s]) == "array" { inv[s].len() } else { 0 }; }
+        }
+        #{ ok: e.len() == 0, mode: mode, errors: e, warnings: w, counts: counts, inventory: if e.len() == 0 { inv } else { () } }

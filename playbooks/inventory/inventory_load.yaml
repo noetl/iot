@@ -1,0 +1,325 @@
+# DRAFT — local path tested against fixtures (tests/run_local.sh); the apply/notify path has never run (no DB here).
+# Inventory load (spec 001, US1 + US2, FR-001..FR-005, FR-008). Playbook-native; runs locally with noetl CLI >= 9.19:
+#
+#   noetl run playbooks/inventory/inventory_load.yaml --runtime local --set inventory=config/devices.example.yaml
+#
+# Steps:
+#   topo        kind: playbook -> topology_check.yaml (which calls inventory_validate.yaml): validation + topology,
+#               writes <out_dir>/topology.{json,mmd}
+#   plan        rhai: all-or-nothing. Invalid inventory -> {ok: false, errors, sql: ""} and NO SQL file. Valid ->
+#               one BEGIN..COMMIT script: upsert zones/rooms/devices by id, `device_added` / `room_change` /
+#               `device_updated` events and iot.device_room_history rows (computed before the row is overwritten),
+#               devices missing from the file are DEACTIVATED, never deleted (owner decision 2026-12-10; their open
+#               room assignment, alerts and tasks are closed in the same transaction), declared links replaced,
+#               segmentation violations as events + open iot.alert rows (alert, do not block); open segmentation
+#               alerts whose (node, code) is no longer violated are auto-resolved first; one inventory_load
+#               event. Literals are SQL-escaped; the correlation id must match ^[A-Za-z0-9_.:-]{1,128}$ (anything
+#               else is replaced by a derived id, never echoed).
+#   sql_text +  rhai returns plan.sql, then kind: sink writes it to <out_dir>/inventory_load.sql (out_dir defaults to
+#   write_sql   .noetl/out, git-ignored). The SQL never goes through a shell command line (Linux 128 KiB/argument).
+#   reject      rhai: when invalid and fail_on_invalid == "true" (default), fails the run with the error list
+#   apply       kind: postgres (auth pg_iot) — ONLY when apply == "true" AND the apply gate is open; never run in tests
+#   notify      kind: http to Home Assistant — ONLY when apply == "true" and there are critical segmentation alerts
+# No device or network calls in the default (apply: false) path.
+# Apply gate (review r4 P1, r5 P2), steps `load_paths` + `guard` (path_guard.yaml) + `gate`, BEFORE anything else runs:
+# apply == "true" is refused (non-zero exit, nothing written) unless mode == edge, confirm_apply == "apply-to-edge-db"
+# and the inventory, after resolving symlinks, is a regular file directly in the real <cwd>/config/ (config/ itself not a
+# symlink), not *example*, and not a byte copy of config/devices.example.yaml or a tests/fixtures/inventory file. The
+# run would otherwise deactivate every DB device missing from the file. Edge box (run from the repository root):
+#   noetl run playbooks/inventory/inventory_load.yaml --runtime local --set mode=edge --set inventory=config/devices.yaml \
+#     --set apply=true --set confirm_apply=apply-to-edge-db
+# out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment) that RESOLVES beneath the real
+# .noetl/ (no symlinked .noetl, no symlink leaving it, no symlink at an output file). Segmentation alerts are keyed
+# (device_id, kind, alert_key = code[:vlan]); `alert_raised` is written only for rows the INSERT created (RETURNING).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: inventory_load
+  path: iot/inventory/inventory_load
+  description: Validate the inventory, check segmentation, generate the idempotent upsert SQL (apply optional).
+workload:
+  inventory: config/devices.example.yaml
+  mode: git                  # git: placeholder-only; edge: config/devices.yaml on the edge box
+  correlation_id: ""
+  out_dir: .noetl/out
+  write_files: "true"
+  fail_on_invalid: "true"
+  apply: "false"             # "true" runs the SQL against Postgres (edge box only, never in tests)
+  confirm_apply: ""          # must be "apply-to-edge-db" for apply == "true"
+  pg_auth: pg_iot
+  ha_url: "http://10.0.X.Y:8123"
+  notify_service: "notify/<STAFF_NOTIFY_GROUP>"
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: load_paths } ] }
+
+  - step: load_paths
+    # (nested values of a step result reach rhai as JSON strings: `plan` parses gate.apply_gate)
+    # 1. out_dir: lexical check here (relative, under .noetl/, no '.'/'..', only [A-Za-z0-9_./-]); the canonical check
+    #    (symlinks resolved, beneath the real .noetl/) is `guard` (path_guard.yaml).
+    # 2. Apply gate part 1: mode == edge and confirm_apply == "apply-to-edge-db".
+    tool:
+      kind: rhai
+      code: |
+        fn safe_out_dir(d) {
+          if type_of(d) != "string" || d.len() == 0 || d.len() > 512 || !d.starts_with(".noetl/") { return false; }
+          for c in d.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
+          let segs = d.split("/");
+          for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
+          segs.len() >= 2 && segs[1] != ""
+        }
+        if !safe_out_dir(workload.out_dir) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
+        let b = [];
+        if workload.mode != "edge" { b.push("mode must be 'edge' (the edge box inventory, real network data)"); }
+        if workload.confirm_apply != "apply-to-edge-db" { b.push("confirm_apply must be 'apply-to-edge-db'"); }
+        #{ blockers: b }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    # canonical out_dir (stops the run when files would be written outside the real .noetl/) + apply-source check of
+    # the inventory: a regular file directly in the real <cwd>/config/ after resolving symlinks, not *example*, not a
+    # byte copy of a test fixture (review r5 P2)
+    tool:
+      kind: playbook
+      path: path_guard.yaml
+      args: { out_dir: "{{ workload.out_dir }}", out_files: "inventory_load.sql,topology.json,topology.mmd", write: "{{ workload.write_files }}", inventory: "{{ workload.inventory }}" }
+      return_result: true
+      result_step: result
+    next: { arcs: [ { step: gate } ] }
+
+  - step: gate
+    # Apply gate (review r4 P1 / r5 P2), checked BEFORE validation or any output: apply == "true" is refused (non-zero
+    # exit, nothing written) unless mode == edge, confirm_apply == "apply-to-edge-db" and the inventory passes the
+    # canonical apply-source check. Always computed, so tests can read gate.apply_gate with apply == "false".
+    tool:
+      kind: rhai
+      args: { g: "{{ guard.data }}" }
+      code: |
+        let r = parse_json(g);
+        let b = load_paths.blockers;
+        if type_of(b) == "string" { b = parse_json(b); }
+        if r.inventory_ok != true {
+          b.push("inventory must be the edge box inventory: a regular file directly in config/ after resolving symlinks (not config/devices.example.yaml or a test fixture, not a copy of one)");
+        }
+        if workload.apply == "true" && b.len() > 0 {
+          let msg = "inventory_load: apply refused:";
+          for x in b { msg += "\n  - " + x; }
+          throw msg;
+        }
+        #{ out_dir: r.out_dir, apply_ok: b.len() == 0, apply_gate: #{ ok: b.len() == 0, blockers: b } }
+    next: { arcs: [ { step: topo } ] }
+
+  - step: topo
+    tool:
+      kind: playbook
+      path: topology_check.yaml
+      args:
+        inventory: "{{ workload.inventory }}"
+        mode: "{{ workload.mode }}"
+        out_dir: "{{ workload.out_dir }}"
+        write_files: "{{ workload.write_files }}"
+      return_result: true
+      result_step: topology
+    next: { arcs: [ { step: plan } ] }
+
+  - step: plan
+    tool:
+      kind: rhai
+      args:
+        topo_json: "{{ topo.data }}"
+      code: |
+        fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
+        fn lit(v) {
+          let t = type_of(v);
+          if t == "()" { return "NULL"; }
+          if t == "bool" { return if v { "TRUE" } else { "FALSE" }; }
+          if t == "i64" || t == "f64" { return "" + v; }
+          let s = "" + v; s.replace("'", "''"); "'" + s + "'"
+        }
+        fn typed(v, t) { lit(v) + "::" + t }
+        fn arr(a) {
+          if type_of(a) != "array" || a.len() == 0 { return "'{}'::text[]"; }
+          let items = []; for x in a { items.push(lit("" + x)); }
+          "ARRAY[" + join(items, ", ") + "]::text[]"
+        }
+        fn jlit(v) { lit(to_json(v)) + "::jsonb" }
+        fn ev(dev, kind, sev, c, payload) {
+          "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nVALUES (" + lit(dev) + ", " + lit(kind) + ", " + lit(sev) + ", " + c + ", now(), " + jlit(payload) + ");"
+        }
+        fn safe_corr(v) {
+          if type_of(v) != "string" || v.len() == 0 || v.len() > 128 { return false; }
+          for c in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') { return false; } }
+          true
+        }
+        fn is_ip(s) {
+          let p = s.split(".");
+          if p.len() != 4 { return false; }
+          for x in p { if x.len() == 0 || x.len() > 3 { return false; } for c in x.chars() { if c < '0' || c > '9' { return false; } } if parse_int(x) > 255 { return false; } }
+          true
+        }
+        fn is_mac(s) {
+          let m = s.to_lower(); m.replace("-", ":");
+          if m.len() != 17 { return false; }
+          for (c, i) in m.chars() { if i % 3 == 2 { if c != ':' { return false; } } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false; } }
+          true
+        }
+
+        let topo = parse_json(topo_json);
+        if type_of(topo) != "map" || !topo.valid {
+          let errs = if type_of(topo) == "map" { topo.errors } else { ["topology/validation result missing"] };
+          return #{ ok: false, errors: errs, error_text: join(errs, "\n"), sql: "", correlation_id: (), violations: [], alerts: [], counts: #{},
+                    apply_gate: parse_json(gate.apply_gate) };
+        }
+        let inv = topo.inventory;
+        let cid = if safe_corr(workload.correlation_id) { workload.correlation_id } else { "load-" + sha256_hex(to_json(inv)).sub_string(0, 16) };
+        let c = lit(cid);
+        let out = ["-- generated by playbooks/inventory/inventory_load.yaml (spec 001); correlation_id=" + cid, "BEGIN;"];
+        let zrows = []; for z in inv.zones { zrows.push("(" + lit(z.zone_id) + ", " + lit(z.name) + ")"); }
+        if zrows.len() > 0 { out.push("INSERT INTO iot.zone (zone_id, name) VALUES\n  " + join(zrows, ",\n  ") + "\nON CONFLICT (zone_id) DO UPDATE SET name = EXCLUDED.name;"); }
+        let rrows = []; for r in inv.rooms { rrows.push("(" + lit(r.room_id) + ", " + lit(r.zone_id) + ", " + lit(r.kind) + ")"); }
+        if rrows.len() > 0 { out.push("INSERT INTO iot.room (room_id, zone_id, kind) VALUES\n  " + join(rrows, ",\n  ") + "\nON CONFLICT (room_id) DO UPDATE SET zone_id = EXCLUDED.zone_id, kind = EXCLUDED.kind;"); }
+        let COLS = ["device_type", "vendor", "model", "room_id", "protocol", "vlan", "trunk_vlans", "ip", "mac", "ha_entity_id",
+                    "credential_alias", "safety_critical", "tags", "install_date", "cloud_dependency", "monitored",
+                    "heartbeat_window_minutes", "power_source", "attributes", "active"];
+        let COLUMN_KEYS = ["device_id", "device_type", "vendor", "model", "room_id", "protocol", "vlan", "trunk_vlans", "ip", "mac",
+                           "ha_entity_id", "credential_alias", "safety_critical", "tags", "install_date", "cloud_dependency",
+                           "monitored", "heartbeat_window_minutes", "power"];
+        let ids = [];
+        for d in inv.devices {
+          ids.push(d.device_id);
+          let dev = lit(d.device_id); let room = lit(d.room_id);
+          let attrs = #{};
+          for k in d.keys() { if !COLUMN_KEYS.contains(k) { attrs[k] = d[k]; } }
+          let ip_ok = type_of(d.ip) == "string" && is_ip(d.ip);
+          let mac_ok = type_of(d.mac) == "string" && is_mac(d.mac);
+          if type_of(d.ip) == "string" && !ip_ok { attrs.ip_placeholder = d.ip; }
+          if type_of(d.mac) == "string" && !mac_ok { attrs.mac_placeholder = d.mac; }
+          let inst = d.install_date;
+          let inst_ok = type_of(inst) == "string" && !inst.starts_with("<");
+          if type_of(inst) == "string" && !inst_ok { attrs.install_date_placeholder = inst; }
+          let tags = if type_of(d.tags) == "array" { d.tags } else { [] };
+          if type_of(d.fov_tags) == "array" { for t in d.fov_tags { if !tags.contains(t) { tags.push(t); } } }
+          let mac_norm = if mac_ok { let m = d.mac.to_lower(); m.replace("-", ":"); m } else { () };
+          let vals = #{
+            device_type: typed(d.device_type, "text"), vendor: typed(d.vendor, "text"), model: typed(d.model, "text"),
+            room_id: typed(d.room_id, "text"), protocol: typed(d.protocol, "text"), vlan: typed(d.vlan, "text"),
+            trunk_vlans: arr(d.trunk_vlans), ip: typed(if ip_ok { d.ip } else { () }, "inet"), mac: typed(mac_norm, "macaddr"),
+            ha_entity_id: typed(d.ha_entity_id, "text"), credential_alias: typed(d.credential_alias, "text"),
+            safety_critical: typed(d.safety_critical == true, "boolean"), tags: arr(tags),
+            install_date: typed(if inst_ok { inst } else { () }, "date"), cloud_dependency: typed(d.cloud_dependency, "text"),
+            monitored: typed(d.monitored != false, "boolean"), heartbeat_window_minutes: typed(d.heartbeat_window_minutes, "integer"),
+            power_source: typed(d.power, "text"), attributes: jlit(attrs), active: typed(true, "boolean")
+          };
+          out.push("-- device " + dev);
+          out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT " + dev + ", 'device_added', 'info', " + c + ", now(), jsonb_build_object('room_id', " + room + ", 'source', 'inventory_load')\nWHERE NOT EXISTS (SELECT 1 FROM iot.device WHERE device_id = " + dev + ");");
+          out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT d.device_id, 'room_change', 'info', " + c + ", now(), jsonb_build_object('from_room', d.room_id, 'to_room', " + room + ", 'source', 'inventory_load')\nFROM iot.device d WHERE d.device_id = " + dev + " AND d.room_id IS DISTINCT FROM " + room + ";");
+          let cur = []; let nw = [];
+          for k in COLS { if k != "room_id" { cur.push("d." + k); nw.push(vals[k]); } }
+          out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT d.device_id, 'device_updated', 'info', " + c + ", now(), jsonb_build_object('source', 'inventory_load')\nFROM iot.device d WHERE d.device_id = " + dev + "\n  AND ROW(" + join(cur, ", ") + ")\n  IS DISTINCT FROM ROW(" + join(nw, ", ") + ");");
+          out.push("UPDATE iot.device_room_history SET valid_to = now()\nWHERE device_id = " + dev + " AND valid_to IS NULL AND room_id IS DISTINCT FROM " + room + ";");
+          let vlist = [dev]; let upd = [];
+          for k in COLS { vlist.push(vals[k]); upd.push(k + " = EXCLUDED." + k); }
+          out.push("INSERT INTO iot.device (device_id, " + join(COLS, ", ") + ")\nVALUES (" + join(vlist, ", ") + ")\nON CONFLICT (device_id) DO UPDATE SET\n  " + join(upd, ",\n  ") + ";");
+          out.push("INSERT INTO iot.device_room_history (device_id, room_id, valid_from, correlation_id)\nSELECT " + dev + ", " + room + ", now(), " + c + "\nWHERE NOT EXISTS (SELECT 1 FROM iot.device_room_history WHERE device_id = " + dev + " AND valid_to IS NULL);");
+        }
+        let idarr = arr(ids);
+        let gone = "SELECT device_id FROM iot.device WHERE active AND NOT (device_id = ANY (" + idarr + "))";
+        out.push("-- devices no longer in the inventory file are deactivated, never deleted (history is kept)");
+        out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'device_deactivated', 'warning', " + c + ", now(), jsonb_build_object('source', 'inventory_load')\nFROM iot.device WHERE active AND NOT (device_id = ANY (" + idarr + "));");
+        out.push("UPDATE iot.device_room_history SET valid_to = now()\nWHERE valid_to IS NULL AND device_id IN (" + gone + ");");
+        out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT a.device_id, 'alert_resolved', 'info', " + c + ", now(), jsonb_build_object('kind', a.kind, 'resolution', 'deactivated')\nFROM iot.alert a WHERE a.status <> 'resolved' AND a.device_id IN (" + gone + ");");
+        out.push("UPDATE iot.alert SET status = 'resolved', resolved_at = now(), resolution = 'deactivated'\nWHERE status <> 'resolved' AND device_id IN (" + gone + ");");
+        out.push("UPDATE iot.maintenance_task SET status = 'cancelled', closed_at = now(), resolution = 'deactivated'\nWHERE status = 'open' AND device_id IN (" + gone + ");");
+        out.push("UPDATE iot.device SET active = false WHERE active AND NOT (device_id = ANY (" + idarr + "));");
+        out.push("-- declared links are replaced as a set (observed/auto-discovered links keep their own source)");
+        out.push("DELETE FROM iot.network_link WHERE source = 'inventory';");
+        let lrows = [];
+        for l in inv.network_links {
+          let tags = if type_of(l.vlans) == "array" { l.vlans } else { [] };
+          lrows.push("(" + lit(l["from"]) + ", " + lit(l["to"]) + ", " + lit(l.medium) + ", " + lit(l.vlan) + ", " + arr(tags) + ", 'inventory')");
+        }
+        if lrows.len() > 0 { out.push("INSERT INTO iot.network_link (from_node, to_node, medium, vlan, vlans, source) VALUES\n  " + join(lrows, ",\n  ") + ";"); }
+        // segmentation violations: event per violation; critical ones also open an alert (owner decision: alert, don't block)
+        for x in topo.violations {
+          let node = if type_of(x.node) == "string" { x.node } else { "network" };
+          out.push(ev(node, "segmentation_violation", x.severity, c, #{ code: x.code, message: x.message, vlan: x.vlan }));
+        }
+        // Alert identity is (device_id, kind, alert_key) (review r4 P2): alert_key = the violation code, plus ":<vlan>" for
+        // network-wide violations (GUEST_REACHES_VLAN:mgmt / :iot), so several violations never collapse into one alert.
+        // Open segmentation alerts whose (node, alert_key) is no longer violated are resolved before the current set.
+        let cur_pairs = [];
+        for a in topo.alerts { cur_pairs.push("(" + lit(a.device_id) + ", " + lit(a.alert_key) + ")"); }
+        let still = if cur_pairs.len() == 0 { "TRUE" } else { "NOT ((device_id, alert_key) IN (VALUES " + join(cur_pairs, ", ") + "))" };
+        let stale = "kind = 'segmentation_violation' AND status <> 'resolved' AND " + still;
+        out.push("-- segmentation alerts whose violation is gone are resolved (current violations are re-raised below)");
+        out.push("INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_resolved', 'info', " + c + ", now(), jsonb_build_object('kind', kind, 'code', details->>'code', 'alert_key', alert_key, 'resolution', 'auto: segmentation violation no longer present')\nFROM iot.alert WHERE " + stale + ";");
+        out.push("UPDATE iot.alert SET status = 'resolved', resolved_at = now(), resolution = 'auto: segmentation violation no longer present'\nWHERE " + stale + ";");
+        // alert_raised is written only for rows the INSERT actually created (RETURNING), not on every reload
+        for a in topo.alerts {
+          out.push("WITH ins AS (\nINSERT INTO iot.alert (device_id, kind, alert_key, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + lit(a.device_id) + ", " + lit(a.kind) + ", " + lit(a.alert_key) + ", 'critical', 'open', " + c + ", now(), " + lit(a.message) + ", " + jlit(#{ code: a.code }) + ")\nON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING\nRETURNING device_id, kind, alert_key, severity, message)\nINSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_raised', severity, " + c + ", now(), jsonb_build_object('kind', kind, 'code', " + lit(a.code) + ", 'alert_key', alert_key, 'message', message)\nFROM ins;");
+        }
+        let counts = #{ zones: inv.zones.len(), rooms: inv.rooms.len(), devices: inv.devices.len(), network_links: inv.network_links.len(), violations: topo.violations.len() };
+        out.push(ev("inventory", "inventory_load", "info", c, #{ source: workload.inventory, zones: counts.zones, rooms: counts.rooms, devices: counts.devices, network_links: counts.network_links, violations: counts.violations }));
+        out.push("COMMIT;");
+        let summary = []; for a in topo.alerts { summary.push(a.message); }
+        #{ ok: true, errors: [], error_text: "", correlation_id: cid, counts: counts, violations: topo.violations,
+           alerts: topo.alerts, critical_violations: topo.alerts.len(), violation_summary: join(summary, "; "),
+           warnings: topo.warnings, apply_gate: parse_json(gate.apply_gate), sql: join(out, "\n") + "\n" }
+    next:
+      arcs:
+        - { step: sql_text, when: "{{ plan.ok and workload.write_files == 'true' }}" }
+        - { step: route, when: "{{ not (plan.ok and workload.write_files == 'true') }}" }
+
+  # The SQL is never put on a shell command line (Linux caps one argument at 128 KiB; ~60 devices already exceed it):
+  # `sql_text` returns it as the step result and `write_sql` (kind: sink) writes that result to the file verbatim.
+  - step: sql_text
+    tool: { kind: rhai, code: "plan.sql" }
+    next: { arcs: [ { step: write_sql } ] }
+
+  - step: write_sql
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ gate.out_dir }}/inventory_load.sql" } }
+    next: { arcs: [ { step: route } ] }
+
+  - step: route
+    tool: { kind: noop }
+    next:
+      arcs:
+        - { step: reject, when: "{{ not plan.ok and workload.fail_on_invalid == 'true' }}" }
+        - { step: apply, when: "{{ plan.ok and workload.apply == 'true' and gate.apply_ok }}" }
+        - { step: end, when: "{{ (plan.ok and not (workload.apply == 'true' and gate.apply_ok)) or (not plan.ok and workload.fail_on_invalid != 'true') }}" }
+
+  - step: reject
+    # All-or-nothing: no SQL was generated or written. Fails the run with the (value-free) error list.
+    tool:
+      kind: rhai
+      args:
+        error_text: "{{ plan.error_text }}"
+      code: |
+        throw "inventory rejected (nothing written):\n" + error_text;
+
+  - step: apply
+    # Edge box only (apply: "true"); never runs in tests or in the default local path. One transaction.
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: "{{ plan.sql }}"
+    next:
+      arcs:
+        - { step: notify, when: "{{ plan.critical_violations != 0 }}" }
+        - { step: end, when: "{{ plan.critical_violations == 0 }}" }
+
+  - step: notify
+    # Segmentation violations alert staff but do not block the load (owner decision 2026-12-10).
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.ha_url }}/api/services/{{ workload.notify_service }}"
+      auth: { type: bearer, credential: ha_token }   # credential alias resolved on the edge box (gsm:// in prod)
+      body:
+        title: "Network segmentation: {{ plan.critical_violations }} critical violation(s)"
+        message: "{{ plan.violation_summary }}. ref={{ plan.correlation_id }}"
+    next: { arcs: [ { step: end } ] }
+
+  - step: end
+    tool: { kind: noop }

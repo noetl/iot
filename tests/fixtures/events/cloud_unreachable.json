@@ -1,0 +1,14 @@
+{
+  "device_id": "hvac_room1_01",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:00:00Z",
+  "correlation_id": "test-corr-0104",
+  "subject": "iot.events.heartbeat.hvac_room1_01",
+  "payload": {
+    "status": "missing",
+    "last_seen_at": "2026-12-09T02:00:00Z",
+    "cloud_reachable": false,
+    "cloud_service": "mrcool-cloud",
+    "safety_critical": false
+  }
+}

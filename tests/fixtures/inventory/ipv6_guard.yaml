@@ -1,0 +1,47 @@
+# Test fixture (spec 001, SC-004, TC-001-56, Codex PR #23 round 8 / review r11 P3): raw IPv6 addresses in arbitrary
+# device attributes. tests/playbooks/spec001_suite.yaml (`prep`) replaces the __V6_*__ tokens at run time (real-looking
+# IPv6 values are never committed) and validates the result:
+#   git mode: exactly 6 errors, one per device v6_*_01 ("contains a real-looking IPv6 address"), no address echoed:
+#     ULA (notes), global compressed (notes), global full 8-group form (tags), IPv4-mapped ::ffff:<RFC 5737 quad>
+#     (notes), bracketed in a URL with a port (notes), link-local with a zone id (notes)
+#   edge mode: valid (real network data is allowed on the edge box; only the `ip` field rejects IPv6 there)
+# v6_ok_01 must stay clean in both modes: the 2001:db8::/32 documentation range (also bracketed in a URL), loopback
+# ::1, a placeholder MAC, a clock time, a ratio and a C++-style `std::fs` (the same allow rules as tests/check_repo.py).
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: v6_ula_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.40,
+      notes: "mgmt address __V6_ULA__", safety_critical: false }
+  - { device_id: v6_global_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.41,
+      notes: "__V6_GLOBAL__", safety_critical: false }
+  - { device_id: v6_full_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.42,
+      tags: [ok_tag, "__V6_FULL__"], safety_critical: false }
+  - { device_id: v6_mapped_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.43,
+      notes: "mapped __V6_MAPPED__", safety_critical: false }
+  - { device_id: v6_url_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.44,
+      notes: "http://[__V6_ULA__]:80/live", safety_critical: false }
+  - { device_id: v6_zone_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.45,
+      notes: "__V6_LINK_LOCAL__%eth0", safety_critical: false }
+  - { device_id: v6_ok_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.46,
+      notes: "doc 2001:db8::1, http://[2001:db8::10]:8080/x, loopback ::1, at 12:30:45, ratio 16:9, see std::fs",
+      tags: ["aa:bb:cc:00:00:01", "2001:db8:0:0:0:0:0:1"], safety_critical: false }
+network_links:
+  - { from: v6_ula_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_global_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_full_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_mapped_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_url_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_zone_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: v6_ok_01, to: edge-box, medium: wifi, vlan: iot }

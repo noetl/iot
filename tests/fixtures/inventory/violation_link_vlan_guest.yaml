@@ -1,0 +1,33 @@
+# Test fixture (spec 001, TC-001-34, Codex PR #23 round 3 P2): structurally valid (it loads), but the effective VLAN
+# comes from the ACCESS LINK, not from the parent. Both devices below have no own vlan and hang off an IO module on
+# the iot VLAN; their access links are tagged guest. Before round 3 they inherited iot (no alert). Placeholders only.
+#   leak_wired_01  safety-critical wired leak sensor, access link vlan guest -> SAFETY_CRITICAL_ON_GUEST_VLAN (alert, not blocking)
+#   cam_usb_01     exterior USB camera, access link vlan guest               -> CAMERA_ON_GUEST_VLAN (alert, not blocking)
+#   motion_wired_01 no link vlan                                             -> inherits iot from the IO module
+version: 1
+zones:
+  - { zone_id: utility, name: Utility }
+  - { zone_id: exterior, name: Exterior }
+rooms:
+  - { room_id: utility, zone_id: utility, kind: utility }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: io-module-utility, device_type: io_module, room_id: utility, protocol: ethernet, vlan: iot,
+      ip: 192.0.2.35, safety_critical: true }
+  - { device_id: leak_wired_01, device_type: water_leak, room_id: utility, protocol: wired, safety_critical: true }
+  - { device_id: cam_usb_01, device_type: camera, room_id: exterior, protocol: usb, safety_critical: false }
+  - { device_id: motion_wired_01, device_type: motion, room_id: utility, protocol: wired, safety_critical: false }
+network_links:
+  - { from: io-module-utility, to: edge-box, medium: ethernet, vlan: iot }
+  - { from: leak_wired_01, to: io-module-utility, medium: wired, vlan: guest }
+  - { from: cam_usb_01, to: io-module-utility, medium: usb, vlan: guest }
+  - { from: motion_wired_01, to: io-module-utility, medium: wired }

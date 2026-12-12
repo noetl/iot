@@ -1,0 +1,37 @@
+# Test fixture (spec 001, TC-001-34, Codex PR #23 round 3 P2): the access link decides the effective VLAN, so a
+# device's own `vlan` that contradicts its uplink's access `vlan` is rejected (blocking), and trunk `vlans` lists are
+# only allowed between infrastructure devices. Placeholders only.
+#   leak_room1_02    safety-critical, declares vlan iot, uplink vlan guest       -> contradiction (rejected)
+#   cam_room1_01     camera in a guest room, declares cameras, uplink guest      -> contradiction + guest-room camera
+#   motion_room1_01  end device on a trunk link vlans: [iot, guest]              -> trunk on an end-device link
+#   ap-guest-wing    AP -> edge box trunk vlans: [mgmt, iot, guest]              -> allowed (infrastructure)
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: ap-guest-wing, device_type: access_point, room_id: room-1, protocol: ethernet, vlan: mgmt,
+      trunk_vlans: [iot, cameras, guest], ip: 192.0.2.5, safety_critical: false }
+  - { device_id: leak_room1_02, device_type: water_leak, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, safety_critical: true }
+  - { device_id: cam_room1_01, device_type: camera, room_id: room-1, protocol: wifi, vlan: cameras,
+      ip: 192.0.2.70, safety_critical: false }
+  - { device_id: motion_room1_01, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.41, safety_critical: false }
+network_links:
+  - { from: ap-guest-wing, to: edge-box, medium: ethernet, vlans: [mgmt, iot, cameras, guest] }
+  - { from: leak_room1_02, to: ap-guest-wing, medium: wifi, vlan: guest }
+  - { from: cam_room1_01, to: ap-guest-wing, medium: wifi, vlan: guest }
+  - { from: motion_room1_01, to: ap-guest-wing, medium: wifi, vlans: [iot, guest] }

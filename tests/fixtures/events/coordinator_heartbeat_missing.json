@@ -1,0 +1,13 @@
+{
+  "device_id": "zigbee-coordinator",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:00:00Z",
+  "correlation_id": "test-corr-0103",
+  "subject": "iot.events.heartbeat.zigbee-coordinator",
+  "payload": {
+    "status": "missing",
+    "last_seen_at": "2026-12-09T02:30:00Z",
+    "expected_interval_s": 60,
+    "safety_critical": false
+  }
+}

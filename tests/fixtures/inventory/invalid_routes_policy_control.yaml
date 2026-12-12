@@ -1,0 +1,39 @@
+# Test fixture (spec 001, TC-001-02/12, review round 3 P3-3/P3-5): secrets hidden in `vlan_routes` and
+# `health_policy` (both sections are scanned like every other one) and control characters (newline, tab) inside
+# inventory strings, which are rejected so they can never reach SQL, Mermaid or a shell. Values are placeholders.
+# Expected errors:
+#   vlan_routes[1]: field 'admin_pass' looks like a literal secret
+#   health_policy: field 'notify_token' looks like a literal secret
+#   inventory: field 'rooms[1].name' contains control characters
+#   inventory: field 'devices[1].notes' contains control characters
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: utility, zone_id: utility, kind: utility }
+  - { room_id: kitchen, zone_id: main-house, kind: common, name: "Kitchen\tnorth" }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: mgmt, to: iot }
+  - { from: guest, to: internet, admin_pass: "<DUMMY_VALUE_1>" }
+health_policy:
+  default_window_minutes: 60
+  notify_token: "<DUMMY_VALUE_2>"
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - device_id: leak_kitchen_01
+    device_type: water_leak
+    room_id: kitchen
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.35
+    notes: "first line\nDROP TABLE iot.device; -- second line"
+    safety_critical: true
+network_links:
+  - { from: leak_kitchen_01, to: edge-box, medium: wifi, vlan: iot }

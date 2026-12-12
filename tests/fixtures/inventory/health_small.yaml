@@ -1,0 +1,47 @@
+# Test fixture (spec 001, US3, TC-001-06..10/16/17): small valid inventory for the health evaluation cases.
+# Placeholders only. zigbee-coordinator is the parent of leak_kitchen_01 / motion_common_01 / window_room1_01;
+# hvac_room1_01 depends on the MRCOOL cloud; gateway-fw has no heartbeat source (monitored: false).
+version: 1
+zones:
+  - { zone_id: main-house, name: "Main house (owner's wing)" }   # apostrophe on purpose: SQL escaping case
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: common-room, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+credentials:
+  mrcool_api: "gsm://<GCP_PROJECT>/iot-mrcool-api"
+cloud_services:
+  - { service_id: mrcool-cloud, name: MRCOOL cloud }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: gateway-fw, device_type: router, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.1, monitored: false, safety_critical: false }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: leak_kitchen_01, device_type: water_leak, room_id: kitchen, protocol: zigbee,
+      power: battery, safety_critical: true }
+  - { device_id: motion_common_01, device_type: motion, room_id: common-room, protocol: zigbee,
+      power: battery, safety_critical: false }
+  - { device_id: window_room1_01, device_type: window_contact, room_id: room-1, protocol: zigbee,
+      power: battery, safety_critical: false }
+  - { device_id: hvac_room1_01, device_type: hvac, vendor: MRCOOL, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.33, credential_alias: mrcool_api, cloud_dependency: mrcool-cloud, safety_critical: false }
+network_links:
+  - { from: gateway-fw, to: edge-box, medium: ethernet, vlans: [mgmt, iot, cameras, guest] }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: hvac_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: leak_kitchen_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_common_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: window_room1_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: mrcool-cloud, to: gateway-fw, medium: wan }
