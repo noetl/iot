@@ -23,12 +23,42 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 
 ### Device entry
 
+**Explicit schema (review r11 P1 = Codex PR #23 round 8, owner-approved 2026-12-11).** A device entry may hold ONLY
+the fields listed in the tables below (`DEVICE_FIELDS`, `CAPTURE_FIELDS`, `WIFI_FIELDS` in
+`inventory_validate.yaml`). Any other top-level key is a validation error naming the entry and the key — `unknown field
+'<key>' (not in the device schema …)` — never the value, and the load is blocked. This replaces the capture-key
+denylist as the primary guard (new container names such as `capture`, `capture_video`, `media_capture` or
+`recording: {codec, path}` can no longer slip through); the capture-evidence scan below stays as defence in depth. A
+later spec that needs a new device field adds it to the allowlist and to this table. Specs 002–014 were checked on
+2026-12-11: only spec 009 documents per-device inventory attributes (camera zone, privacy masks, FOV tags, per-camera
+retention, VLAN), all covered by `room_id`, `privacy_masks`, `fov_tags`, `retention_days`, `vlan`; no other spec
+defines inventory device keys yet (spec 005's `ignition_risk` tag would go in `tags`).
+
+| Group | Fields (type) | Allowed on |
+|-------|---------------|------------|
+| identity / placement | `device_id`, `device_type`, `room_id`, `protocol` (strings), `safety_critical` (bool) — required | every device |
+| network | `vlan` (string), `trunk_vlans` (list; non-empty only on edge_box / router / switch / access_point), `ip`, `mac` (strings) | every device |
+| operations | `credential_alias`, `cloud_dependency`, `power`, `install_date` (strings), `monitored` (bool), `heartbeat_window_minutes` (positive int) | every device |
+| description | `vendor`, `model`, `ha_entity_id`, `vendor_device_ref`, `ieee`, `notes` (strings), `tags` (list of strings) | every device |
+| capability flags | `captures_video`, `captures_audio` (bool; `true` makes the device a capture device) | every device |
+| local alarm | `audio_alarm` (bool): the device has a local siren / buzzer (smoke / propane / leak sensors). NOT capture: exempt from the `audio_*` capture-name prefix, allowed in guest rooms | every device |
+| capture (`CAPTURE_FIELDS`) | `stream_url`, `snapshot_url` (strings), `fov_tags`, `privacy_masks` (lists of strings), `retention_days` (positive int), `record_audio`, `record_video` (bool) | capture-capable devices only (camera / doorbell_camera / microphone type or a `captures_*: true` flag). On any other device they are capture evidence + an error; in a guest room every capture device blocks the load |
+| Wi-Fi (`WIFI_FIELDS`) | `ssid_guest`, `ssid_iot`, `ssid_mgmt`, `wifi_ssid`, `ssid_map`, `ssid_by_vlan`, `ssid_by_band`, `radio` (a map holding only `ssid_by_band` / `ssid_by_vlan` / `ssid_map` / `wifi_ssid`) — SC-004 placeholder rules for every leaf and key | `access_point`, `router` only |
+| free-form extras | `attributes`: a mapping of field-shaped keys (`[A-Za-z0-9_-]{1,64}`, ≤ 64 keys) to SCALAR values only (string ≤ 256 chars, number, boolean, null — no nested maps or lists, so no capture container can hide in it), no URLs (`://`); scanned for secrets, real network data and capture evidence like every other field. On a guest-room device only `GUEST_ATTRIBUTE_KEYS`: `label`, `firmware_version`, `hardware_version`, `battery_type`, `mount`, `placement`, `sensitivity`, `report_interval_seconds`, `recording_interval_seconds` | every device (restricted keys in guest rooms) |
+
+Migration note (review r11): fixtures that used ad-hoc keys were moved to the schema — look-alike scalar keys into
+`attributes` (`valid_capture_lookalikes.yaml`, `valid_guest_motion_recording_interval.yaml` →
+`attributes.recording_interval_seconds`, `invalid_secret_keys.yaml`), cameras to `stream_url` / `retention_days` /
+`record_*`. The former nested look-alikes (`upstream: {hop}`, `telemetry: {...}`, `recordings: {...}`) are no longer
+valid at all. `inventory_load` stores every non-column field in `iot.device.attributes` (the `attributes` map as
+`attributes.attributes`).
+
 | Field | Required | Notes |
 |-------|----------|-------|
 | `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
 | `device_type` | yes | controlled vocabulary (unknown/misspelled types are validation errors): edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera, doorbell_camera, microphone. New types are added to `DEVICE_TYPES` in inventory_validate.yaml together with their capture class |
 | `captures_video`, `captures_audio` | no | booleans; `true` makes any device a capture device |
-| capture-specific fields | no | (review r9 P1) `stream_url`, `rtsp_url`, `rtmp_url`, `hls_url`, `mjpeg_url`, `webrtc_url`, `onvif_url`, `snapshot_url`, `video_url`, `audio_url`, `camera_url`, `fov_tags`, `privacy_masks`, `record_video/audio`, any key with a `camera_` / `video_` / `audio_` / `rtsp_` / `rtmp_` / `stream_` / `snapshot_` / `mic_` / `microphone_` / `webcam_` / `cctv_` / `nvr_` / `dvr_` / `onvif_` / `intercom_` / `doorbell_camera_` prefix or a `_stream_url` / `_rtsp_url` / `_snapshot_url` / `_video_url` / `_audio_url` / `_camera_url` suffix (whatever the value), and any `rtsp://` / `rtsps://` / `rtmp://` value. (review r10 P1) A BARE capture container — `camera(s)`, `video(s)`, `audio`, `microphone(s)`, `mic(s)`, `stream(s)`, `rtsp`, `rtmp`, `webcam(s)`, `cctv`, `nvr`, `dvr`, `snapshot(s)`, `onvif`, `intercom`, `doorbell_camera`, `ip_camera`, `livestream`, `live_view`, `hls`, `mjpeg`, `webrtc`, `footage`, or a `*_camera(s)` / `*_microphone(s)` / `*_mic` / `*_webcam` name — when it holds something (non-empty map / list / string, `true`, a number; `null` / `false` / `""` / `[]` / `{}` are not evidence), e.g. `camera: {url: <CAMERA_STREAM_URL>}`. (review r10 P2) Recording keys only when about media: `recording_*` / `*_recording(s)` with a media token (url, uri, stream, video, audio, clip, footage, camera, rtsp, snapshot, mic, microphone, media) and url / uri / media-named keys below a bare `recording(s)` map; `recording_interval_seconds`, `recording_mode`, `recording_retention_days`, `recordings: {interval_seconds}` are NOT evidence. Matching: keys normalised (camelCase → snake_case, `-` → `_`, case-insensitive), whole names / prefixes / suffixes only — never substrings (`upstream`, `micro_usb`, `event_stream_topic` are fine); at any depth in maps and lists; a VLAN name (vocabulary or declared) as a direct key of a `*vlan*` map (e.g. `ssid_by_vlan.cameras`) is a network name, its contents are still scanned. Allowed ONLY on capture-capable devices (capture type or a `captures_*: true` flag): anywhere else a validation error |
+| capture evidence (defence in depth) | no | Besides the schema check above, the capture-evidence scan runs over the whole entry (unknown fields included). Review r11 adds the generic containers `capture(s)`, `media_capture(s)`, `media`, `recorder(s)`, the `capture_` / `media_capture_` / `recorder_` prefixes and codec / path / file keys below a bare `recording(s)` map. (review r9 P1) `stream_url`, `rtsp_url`, `rtmp_url`, `hls_url`, `mjpeg_url`, `webrtc_url`, `onvif_url`, `snapshot_url`, `video_url`, `audio_url`, `camera_url`, `fov_tags`, `privacy_masks`, `record_video/audio`, any key with a `camera_` / `video_` / `audio_` / `rtsp_` / `rtmp_` / `stream_` / `snapshot_` / `mic_` / `microphone_` / `webcam_` / `cctv_` / `nvr_` / `dvr_` / `onvif_` / `intercom_` / `doorbell_camera_` prefix or a `_stream_url` / `_rtsp_url` / `_snapshot_url` / `_video_url` / `_audio_url` / `_camera_url` suffix (whatever the value), and any `rtsp://` / `rtsps://` / `rtmp://` value. (review r10 P1) A BARE capture container — `camera(s)`, `video(s)`, `audio`, `microphone(s)`, `mic(s)`, `stream(s)`, `rtsp`, `rtmp`, `webcam(s)`, `cctv`, `nvr`, `dvr`, `snapshot(s)`, `onvif`, `intercom`, `doorbell_camera`, `ip_camera`, `livestream`, `live_view`, `hls`, `mjpeg`, `webrtc`, `footage`, or a `*_camera(s)` / `*_microphone(s)` / `*_mic` / `*_webcam` name — when it holds something (non-empty map / list / string, `true`, a number; `null` / `false` / `""` / `[]` / `{}` are not evidence), e.g. `camera: {url: <CAMERA_STREAM_URL>}`. (review r10 P2) Recording keys only when about media: `recording_*` / `*_recording(s)` with a media token (url, uri, stream, video, audio, clip, footage, camera, rtsp, snapshot, mic, microphone, media) and url / uri / media-named keys below a bare `recording(s)` map; `recording_interval_seconds`, `recording_mode`, `recording_retention_days`, `recordings: {interval_seconds}` are NOT evidence. Matching: keys normalised (camelCase → snake_case, `-` → `_`, case-insensitive), whole names / prefixes / suffixes only — never substrings (`upstream`, `micro_usb`, `event_stream_topic` are fine); at any depth in maps and lists; a VLAN name (vocabulary or declared) as a direct key of a `*vlan*` map (e.g. `ssid_by_vlan.cameras`) is a network name, its contents are still scanned. Allowed ONLY on capture-capable devices (capture type or a `captures_*: true` flag): anywhere else a validation error |
 | `room_id` | yes | declared room; zone is derived from the room. Capture devices — capture evidence = camera / doorbell_camera / microphone type, `captures_video`/`captures_audio: true`, OR any capture-specific field (review r9 P1: `device_type: motion` + `stream_url` counts) — never in a `guest_room` (Constitution III): validation error, the load is rejected. (A safety device on the guest VLAN only alerts, it never blocks.) |
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
@@ -41,13 +71,33 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `heartbeat_window_minutes` | no | per-device override of the policy |
 | `power` | no | battery, mains, poe, usb |
 | `install_date` | no | a real calendar date `YYYY-MM-DD` (year 0001–9999 — PostgreSQL `date` has no year 0000, so `0000-01-01` is an error; month lengths and leap years checked, the same rules as the RFC 3339 parser in health_evaluate: `2026-02-31`, `2026-04-31`, `2025-02-29` are errors, `2028-02-29` is valid) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
-| anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
+| `audio_alarm` | no | boolean, see the schema table (a local siren is not audio capture) |
+| `attributes` | no | free-form scalar extras, see the schema table |
+| anything else | — | **rejected** (review r11): `unknown field '<key>'`, the load is blocked. Non-column schema fields are stored in `iot.device.attributes`; every field is scanned for secrets and (git) real network data |
 
 Secret fields — any field named like password/secret/token/api_key/psk/lock_code/pin with a value (placeholders
 included) is rejected; `tests/check_repo.py` applies the same key vocabulary to every committed file (any value that
 is not a `<PLACEHOLDER>`/`gsm://` reference, regardless of length) and also rejects real IPv4/IPv6 addresses; token-shaped
 values and URLs with embedded credentials are rejected in both modes. Error messages name the entry and field, never
 the value.
+
+Review r11 P2 (Codex PR #23 round 8): **credentials in URL query parameters and fragments** are rejected in both modes
+(runtime) and by `tests/check_repo.py` with the same rule: every `name=value` after a `?` or `#` (separators `&`, `;`,
+`?`, so form-encoded fields inside a fragment count) whose name is secret-named — the secret-key vocabulary above
+(`token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `client_secret`, `password`, `pwd`, `pin`,
+`credential(s)`, `bearer`, …) plus `key`, `sig`, `signature`, `*_sig`, `*_signature`, `auth`, `authorization`,
+`session`, `sessionid`, `session_id`, `sid`, `pass`, `passwd`; case-insensitive, `-` read as `_`, percent-decoded — and
+whose value is not an approved placeholder (empty, `<…>`, `${…}`, `{{ … }}`, `gsm://…`, `REDACTED`, `example-` /
+`placeholder-` / `dummy-` prefixes). The message names the parameter, never the value.
+
+Review r11 P3: **raw IPv6** in any string / list / map value or key is rejected in git mode, the same rule as
+`tests/check_repo.py`: a run of hex digits / `:` / `.` with at least two colons, not glued to a word character, that
+parses as IPv6 (at most one `::`, 1–4 hex digits per group, 8 groups or fewer with `::`, an optional trailing dotted
+quad) — full, compressed, IPv4-embedded, bracketed in a URL (`[…]:port`) and with a zone id (`%eth0`) included.
+Allowed: the documentation range 2001:db8::/32 (RFC 3849), loopback `::1`, unspecified `::`. MAC addresses, clock
+times (`12:30:45`), ratios and `std::fs`-style scopes are not addresses. A bracketed IPv6 URL host is judged by this
+rule (not the IPv4 URL-host rule). Edge mode is unchanged: real IPv6 values are allowed in attributes there; only the
+`ip` field rejects IPv6 in both modes until it is supported end to end.
 
 Review r8 (Codex PR #23 round 5 P2): **mapping keys are data** under secret- and SSID-named keys, at any depth —
 `ssid_map: {<real SSID>: "<IOT_SSID>"}` is rejected in git mode and by `tests/check_repo.py`, `api_keys: {<short key>:
@@ -188,9 +238,12 @@ critical alert per device and event kind (`alert_key` = `propane` / `leak`), `de
 `details.reason` / `rc` / `response` / `state_applied` / `persisted` (`state_update` | `rejection`) / `same_transaction`
 / `timed_out`; review r9: a response that hangs past `dispatch_timeout_s` (trusted workload value, default 60, integer
 1..600) has its whole process group terminated and counts as failed (rc 124, reason `timed out`); oversized output
-(> 262144 bytes) fails closed — review r10 P2: the cap is enforced WHILE capturing (a bounded copier stores at most 262145 bytes and terminates the process group on overflow, so a faulty response cannot fill the disk), and every termination (timeout or overflow) is SIGTERM to the group, 1 s grace, then SIGKILL to the group even if the top-level process already exited (no TERM-ignoring descendant survives); success is an ALLOWLIST (exit 0, run status `ok`, result `status` absent or ok /
-success / succeeded / completed / closed / dispatched case-insensitive, `ok` absent or true, `error` absent / empty /
-false — warning, partial, valve_unverified, degraded, unknown … are failures). Written in ONE explicit transaction
+(> 262144 bytes) fails closed — review r10 P2: the cap is enforced WHILE capturing (a bounded copier stores at most 262145 bytes and terminates the process group on overflow, so a faulty response cannot fill the disk), and every termination (timeout or overflow) is SIGTERM to the group, 1 s grace, then SIGKILL to the group even if the top-level process already exited (no TERM-ignoring descendant survives); success is an ALLOWLIST (exit 0, run status `ok`, the final result an OBJECT
+(review r11 P1: a scalar such as `"valve_unverified"` or `"ok"`, an array, a number, a boolean or null →
+`result_not_object`) whose `status` is ok / success / succeeded / completed / closed / dispatched case-insensitive or,
+when `status` is absent, whose `ok` is `true` (a map with neither — `{}`, `{valve: closed}` — → `no_ok_status`: a
+safety response must say it succeeded), `ok` absent or true, `error` absent / empty / false — warning, partial,
+valve_unverified, degraded, unknown … are failures). Written in ONE explicit transaction
 (`BEGIN; … COMMIT;`, step `persist_dispatch`) together with the event / state update (valid ts) or the critical
 rejection (invalid / future ts), so `details.state_applied` describes what that same transaction does — a failed
 response never drops the event, and a crash can never leave one without the other).
@@ -201,6 +254,18 @@ they fail strict validation and do not load in the local runtime (scalar HTTP `a
 local runtime does not run). The owner deferred that refactor to a separate PR under #22 (tasks.md T048). Until then the
 ingest's dispatch of a real alarm is recorded as `safety_dispatch_failed` (exit code ≠ 0) instead of aborting the run;
 the HA-local / hardware shutoffs stay the primary safety layer (Constitution).
+
+**Bounded dispatch input (review r11 P1 = Codex PR #23 round 8).** The response receives ONLY the validated alarm field
+— propane `{ppm}`, leak `{water_leak: true}` — plus the device id, correlation id and the trusted thresholds; the event
+payload (vendor metadata of any size) is never forwarded. The serialized dispatch argument is at most 1024 characters by
+construction (asserted: if exceeded, the dispatch fails closed via a non-existent response path → `safety_dispatch_failed`,
+event still persisted). noetl 9.20 accepts a child's workload only via `--payload` / `--set` (`-i` does not reach the
+workload; there is no stdin / file form), so the bound — not a temp file — keeps the command line far below ARG_MAX.
+Inbound payloads are bounded too: a serialized payload longer than 65536 characters is never stored or forwarded as
+received — a well-formed `leak` / `propane` event keeps only its validated field (still valid, still dispatched; the
+event row carries `payload_truncated: true`, `payload_bytes`), every other oversized event (non-safety kinds, malformed
+safety events) is rejected (`payload exceeds 65536 bytes`, the `rejected` row keeps the first 4096 characters; a
+malformed safety event stays critical).
 
 ## 5. Playbook inputs and results (local runtime)
 

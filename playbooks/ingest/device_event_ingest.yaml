@@ -67,6 +67,17 @@
 #       critical rejection (invalid / future ts). Without a dispatch, `upsert_state` and `reject` are one transaction
 #       each. The response still runs before any database write.
 #     * timestamps (P2): years 0001-9999 both as written and after UTC normalisation; output zero-padded.
+#   - review r11 (Codex PR #23 round 8):
+#     * minimal dispatch input (P1): the response receives ONLY the validated alarm field (propane {ppm}, leak
+#       {water_leak: true}) + device id, correlation id and the trusted thresholds — never the event payload. The
+#       dispatch argument is <= 1024 characters by construction (asserted; beyond it the dispatch fails closed). noetl
+#       9.20 takes a child's workload only from --payload / --set (no stdin / file form), hence the bound.
+#     * bounded inbound payload (P1): > 65536 characters of serialized JSON is never stored or forwarded as received:
+#       a well-formed leak / propane event keeps only its validated field (valid, dispatched, event row marked
+#       payload_truncated / payload_bytes); any other oversized event is rejected (`payload exceeds ...`).
+#     * fail-closed result shape (P1): the response's final result must be an OBJECT with an explicit ok signal —
+#       `status` in the allowlist, or `ok: true` when `status` is absent. A scalar / array / number / boolean / null is
+#       `result_not_object`, a map without status and ok (`{}`, `{valve: closed}`) is `no_ok_status`.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -258,6 +269,20 @@ workflow:
         // alarm from a well-formed device id is dispatched even when its timestamp is invalid or > 300 s in the future
         // (clock skew / broken metadata must never prevent the shutoff); only the iot.device state update is rejected.
         let dispatch = alarm && id_ok;
+        // review r11 P1 (Codex PR #23 round 8): BOUNDED inbound payload. A serialized payload longer than
+        // MAX_PAYLOAD_CHARS (65536 characters of JSON) is never stored or forwarded as received: a well-formed safety
+        // event keeps ONLY its validated alarm field (leak: water_leak, propane: ppm) — still valid, still dispatched,
+        // the event row marked payload_truncated / payload_bytes for audit — and any other oversized event (non-safety
+        // kinds, malformed safety events) is rejected (`payload exceeds ...`; the rejected row keeps the first 4096
+        // characters as before). The alarm decision above was taken on the validated fields only.
+        let MAX_PAYLOAD_CHARS = 65536;
+        let raw_in = workload.payload;
+        let payload_bytes = (if type_of(raw_in) == "string" { raw_in } else { to_json(raw_in) }).len();
+        let payload_truncated = payload_bytes > MAX_PAYLOAD_CHARS;
+        if payload_truncated {
+          if safety && !malformed_safety { payload = if kind == "leak" { #{ water_leak: payload.water_leak } } else { #{ ppm: payload.ppm } }; }
+          else { payload = #{}; }
+        }
         let t_ms = ts_ms(workload.ts);
         let ts_ok = type_of(t_ms) != "()";
         let future = ts_ok && t_ms > now_ms + MAX_FUTURE_SKEW_MS;
@@ -267,6 +292,7 @@ workflow:
         for m in malformed { reasons.push("malformed safety event: " + m); }
         if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date, year 0001-9999 also in UTC)"); }
         if future { reasons.push("ts is more than 300 s in the future (clock skew): not applied to device state"); }
+        if payload_truncated && !(safety && !malformed_safety) { reasons.push("payload exceeds " + MAX_PAYLOAD_CHARS + " bytes (serialized JSON): not applied"); }
         // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
         let ts_raw = if type_of(workload.ts) == "string" { workload.ts } else { "" };
         let corr = if ok_corr(workload.correlation_id) { workload.correlation_id } else { "ingest-" + sha256_hex(to_json(workload.payload) + ts_raw).sub_string(0, 16) };
@@ -310,22 +336,36 @@ workflow:
         // bodies are built here (escaped) and wrapped in BEGIN; ... COMMIT; — alone (`state_tx`, `reject`) or, after a
         // safety dispatch, together with the safety_dispatch_failed record (dispatch_check)
         let ts_sql = lit(ts) + "::timestamptz";
+        // the stored event payload: as received, or (oversized safety event) the validated field + an audit marker
+        let event_payload = payload;
+        if payload_truncated { event_payload.payload_truncated = true; event_payload.payload_bytes = payload_bytes; }
         let state_body = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
-          "VALUES (" + lit(dev) + ", " + lit(knd) + ", " + lit(severity) + ", " + lit(corr) + ", " + ts_sql + ", " + jlit(payload) + ");\n" +
+          "VALUES (" + lit(dev) + ", " + lit(knd) + ", " + lit(severity) + ", " + lit(corr) + ", " + ts_sql + ", " + jlit(event_payload) + ");\n" +
           "-- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is removed\n" +
           "-- (state_remove) and the payload merged (state_patch); last_seen_at never moves into the future: LEAST(ts, now())\n" +
           "UPDATE iot.device\n   SET last_seen_at = " + (if !missing { "GREATEST(last_seen_at, LEAST(" + ts_sql + ", now()))" } else { "last_seen_at" }) + ",\n" +
           "       last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text(" + jlit(remove) + ")))\n" +
           "                      || " + jlit(patch) + "\n" +
           " WHERE device_id = " + lit(dev) + ";\n";
-        let safety_payload = if kind == "propane" && type_of(ppm) != "()" { #{ ppm: ppm } } else { payload };
+        // review r11 P1 (Codex PR #23 round 8): the safety response receives ONLY the validated alarm field —
+        // propane {ppm}, leak {water_leak: true} — never the event payload (vendor metadata of any size used to be
+        // serialised into the dispatch command line for leaks)
+        let safety_payload = if !dispatch { #{} } else if kind == "propane" { #{ ppm: ppm } } else { #{ water_leak: true } };
         // review r8: the response runs in its own `noetl run` process. Its workload overrides are ONE shell-quoted JSON
-        // argument built here from validated values only (device id [a-z0-9_-], correlation id [A-Za-z0-9_.:-], the
-        // validated reading, the trusted thresholds); the path is one of two constants
+        // argument built here from validated values only (device id [a-z0-9_-]{1,128}, correlation id
+        // [A-Za-z0-9_.:-]{1,128}, the validated reading, the trusted thresholds); the path is one of two constants.
+        // noetl 9.20 takes a child's workload only from --payload / --set (`-i` does not reach the workload, there is
+        // no stdin / file form), so the argument is kept BOUNDED instead: at most DISPATCH_ARGS_MAX characters by
+        // construction, asserted here — should it ever be exceeded, the dispatch fails closed (a non-existent response
+        // path -> non-zero exit -> safety_dispatch_failed, the event still persisted) instead of risking E2BIG
         fn sq(v) { let t = "" + v; t.replace("'", "'\\''"); "'" + t + "'" }
-        let dispatch_cmd = if dispatch {
+        let DISPATCH_ARGS_MAX = 1024;
+        let dispatch_args = to_json(#{ device_id: dev, correlation_id: corr, payload: safety_payload, warn_ppm: warn_ppm, critical_ppm: crit_ppm });
+        let dispatch_cmd = if dispatch && dispatch_args.len() <= DISPATCH_ARGS_MAX {
           #{ path: sq(if knd == "leak" { "playbooks/safety/water_leak_response.yaml" } else { "playbooks/safety/propane_leak_response.yaml" }),
-             payload: sq(to_json(#{ device_id: dev, correlation_id: corr, payload: safety_payload, warn_ppm: warn_ppm, critical_ppm: crit_ppm })) }
+             payload: sq(dispatch_args) }
+        } else if dispatch {
+          #{ path: sq("playbooks/safety/dispatch-arguments-exceed-limit.yaml"), payload: sq("{}") }
         } else { #{ path: "", payload: "" } };
         #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons, dispatch_timeout_s: dispatch_timeout_s,
            device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
@@ -333,9 +373,10 @@ workflow:
            dispatch: dispatch, reject_severity: rej_sev, reject_alert_kind: alert_kind,
            thresholds: #{ propane_warn_ppm: warn_ppm, propane_critical_ppm: crit_ppm },
            correlation_id: corr, payload: payload, safety_payload: safety_payload, dispatch_cmd: dispatch_cmd,
+           payload_bytes: payload_bytes, payload_truncated: payload_truncated,
            state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
-                   ts: ts_sql, payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
+                   ts: ts_sql, payload: jlit(event_payload), state_patch: jlit(patch), state_remove: jlit(remove),
                    state_body: state_body, state_tx: "BEGIN;\n" + state_body + "COMMIT;\n",
                    reject_body: rej, reject: "BEGIN;\n" + rej + "COMMIT;\n" } }
     next:
@@ -377,7 +418,8 @@ workflow:
     # exited holds the copier open until the deadline (then: timeout, group killed) — fails closed. GNU `timeout` is
     # not used (absent on macOS). The step always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>`,
     # `NOETL_DISPATCH_FLAGS=none|timeout|truncated|nocapture`, then the child's --json envelope.
-    # Only the validated reading (propane: {ppm}) and the TRUSTED thresholds are passed, never event-supplied levels.
+    # Only the validated alarm field (propane {ppm}, leak {water_leak: true}; review r11) and the TRUSTED thresholds are
+    # passed, never the event payload or event-supplied levels; the rendered argument is <= 1024 characters.
     tool:
       kind: shell
       command: |
@@ -485,10 +527,11 @@ workflow:
   - step: dispatch_check
     # Review r8 + r9: classify the response outcome and build the ONE transaction `persist_dispatch` runs (escaped here,
     # like `normalize`). Success needs ALL of (review r9 P1, a strict allowlist): exit code 0, no timeout / truncation,
-    # envelope status "ok", and — when final_result is a map — `status` absent or one of ok / success / succeeded /
-    # completed / closed / dispatched (case-insensitive; warning, partial, valve_unverified, degraded, unknown, a
-    # non-string ... are failures), `ok` absent or exactly true, `error` absent / empty / false. The child's own status
-    # or error text is never copied into the database (only the exit code, a reason code and the run status).
+    # envelope status "ok", final_result a MAP (review r11 P1: anything else is `result_not_object`) whose `status` is
+    # one of ok / success / succeeded / completed / closed / dispatched (case-insensitive; warning, partial,
+    # valve_unverified, degraded, unknown, a non-string ... are failures) or, when `status` is absent, `ok: true` (a map
+    # with neither is `no_ok_status`); `ok` absent or exactly true, `error` absent / empty / false. The child's own
+    # status or error text is never copied into the database (only the exit code, a reason code and the run status).
     tool:
       kind: rhai
       code: |
@@ -521,14 +564,20 @@ workflow:
         let fr = if type_of(env) == "map" { env.final_result } else { () };
         if type_of(fr) == "string" { let x = (); try { x = parse_json(fr); } catch { x = fr; } fr = x; }
         let OK_STATUS = ["ok", "success", "succeeded", "completed", "closed", "dispatched"];
+        // review r11 P1 (Codex PR #23 round 8): FAIL CLOSED on the result shape. The final result must be an OBJECT
+        // carrying an explicit ok signal: a scalar ("valve_unverified", "ok", "warning"), an array, a number, a boolean
+        // or null is `result_not_object`; a map with neither `status` nor `ok` ({} or {valve: closed}) is
+        // `no_ok_status` — a safety response has to say that it succeeded
         let fr_why = "";
-        if type_of(fr) == "map" {
+        if type_of(fr) != "map" { fr_why = "result_not_object"; }
+        else {
           let st = fr.status;
           if type_of(st) != "()" && !(type_of(st) == "string" && OK_STATUS.contains(st.to_lower())) { fr_why = "status_not_allowed"; }
           let okv = fr.ok;
           if fr_why == "" && type_of(okv) != "()" && !(type_of(okv) == "bool" && okv) { fr_why = "ok_false"; }
           let e = fr.error; let et = type_of(e);
           if fr_why == "" && !(et == "()" || (et == "string" && e == "") || (et == "bool" && !e)) { fr_why = "error_set"; }
+          if fr_why == "" && type_of(st) == "()" && type_of(okv) == "()" { fr_why = "no_ok_status"; }
         }
         let to = normalize.dispatch_timeout_s;
         let reason = if timed_out { "safety response timed out after " + to + " s (process group terminated)" }

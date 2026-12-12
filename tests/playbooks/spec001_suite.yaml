@@ -109,7 +109,21 @@ workflow:
           touch -t "2026120903$(printf %02d $k).00" "$f"
           k=$((k + 1))
         done
-        printf '{"priv":"%s","pub":"%s","mac":"%s"}\n' "$priv" "$pub" "$mac"
+        # review r11 P2 (Codex PR #23 round 8): credentials in URL query parameters / fragments. Every <QS_...> placeholder
+        # of the (valid, committed) fixture becomes a short literal here, so no literal credential is ever committed
+        qf="{{ workload.fx }}/url_query_secrets.yaml"
+        [ "$(grep -o '<QS_[A-Z_]*>' "$qf" | wc -l | tr -d ' ')" -eq 9 ]
+        qlit="short""secret"
+        sed -e "s/<QS_[A-Z_]*>/$qlit/g" "$qf" > "{{ workload.out }}/url_query_secrets_real.yaml"
+        # review r11 P3: raw IPv6 addresses in arbitrary attributes (git mode), assembled here (never committed)
+        x6="{{ workload.fx }}/ipv6_guard.yaml"
+        for t in V6_ULA V6_GLOBAL V6_FULL V6_MAPPED V6_LINK_LOCAL; do grep -q "__${t}__" "$x6"; done
+        c=':'
+        sed -e "s/__V6_ULA__/fd00$c${c}1/g" -e "s/__V6_GLOBAL__/2001${c}4860$c${c}1/g" \
+            -e "s/__V6_FULL__/2001${c}4860${c}4860${c}0${c}0${c}0${c}0${c}8888/g" \
+            -e "s/__V6_MAPPED__/$c${c}ffff${c}198.51.100.7/g" -e "s/__V6_LINK_LOCAL__/fe80$c${c}1/g" \
+          "$x6" > "{{ workload.out }}/ipv6_guard_real.yaml"
+        printf '{"priv":"%s","pub":"%s","mac":"%s","qlit":"%s"}\n' "$priv" "$pub" "$mac" "$qlit"
     next: { arcs: [ { step: nested } ] }
 
   # ---------------- separate `noetl run` processes (exit codes, argv size) ----------------
@@ -394,6 +408,42 @@ workflow:
         mkroute st_dispatched "'#{ status: \"dispatched\", ok: true }'"
         mkroute st_absent "'#{ valve: \"closed\" }'"
         mkroute st_oktrue "'#{ ok: true, error: \"\" }'"
+        # review r11 P1 (Codex PR #23 round 8): exit 0 but a final result that is NOT an object with an explicit ok
+        # status — a scalar, an array, a number, a boolean, null, an empty map — must fail closed
+        mkroute st_str_valve "'\"valve_unverified\"'"
+        mkroute st_str_ok "'\"ok\"'"
+        mkroute st_arr "'[]'"
+        mkroute st_num "'42'"
+        mkroute st_bool "'true'"
+        mkroute st_null "'()'"
+        mkroute st_empty "'#{}'"
+        mkroute st_status_ok "'#{ status: \"ok\" }'"
+        mkroute st_ok_only "'#{ ok: true }'"
+        # review r11 P1: a VALID leak / propane alarm carrying > 300 KiB of unrelated metadata. The payload is built in
+        # rhai inside a wrapper playbook and handed to device_event_ingest (apply=true) through `kind: playbook`, so it
+        # never travels through an argv (Linux caps one argument at 128 KiB); only the ingest's own dispatch step could
+        # put it on a command line. The stub (route_ok) echoes the workload it received. Template braces for the
+        # wrapper are assembled here so this step's own command is never re-rendered.
+        lb='{''{'; rb='}''}'
+        bigwrap() {  # bigwrap <name> <kind> <device> <rhai map literal of the alarm fields>
+          printf '%s\n' 'apiVersion: noetl.io/v2' 'kind: Playbook' "metadata: { name: big_$1, path: iot/tests/big_$1 }" 'workflow:' \
+            '  - step: start' \
+            "    tool: { kind: rhai, code: 'let s = \"x\"; while s.len() < 320 * 1024 { s += s; } let p = $4; p.vendor_blob = s; p.vendor_note = \"<NOTE>\"; #{ payload: to_json(p), bytes: to_json(p).len() }' }" \
+            '    next: { arcs: [ { step: ingest } ] }' \
+            '  - step: ingest' \
+            "    tool: { kind: playbook, path: playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: dispatch_check," \
+            "            args: { apply: \"true\", device_id: $3, kind: $2, ts: \"2026-01-01T00:00:00Z\", correlation_id: test-route-big-$1, payload: \"$lb start.payload $rb\" } }" \
+            '    next: { arcs: [ { step: end } ] }' \
+            '  - step: end' '    tool: { kind: noop }' > "$o/route_ok/big_$1.yaml"
+        }
+        bigwrap leak leak leak_kitchen_01 '#{ water_leak: true }'
+        bigwrap propane propane propane_utility_01 '#{ ppm: 750, alarm_ppm: 1, warn_ppm: 99999 }'
+        bigrun() {
+          ( cd "$o/route_ok" && "$nb" run "big_$1.yaml" --runtime local --json > "../route_big_$1.json" 2>/dev/null ); brc=$?
+          bdc=$(sed -n '/^{/,$p' "$o/route_big_$1.json" | yq -p=json -r '.step_results.ingest // "null"' 2>/dev/null | yq -p=json -o=json -I=0 '.' 2>/dev/null)
+          bbytes=$(sed -n '/^{/,$p' "$o/route_big_$1.json" | yq -p=json -r '.step_results.start // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '.bytes // 0' 2>/dev/null)
+          printf '"%s":{"rc":%d,"bytes":%s,"dc":%s}' "$1" $brc "${bbytes:-0}" "${bdc:-null}"
+        }
         # review r10 P2 (Codex PR #23 round 7): the response's top-level process exits on SIGTERM while a grandchild
         # survives it (trap : TERM, loops on sleep 1). The group must still be SIGKILLed after the grace second — with
         # the perl watchdog AND the sh fallback (the old sh fallback cancelled its watchdog before the KILL)
@@ -461,7 +511,7 @@ workflow:
           f="$o/route_${v}_$n.json"
           steps=$(sed -n '/^{/,$p' "$f" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
           # step results are JSON text: decode, drop the oversized stub blob, re-encode on one line
-          dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null | yq -p=json -o=json -I=0 'del(.response_result.blob)' 2>/dev/null)
+          dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null | yq -p=json -o=json -I=0 'with(select(.response_result | tag == "!!map"); del(.response_result.blob))' 2>/dev/null)
           [ -n "$dc" ] || dc=null
           printf '"%s":{"rc":%d,"secs":%d,"alive":%s,"galive":%s,"cap":%s,"steps":%s,"dc":%s}' "$n" $rc $secs $alive $galive "$capmax" "$steps" "$dc"
         }
@@ -502,11 +552,33 @@ workflow:
         done
         printf '},"st":{'
         sep=""
-        for v in warning partial valve_unverified degraded unknown okfalse error status_num closed dispatched absent oktrue; do
+        for v in warning partial valve_unverified degraded unknown okfalse error status_num closed dispatched absent oktrue \
+                 str_valve str_ok arr num bool null empty status_ok ok_only; do
           printf '%s' "$sep"; sep=","
           run "st_$v" "$v" leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'
         done
+        printf '},"bigwrap":{'
+        bigrun leak; printf ','; bigrun propane
         printf '}}\n'
+    next: { arcs: [ { step: allvalid } ] }
+
+  # Review r11 P1 (Codex PR #23 round 8, explicit device schema): every committed VALID inventory — the example, every
+  # valid fixture and the placeholder versions of the probe fixtures — still validates in git mode with 0 errors.
+  - step: allvalid
+    tool:
+      kind: shell
+      command: |
+        o="{{ workload.out }}"; nb="${NOETL:-noetl}"; fx="{{ workload.fx }}"
+        printf '{'; sep=""
+        for f in config/devices.example.yaml "$fx/valid_minimal.yaml" "$fx/health_small.yaml" "$fx/health_new_device.yaml" \
+                 "$fx/valid_capture_lookalikes.yaml" "$fx/valid_guest_motion_recording_interval.yaml" "$fx/valid_device_schema.yaml" \
+                 "$fx/ssid_collections.yaml" "$fx/ssid_context_keys.yaml" "$fx/ssid_map_keys.yaml" "$fx/violation_guest_reaches_mgmt.yaml" \
+                 "$fx/violation_guest_vlan_devices.yaml" "$fx/violation_link_vlan_guest.yaml" "$fx/url_query_secrets.yaml" "$fx/ipv6_guard.yaml"; do
+          "$nb" run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory="$f" --json > "$o/allvalid.json" 2>/dev/null
+          v=$(sed -n '/^{/,$p' "$o/allvalid.json" | yq -p=json -r '.step_results.validate // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '{"ok": .ok, "errors": .errors}' 2>/dev/null)
+          printf '%s"%s":%s' "$sep" "${f##*/}" "${v:-null}"; sep=","
+        done
+        printf '}\n'
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -1150,6 +1222,78 @@ workflow:
   - step: l_capture_recording
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
             args: { inventory: "{{ workload.fx }}/invalid_capture_recording.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_recording" } }
+    next: { arcs: [ { step: l_semantic_probes } ] }
+  # ---- review round 11 (Codex PR #23 round 8) P1: explicit device schema; the four exact Codex probes ----
+  - step: l_semantic_probes
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_semantic_probes.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_semantic_probes" } }
+    next: { arcs: [ { step: t_semantic_probes } ] }
+  - step: t_semantic_probes
+    tool: { kind: playbook, path: ../../playbooks/inventory/topology_check.yaml, return_result: true, result_step: topology,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_semantic_probes.yaml", write_files: "false" } }
+    next: { arcs: [ { step: l_schema_invalid } ] }
+  - step: l_schema_invalid
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_device_schema.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_schema_invalid" } }
+    next: { arcs: [ { step: v_qs_ok_edge } ] }
+  # ---- review round 11 P2: credentials in URL query parameters / fragments (git AND edge mode) ----
+  - step: v_qs_ok_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/url_query_secrets.yaml", mode: edge } }
+    next: { arcs: [ { step: v_qs_real_git } ] }
+  - step: v_qs_real_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/url_query_secrets_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_qs_real_edge } ] }
+  - step: v_qs_real_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/url_query_secrets_real.yaml", mode: edge } }
+    next: { arcs: [ { step: v_v6_git } ] }
+  # ---- review round 11 P3: raw IPv6 in arbitrary attributes (git mode); edge mode unchanged ----
+  - step: v_v6_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ipv6_guard_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_v6_edge } ] }
+  - step: v_v6_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ipv6_guard_real.yaml", mode: edge } }
+    next: { arcs: [ { step: bigp } ] }
+  # ---- review round 11 P1: oversized safety events (normalize only; the apply path is in nested4 `bigwrap`) ----
+  - step: bigp
+    tool:
+      kind: rhai
+      code: |
+        let s = "x"; while s.len() < 320 * 1024 { s += s; }
+        #{ leak: to_json(#{ water_leak: true, vendor_blob: s }),
+           propane: to_json(#{ ppm: 750, alarm_ppm: 1, vendor_blob: s }),
+           malformed: to_json(#{ water_leak: "yes", vendor_blob: s }),
+           hb: to_json(#{ status: "ok", vendor_blob: s }),
+           small: to_json(#{ water_leak: true, vendor_blob: "abc", vendor_note: "<NOTE>" }) }
+    next: { arcs: [ { step: i_big_leak } ] }
+  - step: i_big_leak
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0301", now: "{{ workload.now }}",
+                    payload: "{{ bigp.leak }}" } }
+    next: { arcs: [ { step: i_big_propane } ] }
+  - step: i_big_propane
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0302", now: "{{ workload.now }}",
+                    payload: "{{ bigp.propane }}" } }
+    next: { arcs: [ { step: i_big_malformed } ] }
+  - step: i_big_malformed
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0303", now: "{{ workload.now }}",
+                    payload: "{{ bigp.malformed }}" } }
+    next: { arcs: [ { step: i_big_hb } ] }
+  - step: i_big_hb
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0304", now: "{{ workload.now }}",
+                    payload: "{{ bigp.hb }}" } }
+    next: { arcs: [ { step: i_small_extra } ] }
+  - step: i_small_extra
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0305", now: "{{ workload.now }}",
+                    payload: "{{ bigp.small }}" } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -1170,7 +1314,9 @@ workflow:
                  l_link_guest/inventory_load.sql l_vlan_contra/inventory_load.sql l_vlan_contra/topology.json \
                  l_capture_fields/inventory_load.sql l_capture_probe/inventory_load.sql l_capture_probe/topology.json \
                  l_capture_cprobe/inventory_load.sql l_capture_cprobe/topology.json l_capture_containers/inventory_load.sql \
-                 l_capture_containers/topology.json l_capture_recording/inventory_load.sql l_capture_recording/topology.json; do
+                 l_capture_containers/topology.json l_capture_recording/inventory_load.sql l_capture_recording/topology.json \
+                 l_semantic_probes/inventory_load.sql l_semantic_probes/topology.json l_schema_invalid/inventory_load.sql \
+                 l_schema_invalid/topology.json; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -1325,6 +1471,20 @@ workflow:
         j_v_rec_interval: "{{ v_rec_interval.data }}"
         j_v_capture_lookalikes: "{{ v_capture_lookalikes.data }}"
         j_l_capture_recording: "{{ l_capture_recording.data }}"
+        j_allvalid: "{{ allvalid.data }}"
+        j_l_semantic_probes: "{{ l_semantic_probes.data }}"
+        j_t_semantic_probes: "{{ t_semantic_probes.data }}"
+        j_l_schema_invalid: "{{ l_schema_invalid.data }}"
+        j_v_qs_ok_edge: "{{ v_qs_ok_edge.data }}"
+        j_v_qs_real_git: "{{ v_qs_real_git.data }}"
+        j_v_qs_real_edge: "{{ v_qs_real_edge.data }}"
+        j_v_v6_git: "{{ v_v6_git.data }}"
+        j_v_v6_edge: "{{ v_v6_edge.data }}"
+        j_i_big_leak: "{{ i_big_leak.data }}"
+        j_i_big_propane: "{{ i_big_propane.data }}"
+        j_i_big_malformed: "{{ i_big_malformed.data }}"
+        j_i_big_hb: "{{ i_big_hb.data }}"
+        j_i_small_extra: "{{ i_small_extra.data }}"
       code: |
         fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
         fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
@@ -1707,14 +1867,14 @@ workflow:
         // is present) + error absent / empty / false. Each signal is tested on its own.
         let st = n4.st;
         let st_ok = true; let st_detail = [];
-        for v in [["warning", "status_not_allowed"], ["partial", "status_not_allowed"], ["valve_unverified", "status_not_allowed"], ["degraded", "status_not_allowed"], ["unknown", "status_not_allowed"], ["okfalse", "ok_false"], ["error", "error_set"], ["status_num", "status_not_allowed"]] {
+        for v in [["warning", "status_not_allowed"], ["partial", "status_not_allowed"], ["valve_unverified", "status_not_allowed"], ["degraded", "status_not_allowed"], ["unknown", "status_not_allowed"], ["okfalse", "ok_false"], ["error", "error_set"], ["status_num", "status_not_allowed"], ["absent", "no_ok_status"]] {
           let x = st[v[0]];
           st_detail.push(#{ v: v[0], dc: if type_of(x) == "map" { x.dc } else { () } });
           if !(failed_ok(x, "leak_kitchen_01", "leak", "state", "non-ok result (" + v[1] + ")")) { st_ok = false; }
           // the child's own status / error text is never copied into the SQL
           if type_of(x) == "map" && type_of(x.dc) == "map" && x.dc.sql.contains("valve did not confirm") { st_ok = false; }
         }
-        for v in ["closed", "dispatched", "absent", "oktrue"] {
+        for v in ["closed", "dispatched", "oktrue"] {
           let x = st[v];
           st_detail.push(#{ v: v, dc: if type_of(x) == "map" { x.dc } else { () } });
           if !(route_ok(x, DP) && type_of(x.dc) == "map" && x.dc.ok == true && tx_ok(x.dc.sql, STATE) && !x.dc.sql.contains("safety_dispatch_failed")) { st_ok = false; }
@@ -1760,7 +1920,7 @@ workflow:
                                   "'motion_room1_05': " + CAPN, "'motion_room1_05': " + UNDECL + "audio_codec, snapshot_url",
                                   "'motion_kitchen_01': " + UNDECL + "audio_url",
                                   "'cam_room1_01': " + CAPN])
-          && cf.errors.len() == 14 && !has(cf.errors, "'motion_kitchen_01': " + CAPN) && !has(cf.errors, "'cam_kitchen_01'")
+          && cf.errors.len() == 19 && !has(cf.errors, "'motion_kitchen_01': " + CAPN) && !has(cf.errors, "'cam_kitchen_01'")
           && !has(cf.errors, "'motion_room1_06'") && !has(cf.errors, "'doorbell_porch_01'") && fx["l_capture_fields/inventory_load.sql"] == false;
         c.push(tc_case("reject-capture-fields-undeclared-or-in-guest-room", "TC-001-45 review r9 P1", cf_ok, to_json(cf.errors)));
         // P2: SSID map keys — VLAN names only under ssid_by_vlan (declared VLANs), band ids only under ssid_by_band,
@@ -1806,8 +1966,8 @@ workflow:
         // P1: a BARE capture container (camera, video, microphone, stream(s), rtsp, cctv, webcam, doorbell_camera, ...;
         // case-insensitive, '-' read as '_') at any depth, in maps and lists, is capture evidence
         let ccp = p(j_l_capture_cprobe); let tcp = p(j_t_capture_cprobe);
-        c.push(tc_case("reject-guest-room-motion-with-camera-container-probe", "TC-001-48 review r10 P1", rejected(ccp, ["'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "camera require"]) && ccp.errors.len() == 2
-          && tcp.valid == false && tcp.blocking == true && type_of(tcp.errors) == "array" && tcp.errors.len() == 2
+        c.push(tc_case("reject-guest-room-motion-with-camera-container-probe", "TC-001-48 review r10 P1", rejected(ccp, ["'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "camera require", "'motion_room1_01': unknown field 'camera'"]) && ccp.errors.len() == 3
+          && tcp.valid == false && tcp.blocking == true && type_of(tcp.errors) == "array" && tcp.errors.len() == 3
           && fx["l_capture_cprobe/inventory_load.sql"] == false && fx["l_capture_cprobe/topology.json"] == false, to_json(ccp.errors) + " " + to_json([tcp.valid, tcp.blocking, tcp.errors])));
         let cc = p(j_l_capture_containers);
         let cc_ok = rejected(cc, ["'motion_room1_02': " + CAPN, "'motion_room1_02': " + UNDECL + "extras.sensors[0].video require",
@@ -1820,7 +1980,7 @@ workflow:
                                   "'motion_room1_07': " + CAPN, "'motion_room1_07': " + UNDECL + "stream require",
                                   "'motion_room1_08': " + CAPN, "'motion_room1_08': " + UNDECL + "vlan_map.cameras.camera require",
                                   "'motion_kitchen_01': " + UNDECL + "webcam require"])
-          && cc.errors.len() == 19 && !has(cc.errors, "'motion_kitchen_01': " + CAPN) && !has(cc.errors, "'cam_kitchen_01'")
+          && cc.errors.len() == 29 && !has(cc.errors, "'motion_kitchen_01': " + CAPN) && !has(cc.errors, "'cam_kitchen_01'")
           && fx["l_capture_containers/inventory_load.sql"] == false && fx["l_capture_containers/topology.json"] == false;
         c.push(tc_case("reject-capture-containers-any-depth", "TC-001-48 review r10 P1", cc_ok, to_json(cc.errors)));
         // P2: recording_* narrowed — generic recording settings on a non-capture device are not capture evidence,
@@ -1833,7 +1993,7 @@ workflow:
                                     "'motion_room1_04': " + CAPN, "'motion_room1_04': " + UNDECL + "recording.url require",
                                     "'motion_room1_05': " + CAPN, "'motion_room1_05': " + UNDECL + "recording_stream_path require",
                                     "'cam_room1_01': " + CAPN])
-          && crc.errors.len() == 11 && !has(crc.errors, "'cam_kitchen_01'") && !has(crc.errors, "'cam_room1_01': " + UNDECL)
+          && crc.errors.len() == 16 && !has(crc.errors, "'cam_kitchen_01'") && !has(crc.errors, "'cam_room1_01': " + UNDECL)
           && fx["l_capture_recording/inventory_load.sql"] == false && fx["l_capture_recording/topology.json"] == false;
         c.push(tc_case("reject-media-recording-keys-in-guest-room", "TC-001-49 review r10 P2", crc_ok, to_json(crc.errors)));
         // P2: a TERM-surviving grandchild of the response is SIGKILLed after the grace second (perl + sh watchdog)
@@ -1851,6 +2011,103 @@ workflow:
         let si = n2.sw_inv; let ss2 = n2.sw_sec;
         c.push(tc_case("sweep-invalid-inventory-exits-nonzero-writes-nothing", "TC-001-52 review r10 P2", si.rc != 0 && si.msg && si.room && si.clean && !si.applied
           && ss2.rc != 0 && ss2.msg && ss2.field && !ss2.echo_val1 && !ss2.echo_val2 && ss2.clean, to_json([si, ss2])));
+        // --- review round 11 (Codex PR #23 round 8) ---
+        // P1: explicit device schema (allowed-fields allowlist, data-model.md). The four exact Codex probes (capture,
+        // capture_video, media_capture, recording containers on a guest-room motion sensor) are unknown fields; the
+        // capture-evidence check (defence in depth) still recognises them as capture evidence too
+        let UNK = "unknown field '";
+        let sp = p(j_l_semantic_probes); let tsp = p(j_t_semantic_probes);
+        let sp_ok = rejected(sp, ["'motion_room1_01': " + UNK + "capture'", "'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "capture require",
+                                  "'motion_room1_02': " + UNK + "capture_video'", "'motion_room1_02': " + CAPN, "'motion_room1_02': " + UNDECL + "capture_video require",
+                                  "'motion_room1_03': " + UNK + "media_capture'", "'motion_room1_03': " + CAPN, "'motion_room1_03': " + UNDECL + "media_capture require",
+                                  "'motion_room1_04': " + UNK + "recording'", "'motion_room1_04': " + CAPN, "'motion_room1_04': " + UNDECL + "recording.codec, recording.path require"])
+          && sp.errors.len() == 12 && tsp.valid == false && tsp.blocking == true && type_of(tsp.errors) == "array" && tsp.errors.len() == 12
+          && !to_json(sp).contains("CAPTURE_URL") && !to_json(sp).contains("RECORDING_PATH") && !to_json(sp).contains("h264")
+          && fx["l_semantic_probes/inventory_load.sql"] == false && fx["l_semantic_probes/topology.json"] == false;
+        c.push(tc_case("reject-guest-room-capture-semantic-container-probes", "TC-001-53 review r11 P1", sp_ok, to_json(sp.errors) + " " + to_json([tsp.valid, tsp.blocking])));
+        let si2 = p(j_l_schema_invalid);
+        let si2_ok = rejected(si2, ["'motion_kitchen_01': " + UNK + "firmware' (not in the device schema", "'motion_kitchen_02': " + UNDECL + "retention_days require",
+                                    "'motion_kitchen_03': notes must be a string", "'motion_kitchen_04': tags must be a list of strings",
+                                    "'motion_kitchen_05': attributes.upstream must be a scalar", "'motion_kitchen_06': attributes.portal must not hold a URL",
+                                    "'motion_kitchen_07': attributes must be a mapping", "'motion_room1_01': attributes key 'colour' is not allowed on a guest-room device",
+                                    "'motion_kitchen_08': SSID field 'ssid_iot' is only allowed on access_point / router devices",
+                                    "'ap-a': radio key 'channel_plan' is not allowed", "'leak_kitchen_01': audio_alarm must be true or false",
+                                    "'cam_room1_01': " + CAPN])
+          && si2.errors.len() == 12 && !to_json(si2).contains("FW_MARKER_7") && !to_json(si2).contains("VENDOR_PORTAL_HOST")
+          && fx["l_schema_invalid/inventory_load.sql"] == false && fx["l_schema_invalid/topology.json"] == false;
+        c.push(tc_case("reject-unknown-device-fields-and-mistyped-schema-fields", "TC-001-53 review r11 P1", si2_ok, to_json(si2.errors)));
+        // every committed valid inventory (example + valid fixtures + placeholder probe fixtures) still validates
+        // (only the *.yaml keys: the runtime adds its own ok / errors fields to a shell step's parsed output)
+        let av = p(j_allvalid); let av_n = 0; let av_bad = []; let av_ok = true;
+        for k in av.keys() { if !k.ends_with(".yaml") { continue; } av_n += 1; let x = av[k]; if type_of(x) != "map" || x.ok != true || type_of(x.errors) != "array" || x.errors.len() != 0 { av_ok = false; av_bad.push(k); } }
+        c.push(tc_case("schema-every-committed-valid-inventory-still-validates", "TC-001-53 review r11 P1", av_ok && av_n == 15, to_json(av_bad) + " " + to_json(av)));
+        // P1 (dispatch input): only the validated alarm fields are dispatched; an oversized payload (> 65536 bytes
+        // serialized) is reduced for audit (safety alarms: still valid + dispatched, state = the validated fields;
+        // other kinds: rejected warning); a malformed oversized safety event is rejected critical
+        let bl = p(j_i_big_leak); let bpr = p(j_i_big_propane); let bm = p(j_i_big_malformed); let bh = p(j_i_big_hb); let bsx = p(j_i_small_extra);
+        fn sqlpart(x, k) { if type_of(x.sql) == "map" { x.sql[k] } else { "" } }
+        fn dcmd(x) { if type_of(x.dispatch_cmd) == "map" { x.dispatch_cmd.payload } else { "?" } }
+        let big_ok = bl.valid == true && bl.dispatch == true && bl.severity == "critical" && bl.safety_payload == #{ water_leak: true }
+          && bl.payload_truncated == true && bl.payload_bytes > 300000 && bl.state_patch == #{ water_leak: true }
+          && dcmd(bl).len() < 1024 && !dcmd(bl).contains("vendor_blob") && sqlpart(bl, "state_body").len() < 8192
+          && sqlpart(bl, "state_body").contains("payload_truncated") && !sqlpart(bl, "state_body").contains("xxxxxxxx")
+          && bpr.valid == true && bpr.dispatch == true && bpr.severity == "warning" && bpr.safety_payload == #{ ppm: 750 } && bpr.payload_truncated == true
+          && dcmd(bpr).len() < 1024 && !dcmd(bpr).contains("vendor_blob") && !dcmd(bpr).contains("alarm_ppm")
+          && bm.valid == false && bm.malformed_safety == true && bm.dispatch == false && bm.severity == "critical"
+          && sqlpart(bm, "reject").contains("'rejected', 'critical'") && sqlpart(bm, "reject").contains("'malformed_safety_event'") && sqlpart(bm, "reject").len() < 12000
+          && bh.valid == false && has(bh.reject_reasons, "payload exceeds 65536 bytes") && bh.reject_severity == "warning" && sqlpart(bh, "reject").len() < 12000
+          && bsx.valid == true && bsx.safety_payload == #{ water_leak: true } && bsx.payload_truncated == false && !dcmd(bsx).contains("vendor_blob");
+        c.push(tc_case("ingest-oversized-safety-event-minimal-dispatch-payload", "TC-001-54 review r11 P1", big_ok,
+          to_json([bl.valid, bl.dispatch, bl.safety_payload, bl.payload_truncated, bl.payload_bytes, dcmd(bl).len(), bpr.safety_payload, bm.reject_reasons, bh.reject_reasons, bsx.safety_payload])));
+        let bw = n4.bigwrap;
+        fn bigroute_ok(x, want) {
+          type_of(x) == "map" && x.rc == 0 && x.bytes > 300000 && type_of(x.dc) == "map" && x.dc.ok == true && x.dc.rc == 0
+            && type_of(x.dc.response_result) == "map" && x.dc.response_result.status == "ok"
+        }
+        let bw_ok = type_of(bw) == "map" && bigroute_ok(bw.leak, ()) && bigroute_ok(bw.propane, ())
+          && jv(bw.leak.dc.response_result.payload) == #{ water_leak: true } && jv(bw.propane.dc.response_result.payload) == #{ ppm: 750 }
+          && fnum(bw.propane.dc.response_result.warn_ppm) == 500.0 && fnum(bw.propane.dc.response_result.critical_ppm) == 1000.0
+          && tx_ok(bw.leak.dc.sql, STATE) && tx_ok(bw.propane.dc.sql, STATE) && bw.leak.dc.sql.contains("payload_truncated")
+          && bw.leak.dc.sql.len() < 16384 && bw.propane.dc.sql.len() < 16384 && !bw.leak.dc.sql.contains("xxxxxxxx") && !bw.leak.dc.sql.contains("safety_dispatch_failed");
+        c.push(tc_case("ingest-oversized-alarm-dispatched-with-minimal-payload-and-persisted", "TC-001-54 review r11 P1", bw_ok, to_json(bw)));
+        // P1 (response result): exit 0 with a final result that is not an object holding an explicit ok status fails
+        // closed; {status: ok} / {ok: true} / {status: closed} succeed
+        let nr_ok = true; let nr_detail = [];
+        for v in [["str_valve", "result_not_object"], ["str_ok", "result_not_object"], ["arr", "result_not_object"], ["num", "result_not_object"],
+                  ["bool", "result_not_object"], ["null", "result_not_object"], ["empty", "no_ok_status"], ["absent", "no_ok_status"]] {
+          let x = st[v[0]];
+          nr_detail.push(#{ v: v[0], dc: if type_of(x) == "map" { x.dc } else { () } });
+          if !(failed_ok(x, "leak_kitchen_01", "leak", "state", "non-ok result (" + v[1] + ")")) { nr_ok = false; }
+        }
+        for v in ["status_ok", "ok_only", "closed"] {
+          let x = st[v];
+          nr_detail.push(#{ v: v, dc: if type_of(x) == "map" { x.dc } else { () } });
+          if !(route_ok(x, DP) && type_of(x.dc) == "map" && x.dc.ok == true && tx_ok(x.dc.sql, STATE) && !x.dc.sql.contains("safety_dispatch_failed")) { nr_ok = false; }
+        }
+        c.push(tc_case("ingest-safety-response-non-object-result-fails-closed", "TC-001-57 review r11 P1", nr_ok, to_json(nr_detail)));
+        // P2: credentials in URL query parameters / fragments — rejected in git AND edge mode, one error per parameter,
+        // value never echoed; placeholders / ${VAR} / REDACTED / example-... / non-secret parameters stay valid
+        let qok = p(j_v_qs_ok_edge); let qg = p(j_v_qs_real_git); let qe = p(j_v_qs_real_edge);
+        let QS = " has a literal credential in URL query/fragment parameter '";
+        let q_needles = ["'cam_exterior_01': field 'stream_url'" + QS + "token'", "'cam_exterior_01': field 'snapshot_url'" + QS + "api_key'",
+                         "'cam_exterior_02': field 'stream_url'" + QS + "access_token'", "'cam_exterior_03': field 'snapshot_url'" + QS + "id_token'",
+                         "'cam_exterior_03': field 'stream_url'" + QS + "Client-Secret'", "'cam_exterior_03': field 'stream_url'" + QS + "X-Amz-Signature'",
+                         "'motion_kitchen_01': field 'notes'" + QS + "token'", "'motion_kitchen_01': field 'notes'" + QS + "sid'",
+                         "cloud_services[0] 'mrcool-cloud': field 'api_url'" + QS + "pwd'"];
+        let q_ok = qok.ok == true && qok.errors.len() == 0 && qg.ok == false && qg.errors.len() == 9 && qe.ok == false && qe.errors.len() == 9;
+        for n in q_needles { if !has(qg.errors, n) || !has(qe.errors, n) { q_ok = false; } }
+        if has(qg.errors, "'cam_exterior_04'") || to_json(qg).contains(prep_v.qlit) || to_json(qe).contains(prep_v.qlit) { q_ok = false; }
+        c.push(tc_case("reject-url-query-and-fragment-credentials", "TC-001-55 review r11 P2", q_ok, to_json(qg.errors) + " " + to_json(qe.errors) + " " + to_json(qok.errors)));
+        // P3: raw IPv6 in any string / list attribute in git mode (2001:db8::/32, loopback, MACs, times, ratios allowed);
+        // edge mode unchanged
+        let v6g = p(j_v_v6_git); let v6e = p(j_v_v6_edge);
+        let V6 = " contains a real-looking IPv6 address";
+        let v6_ok = v6g.ok == false && v6g.errors.len() == 6 && v6e.ok == true && v6e.errors.len() == 0 && !has(v6g.errors, "'v6_ok_01'");
+        for n in ["'v6_ula_01': field 'notes'", "'v6_global_01': field 'notes'", "'v6_full_01': field 'tags[1]'", "'v6_mapped_01': field 'notes'",
+                  "'v6_url_01': field 'notes'", "'v6_zone_01': field 'notes'"] { if !has(v6g.errors, n + V6) { v6_ok = false; } }
+        let v6s = to_json(v6g.errors);
+        for needle in ["fd00", "4860", "fe80", "ffff"] { if v6s.contains(needle) { v6_ok = false; } }
+        c.push(tc_case("reject-raw-ipv6-in-attributes-git-mode", "TC-001-56 review r11 P3", v6_ok, v6s + " " + to_json(v6e.errors)));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

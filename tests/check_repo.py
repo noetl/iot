@@ -32,6 +32,7 @@ import ipaddress
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 try:
     import yaml
@@ -227,6 +228,46 @@ DOC_PREFIXES = ((192, 0, 2), (198, 51, 100), (203, 0, 113))  # RFC 5737 document
 DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
 # IPv6 candidates: hex groups with >= 2 colons, validated with ipaddress (MACs and clock times are not valid IPv6)
 IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z_:])")
+# Review r11 P2 (Codex PR #23 round 8): credentials in URL QUERY parameters / FRAGMENTS. Every `name=value` after the
+# first `?` or `#` on a line (separators ? # & ;, so form-encoded fields inside a fragment count too) is checked; the
+# SAME rule as query_secret_params in playbooks/inventory/inventory_validate.yaml (keep both in sync): a secret-named
+# parameter (is_secret_key vocabulary + QUERY_SECRET_NAMES + *_sig / *_signature; case-insensitive, '-' read as '_',
+# percent-decoded) whose value is not an approved placeholder is reported by NAME, never by value.
+QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%\[\]-]{1,64})=([^&#;?\s\"'`]*)")
+QUERY_SECRET_NAMES = frozenset({
+    "key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd",
+    "pwd", "credential", "credentials", "bearer", "secret", "password"})
+QUERY_PLACEHOLDER_PREFIXES = ("example-", "example_", "placeholder-", "placeholder_", "dummy-", "dummy_")
+FIELD_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def is_secret_param(name: str) -> bool:
+    n = snake(unquote(name)).replace("[]", "").replace(".", "_")
+    return bool(n) and (is_secret_key(n) or n in QUERY_SECRET_NAMES or n.endswith(("_sig", "_signature")))
+
+
+def is_query_placeholder(value: str) -> bool:
+    """Approved placeholder values: empty, <...>, ${...}, {{ ... }}, gsm://..., REDACTED, example- / placeholder- /
+    dummy- prefixes (percent-decoded first)."""
+    s = unquote(value).strip()
+    if not s or s.startswith(("${", "{{", "gsm://")) or (s.startswith("<") and s.find(">") > 1):
+        return True
+    low = s.lower()
+    return low == "redacted" or low.startswith(QUERY_PLACEHOLDER_PREFIXES)
+
+
+def query_secret_params(line: str) -> list[str]:
+    starts = [i for i in (line.find("?"), line.find("#")) if i >= 0]
+    if not starts:
+        return []
+    names: list[str] = []
+    for m in QUERY_PARAM.finditer(line, min(starts)):
+        name = unquote(m.group(1))
+        if is_secret_param(name) and not is_query_placeholder(m.group(2)):
+            label = name if FIELD_NAME.match(name) else "<param>"
+            if label not in names:
+                names.append(label)
+    return names
 
 
 def ipv4_problem(line: str, m) -> str | None:
@@ -303,6 +344,8 @@ def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = Fa
         out.append("string looks like a real credential/token")
     if RTSP_CRED.search(line):
         out.append("rtsp:// URL with embedded credentials")
+    for name in query_secret_params(line):
+        out.append(f"literal credential in URL query/fragment parameter `{name}` (use <PLACEHOLDER>, ${{VAR}} or a gsm:// alias)")
     for m in IPV4.finditer(line):
         problem = ipv4_problem(line, m)
         if problem:
@@ -689,6 +732,25 @@ def selftest_scanner() -> int:
         "api_keys: {value: <VALUE>}", "token: {ref: <NOT_A_REFERENCE>}", "secrets: {name: '{{ secret.x }}'}",
         "credentials: {lock_api: {name: <VALUE>}}", "ssid_by_vlan: {guest: {name: <SSID>}}",
     ]
+    # review r11 P2 (Codex PR #23 round 8): literal credentials in URL query parameters / fragments — the exact Codex
+    # probe, multi-parameter, fragment, form-encoded fields in a fragment, case / '-' normalisation, percent-encoded
+    # names, ';' separators, and every supported secret parameter name
+    lit = "short" + "secret"
+    host = "http://" + q(192, 0, 2, 36)
+    bad += [
+        f"stream_url: {host}/live?token={lit}", f"url: {host}/snap?channel=1&api_key={lit}&size=hd",
+        f"url: https://<NVR_HOST>/view#access_token={lit}&expires_in=3600", f"url: {host}/cgi#/callback?state=1&id_token={lit}",
+        f"url: {host}/s?Client-Secret={lit}", f"url: {host}/s?X-Amz-Signature={lit}", f"see {host}/x?%74oken={lit} for more",
+        f'"{host}/x?a=1;sid={lit}"', f"u: /api/v1?page=2&key={lit}",
+    ]
+    bad += [f"u: {host}/x?{n}={lit}" for n in (
+        "token", "Token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "api-key", "key", "secret",
+        "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "sig", "signature", "session",
+        "sessionid", "session_id", "sid", "credential", "credentials", "bearer", "pin", "x_amz_sig")]
+    # review r11 P3: raw IPv6 (the runtime validator now mirrors this rule in git mode)
+    bad += ["notes: " + ":".join(["fd00", "", "1"]), "ip6: " + ":".join(["2001", "4860", "", "1"]),
+            "m: " + ":".join(["", "", "ffff", q(198, 51, 100, 7)]), "u: http://[" + ":".join(["fd00", "", "1"]) + "]:80/live",
+            "z: " + ":".join(["fe80", "", "1"]) + "%eth0", "f: " + ":".join(["2001", "4860", "4860", "0", "0", "0", "0", "8888"])]
     good = [
         "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
         'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
@@ -709,6 +771,15 @@ def selftest_scanner() -> int:
         "ssidByVlan: {mgmt: <SSID>, cameras: example-cam}", "ssid_by_band: {6ghz: REDACTED, 2_4ghz: '${SSID_IOT}'}",
         "token: {ref: 'gsm://<GCP_PROJECT>/t', type: <TOKEN_TYPE>}", "api_keys: {'<KEY_NAME>': {ref: 'gsm://<GCP_PROJECT>/k'}}",
         "credentials: {lock_api: {ref: 'gsm://<GCP_PROJECT>/lock', version: <VERSION>}}",
+        # review r11 P2: placeholder / template / REDACTED / example- values and non-secret parameters stay allowed
+        "u: http://192.0.2.36/live?token=<CAMERA_TOKEN>", "u: http://192.0.2.36/s?api_key={{ secret.cam }}&x=1",
+        "u: http://192.0.2.36/s?key=${CAM_KEY}", "u: http://192.0.2.36/s?password=REDACTED&sid=example-session",
+        "u: http://192.0.2.36/s?page=2&sort=asc", "u: http://192.0.2.36/s?token=", "u: http://192.0.2.36/s?token=%3CTOKEN%3E",
+        "u: http://192.0.2.36/s#section-2", "u: http://192.0.2.36/s?monkey=1&spin=3&channel=1",
+        "u: https://<NVR_HOST>/v#access_token=dummy-token", "a && token=x is not a URL query",
+        # review r11 P3: documentation range (also bracketed in a URL), loopback, MACs, times, ratios, C++ scopes
+        "notes: 2001:db8::1", "u: http://[2001:db8::10]:8080/x", "mac: aa:bb:cc:00:00:01", "at 12:30:45", "ratio 16:9",
+        "lo ::1", "see std::fs", "tag: 2001:db8:0:0:0:0:0:1",
     ]
     for i, line in enumerate(bad):
         if not scan_line(line):

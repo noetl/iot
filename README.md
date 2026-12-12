@@ -109,7 +109,12 @@ Add `--json` to `noetl run` to see every step result. An invalid inventory fails
 name the entry but never echo the value, and no SQL is written — this includes `device_health_sweep.yaml` (review r10:
 step `reject_invalid`; nothing evaluated, written, applied or notified). The real inventory (`config/devices.yaml`) stays on
 the edge box and is validated with `--set mode=edge`. Format:
-[data-model.md](specs/001-device-inventory-topology/data-model.md).
+[data-model.md](specs/001-device-inventory-topology/data-model.md). Device entries follow an explicit schema (review
+r11): a key that is not a documented device field is rejected (`unknown field '<key>'`); device-specific extras go in
+`attributes` (scalar values only; in guest rooms only the documented guest-room keys), capture fields
+(`stream_url`, `fov_tags`, `privacy_masks`, `retention_days`, ...) only on capture devices, SSID fields only on access
+points / routers. Literal credentials in URL query parameters / fragments (`?token=` with a value other than a `<TOKEN>` placeholder) are rejected in both modes,
+raw IPv6 addresses in git mode (2001:db8::/32 allowed).
 
 Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
 `default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes;

@@ -5,9 +5,10 @@
 #  - motion_room1_03  settings.audio_recording {enabled}    -> undeclared + guest room
 #  - motion_room1_04  recording {url}  (media key under a bare recording container) -> undeclared + guest room
 #  - motion_room1_05  recording_stream_path                 -> undeclared + guest room
-#  - cam_kitchen_01   camera with recording_mode / recording_retention_days, common room -> valid
-#  - cam_room1_01     camera with recording_mode in a guest room -> guest room only (type alone is enough)
-# Expected: load rejected; exactly 11 errors; nothing written.
+#  - cam_kitchen_01   camera with schema capture fields retention_days / record_audio, common room -> valid
+#  - cam_room1_01     camera with record_video in a guest room -> guest room only (type alone is enough)
+# Review r11 (explicit device schema): the five recording keys above are ALSO unknown device fields (+1 error each).
+# Expected: load rejected; exactly 16 errors; nothing written.
 version: 1
 zones:
   - { zone_id: guest-wing, name: Guest wing }
@@ -36,9 +37,9 @@ devices:
   - { device_id: motion_room1_05, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
       ip: 192.0.2.45, recording_stream_path: "<PATH>", safety_critical: false }
   - { device_id: cam_kitchen_01, device_type: camera, room_id: kitchen, protocol: poe, vlan: cameras,
-      ip: 192.0.2.67, recording_mode: continuous, recording_retention_days: 7, safety_critical: false }
+      ip: 192.0.2.67, retention_days: 7, record_audio: false, safety_critical: false }
   - { device_id: cam_room1_01, device_type: camera, room_id: room-1, protocol: poe, vlan: cameras,
-      ip: 192.0.2.68, recording_mode: motion, safety_critical: false }
+      ip: 192.0.2.68, record_video: true, safety_critical: false }
 network_links:
   - { from: motion_room1_01, to: edge-box, medium: wifi, vlan: iot }
   - { from: motion_room1_02, to: edge-box, medium: wifi, vlan: iot }

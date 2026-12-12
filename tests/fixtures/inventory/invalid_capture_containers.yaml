@@ -10,8 +10,9 @@
 #  - motion_room1_07  stream: "<STREAM_NAME>"                   (bare string value)    -> undeclared + guest room
 #  - motion_room1_08  vlan_map.cameras.camera {url} (VLAN-name key exempt, its contents are not) -> undeclared + guest room
 #  - motion_kitchen_01 webcam {model}, common room                                     -> undeclared only
-#  - cam_kitchen_01   camera with camera / microphone containers in a common room       -> valid
-# Expected: load rejected; exactly 19 errors; nothing written.
+#  - cam_kitchen_01   camera with schema capture fields (stream_url, record_audio) in a common room -> valid
+# Review r11 (explicit device schema): every ad-hoc container above is ALSO an unknown device field (+1 error each;
+# the capture-evidence check stays as defence in depth). Expected: load rejected; exactly 29 errors; nothing written.
 version: 1
 zones:
   - { zone_id: guest-wing, name: Guest wing }
@@ -50,7 +51,7 @@ devices:
   - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
       ip: 192.0.2.49, webcam: { model: "<MODEL>" }, safety_critical: false }
   - { device_id: cam_kitchen_01, device_type: camera, room_id: kitchen, protocol: poe, vlan: cameras,
-      ip: 192.0.2.67, camera: { url: "<CAMERA_STREAM_URL>" }, microphone: { enabled: true }, safety_critical: false }
+      ip: 192.0.2.67, stream_url: "<CAMERA_STREAM_URL>", record_audio: true, safety_critical: false }
 network_links:
   - { from: motion_room1_02, to: edge-box, medium: wifi, vlan: iot }
   - { from: motion_room1_03, to: edge-box, medium: wifi, vlan: iot }
