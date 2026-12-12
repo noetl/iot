@@ -82,7 +82,9 @@ event (payload not an object, `ppm` missing / not a finite number, `water_leak` 
 **critical** and raises a `malformed_safety_event` alert — it is never downgraded to info. A *valid* alarm (propane
 ≥ 500 ppm or `water_leak: true`) whose timestamp is invalid or more than 300 s in the future is still dispatched to
 the safety response (clock skew never blocks a shutoff); only the device-state update is rejected, logged as critical
-with a `safety_event_rejected` alert. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+with a `safety_event_rejected` alert. The response runs in its own `noetl run` process: if it fails, returns an error
+or a non-ok result, a critical `safety_dispatch_failed` event + alert is recorded and the event is still persisted
+(review r8; the response playbooks themselves await their noetl 9.20 refactor under #22). Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
 per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
 `[A-Za-z0-9_./-]`.
 

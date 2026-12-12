@@ -46,6 +46,20 @@ workflow:
         for t in SSID_LIST_REAL SSID_MAP_REAL SSID_NESTED_REAL; do grep -q "<$t>" "$sf"; done
         sed -e "s/\"<SSID_LIST_REAL>\"/$sn/" -e "s/\"<SSID_MAP_REAL>\"/${sn}Guest/" -e "s/\"<SSID_NESTED_REAL>\"/${sn}Iot/" \
           "$sf" > "{{ workload.out }}/ssid_collections_real.yaml"
+        # review r8 P2 (Codex PR #23 round 5): real-looking SSIDs as MAP KEYS + a key that is not a declared VLAN
+        kf="{{ workload.fx }}/ssid_map_keys.yaml"
+        for t in SSID_MAP_KEY SSID_VLAN_KEY SSID_NESTED_KEY; do grep -q "\"<$t>\"" "$kf"; done
+        sed -e "s/\"<SSID_MAP_KEY>\"/$sn/" -e "s/\"<SSID_VLAN_KEY>\"/lobby/" -e "s/\"<SSID_NESTED_KEY>\"/${sn}Iot/" \
+          "$kf" > "{{ workload.out }}/ssid_map_keys_real.yaml"
+        # review r8 P2: IPv4 guard — CGNAT 100.64/10 boundaries and leading-zero dotted quads (built here, never
+        # committed)
+        cg="$((99 + 1))"; ff="$((250 + 5))"
+        vf="{{ workload.fx }}/ipv4_guard.yaml"
+        for t in CGNAT_LOW CGNAT_HIGH BELOW_CGNAT ABOVE_CGNAT LEADING_ZERO LEADING_ZERO_DOC; do grep -q "@@$t@@" "$vf"; done
+        sed -e "s/@@CGNAT_LOW@@/$cg.$((60 + 4)).0.0/g" -e "s/@@CGNAT_HIGH@@/$cg.$((120 + 7)).$ff.$ff/g" \
+            -e "s/@@BELOW_CGNAT@@/$cg.$((60 + 3)).$ff.$ff/g" -e "s/@@ABOVE_CGNAT@@/$cg.$((120 + 8)).0.0/g" \
+            -e "s/@@LEADING_ZERO@@/0$((5 + 5)).000.000.00$((0 + 1))/g" -e "s/@@LEADING_ZERO_DOC@@/$((190 + 2)).000.00$((1 + 1)).0$((5 + 5))/g" \
+          "$vf" > "{{ workload.out }}/ipv4_guard.yaml"
         # new-device grace period variants (owner decision 2026-12-11): rewrite the one policy line of the fixture
         g="{{ workload.fx }}/health_new_device.yaml"; gl='  new_device_grace_minutes: 1440'
         grep -qx "$gl" "$g"
@@ -290,38 +304,73 @@ workflow:
         printf '{"rc":%d,"got":%s,"dispatch":"%s","tool":%s,"ingest_default_apply":"%s","rc_cfg":%d,"cfg_msg":%s,"rc_cfg2":%d}\n' $rc "$got" "$dispatch" "${args:-{\}}" "$dflt" $rc_cfg $cfg_msg $rc_cfg2
     next: { arcs: [ { step: nested4 } ] }
 
-  # Review round 7 P1 (Codex PR #23 round 4): the ROUTING of device_event_ingest with apply="true". The playbook is copied
-  # with only the tools of the three side-effect steps replaced (upsert_state / reject = postgres, dispatch_safety =
-  # playbook -> rhai markers); its `normalize` code and every `next` arc are the real ones. apply="true" uses the system
-  # clock, so the timestamps are: a past RFC 3339 time (valid), "bad" (invalid) and 2099 (future). executed_steps shows
-  # which steps ran and in which order: a valid alarm with a rejected timestamp must still reach dispatch_safety, and
-  # dispatch runs BEFORE any database step.
+  # Review round 7 P1 (Codex PR #23 round 4) + review round 8 (Codex PR #23 round 5 P1, in-scope part): the ROUTING and
+  # the dispatch-failure resilience of device_event_ingest with apply="true". For each variant the playbook is copied
+  # UNCHANGED except for its two postgres steps (upsert_state / reject / record_dispatch_failure -> rhai markers) into
+  # .noetl/test/route_<variant>/playbooks/ingest/, next to playbooks/safety/{water_leak,propane_leak}_response.yaml
+  # STUBS, and run from that directory: the REAL `dispatch_safety` step starts the response in a separate `noetl run`
+  # process and the REAL `dispatch_check` step classifies the outcome. Variants: ok (stub returns status ok and echoes
+  # the arguments it received), fail (stub throws -> exit 1), nonok (stub exits 0 but returns {status: error, ok:
+  # false}), missing (no response playbook at all), real (the UNCHANGED playbooks/safety/*.yaml from this repo, which
+  # the noetl 9.20 local runtime refuses to load: deferred refactor, #22). apply="true" uses the system clock, so the
+  # timestamps are: a past RFC 3339 time (valid), "bad" (invalid) and 2099 (future). executed_steps shows which steps
+  # ran and in which order; step_results.dispatch_check shows the outcome and the safety_dispatch_failed SQL.
   - step: nested4
     tool:
       kind: shell
       command: |
-        o="{{ workload.out }}"; nb="${NOETL:-noetl}"
-        rt="$o/route"; mkdir -p "$rt"
-        yq '(.workflow[] | select(.step == "upsert_state" or .step == "reject" or .step == "dispatch_safety") | .tool) |= {"kind": "rhai", "code": "\"stub\""}' \
-          playbooks/ingest/device_event_ingest.yaml > "$rt/device_event_ingest.yaml"
-        stubbed=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres" or .tool.kind == "playbook") | .step]' "$rt/device_event_ingest.yaml")
-        run() {
-          name=$1; dev=$2; kind=$3; ts=$4; pl=$5
-          "$nb" run "$rt/device_event_ingest.yaml" --runtime local --set apply=true --set device_id="$dev" --set kind="$kind" \
-            --set ts="$ts" --set correlation_id="test-route-$name" --set payload="$pl" --json > "$o/route_$name.json" 2>/dev/null
-          rc=$?
-          steps=$(sed -n '/^{/,$p' "$o/route_$name.json" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
-          printf '"%s":{"rc":%d,"steps":%s}' "$name" $rc "$steps"
+        o="{{ workload.out }}"; nb="${NOETL:-noetl}"; repo="$PWD"
+        case "$nb" in /*) ;; */*) nb="$repo/$nb" ;; esac
+        export NOETL="$nb"
+        stub() {  # stub <dir> <name> <rhai code>
+          printf 'apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: %s_stub, path: iot/tests/%s_stub }\nworkload: { device_id: "<DEVICE_ID>", correlation_id: "", payload: {}, warn_ppm: 0, critical_ppm: 0 }\nworkflow:\n  - step: start\n    tool: { kind: rhai, code: %s }\n' "$2" "$2" "$3" > "$1/playbooks/safety/$2.yaml"
         }
-        printf '{"stubbed":%s,' "$stubbed"
-        run pw_bad_ts propane_utility_01 propane bad '{"ppm":750}'; printf ','
-        run pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'; printf ','
-        run leak_bad_ts leak_kitchen_01 leak 2026-12-09T24:00:00Z '{"water_leak":true}'; printf ','
-        run leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
-        run mal_bad_ts propane_utility_01 propane bad '{"ppm":"1250"}'; printf ','
-        run hb_ok leak_kitchen_01 heartbeat 2026-01-01T00:00:00Z '{"status":"ok"}'; printf ','
-        run hb_future leak_kitchen_01 heartbeat 2099-01-01T00:00:00Z '{"status":"ok"}'
-        printf '}\n'
+        mkroute() {  # mkroute <variant> <rhai code of both stubs | "" (no stubs) | real>
+          d="$o/route_$1"; mkdir -p "$d/playbooks/ingest" "$d/playbooks/safety"
+          yq '(.workflow[] | select(.tool.kind == "postgres") | .tool) |= {"kind": "rhai", "code": "\"stub\""}' \
+            "$repo/playbooks/ingest/device_event_ingest.yaml" > "$d/playbooks/ingest/device_event_ingest.yaml"
+          if [ "$2" = real ]; then cp "$repo/playbooks/safety/water_leak_response.yaml" "$repo/playbooks/safety/propane_leak_response.yaml" "$d/playbooks/safety/"
+          elif [ -n "$2" ]; then stub "$d" water_leak_response "$2"; stub "$d" propane_leak_response "$2"; fi
+        }
+        echo_args="'#{ status: \"ok\", device_id: workload.device_id, correlation_id: workload.correlation_id, payload: workload.payload, warn_ppm: workload.warn_ppm, critical_ppm: workload.critical_ppm }'"
+        mkroute ok "$echo_args"
+        mkroute fail "'throw \"stub safety response failure\";'"
+        mkroute nonok "'#{ status: \"error\", ok: false }'"
+        mkroute missing ""
+        mkroute real real
+        stubbed=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres" or .tool.kind == "playbook") | .step]' "$o/route_ok/playbooks/ingest/device_event_ingest.yaml")
+        real_loadable=false
+        for f in water_leak_response propane_leak_response; do
+          if "$nb" dsl validate "$o/route_real/playbooks/safety/$f.yaml" >/dev/null 2>&1; then real_loadable=true; fi
+        done
+        run() {  # run <variant> <name> <device> <kind> <ts> <payload>
+          ( cd "$o/route_$1" && "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set apply=true \
+              --set device_id="$3" --set kind="$4" --set ts="$5" --set correlation_id="test-route-$2" --set payload="$6" \
+              --json > "../route_$1_$2.json" 2>/dev/null )
+          rc=$?
+          f="$o/route_$1_$2.json"
+          steps=$(sed -n '/^{/,$p' "$f" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
+          dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null)
+          printf '%s' "$dc" | yq -p=json -o=json -I=0 '.' >/dev/null 2>&1 || dc=null
+          printf '"%s":{"rc":%d,"steps":%s,"dc":%s}' "$2" $rc "$steps" "$dc"
+        }
+        printf '{"stubbed":%s,"real_loadable":%s,"ok":{' "$stubbed" "$real_loadable"
+        run ok pw_bad_ts propane_utility_01 propane bad '{"ppm":750,"alarm_ppm":1,"warn_ppm":9999}'; printf ','
+        run ok pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'; printf ','
+        run ok leak_bad_ts leak_kitchen_01 leak 2026-12-09T24:00:00Z '{"water_leak":true}'; printf ','
+        run ok leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
+        run ok mal_bad_ts propane_utility_01 propane bad '{"ppm":"1250"}'; printf ','
+        run ok hb_ok leak_kitchen_01 heartbeat 2026-01-01T00:00:00Z '{"status":"ok"}'; printf ','
+        run ok hb_future leak_kitchen_01 heartbeat 2099-01-01T00:00:00Z '{"status":"ok"}'
+        for v in fail nonok missing real; do
+          printf '},"%s":{' "$v"
+          # the real responses run ONLY while the local runtime refuses to load them (no HTTP can ever be attempted)
+          if [ "$v" = real ] && [ "$real_loadable" = true ]; then printf '"skipped":true'; continue; fi
+          run "$v" leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
+          run "$v" pw_bad_ts propane_utility_01 propane bad '{"ppm":750}'; printf ','
+          run "$v" pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'
+        done
+        printf '}}\n'
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -463,6 +512,23 @@ workflow:
   - step: v_ssid_edge
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
             args: { inventory: "{{ workload.out }}/ssid_collections_real.yaml", mode: edge } }
+    next: { arcs: [ { step: v_ssid_keys_placeholders } ] }
+  # ---- review round 8 (Codex PR #23 round 5) P2: SSID map keys, IPv4 guard (CGNAT, leading zeros) ----
+  - step: v_ssid_keys_placeholders
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/ssid_map_keys.yaml" } }
+    next: { arcs: [ { step: v_ssid_keys_git } ] }
+  - step: v_ssid_keys_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_map_keys_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_ssid_keys_edge } ] }
+  - step: v_ssid_keys_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_map_keys_real.yaml", mode: edge } }
+    next: { arcs: [ { step: v_ipv4_git } ] }
+  - step: v_ipv4_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ipv4_guard.yaml", mode: git } }
     next: { arcs: [ { step: h_online } ] }
 
   # ---------------- health (inventory: health_small.yaml, now = workload.now) ----------------
@@ -955,6 +1021,10 @@ workflow:
         j_v_ssid_placeholders: "{{ v_ssid_placeholders.data }}"
         j_v_ssid_git: "{{ v_ssid_git.data }}"
         j_v_ssid_edge: "{{ v_ssid_edge.data }}"
+        j_v_ssid_keys_placeholders: "{{ v_ssid_keys_placeholders.data }}"
+        j_v_ssid_keys_git: "{{ v_ssid_keys_git.data }}"
+        j_v_ssid_keys_edge: "{{ v_ssid_keys_edge.data }}"
+        j_v_ipv4_git: "{{ v_ipv4_git.data }}"
         j_i_ts_bad_pw: "{{ i_ts_bad_pw.data }}"
         j_i_ts_bad_pc: "{{ i_ts_bad_pc.data }}"
         j_i_ts_bad_leak: "{{ i_ts_bad_leak.data }}"
@@ -1234,15 +1304,68 @@ workflow:
         let n4 = p(j_nested4);
         fn route_ok(x, want) { type_of(x) == "map" && x.rc == 0 && x.steps == want }
         let stub_ok = type_of(n4.stubbed) == "array" && n4.stubbed.len() == 0;
+        let D = ["start", "clock", "normalize", "dispatch_safety", "dispatch_check"];
+        let r4 = n4.ok;
         let r_ok = stub_ok
-          && route_ok(n4.pw_bad_ts, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
-          && route_ok(n4.pc_future, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
-          && route_ok(n4.leak_bad_ts, ["start", "clock", "normalize", "dispatch_safety", "reject", "end"])
-          && route_ok(n4.leak_ok, ["start", "clock", "normalize", "dispatch_safety", "upsert_state", "end"])
-          && route_ok(n4.mal_bad_ts, ["start", "clock", "normalize", "reject", "end"])
-          && route_ok(n4.hb_ok, ["start", "clock", "normalize", "upsert_state", "end"])
-          && route_ok(n4.hb_future, ["start", "clock", "normalize", "reject", "end"]);
-        c.push(tc_case("ingest-apply-routing-dispatch-first-then-state-or-reject", "TC-001-38 review r7 P1", r_ok, to_json(n4)));
+          && route_ok(r4.pw_bad_ts, D + ["reject", "end"])
+          && route_ok(r4.pc_future, D + ["reject", "end"])
+          && route_ok(r4.leak_bad_ts, D + ["reject", "end"])
+          && route_ok(r4.leak_ok, D + ["upsert_state", "end"])
+          && route_ok(r4.mal_bad_ts, ["start", "clock", "normalize", "reject", "end"])
+          && route_ok(r4.hb_ok, ["start", "clock", "normalize", "upsert_state", "end"])
+          && route_ok(r4.hb_future, ["start", "clock", "normalize", "reject", "end"]);
+        c.push(tc_case("ingest-apply-routing-dispatch-first-then-state-or-reject", "TC-001-38 review r7 P1", r_ok, to_json(r4)));
+        // review r8 (Codex PR #23 round 5 P1, in-scope part): a successful response records NO safety_dispatch_failed
+        // and receives only the validated reading + the trusted thresholds
+        // the child workload holds scalars as text and nested values as JSON text (local runtime), as with `args:`
+        fn fnum(v) { if type_of(v) == "i64" { v.to_float() } else if type_of(v) == "string" { parse_float(v) } else { v } }
+        fn jv(v) { if type_of(v) == "string" { let x = (); try { x = parse_json(v); } catch { x = v; } x } else { v } }
+        let ok_all = true; let ok_detail = [];
+        for name in ["pw_bad_ts", "pc_future", "leak_bad_ts", "leak_ok"] {
+          let x = r4[name];
+          let dc = if type_of(x) == "map" { x.dc } else { () };
+          let good = type_of(dc) == "map" && dc.ok == true && dc.sql == "" && dc.rc == 0 && dc.status == "ok"
+            && type_of(dc.response_result) == "map" && dc.response_result.status == "ok"
+            && dc.response_result.correlation_id == "test-route-" + name && !to_json(x.steps).contains("record_dispatch_failure");
+          ok_detail.push(#{ n: name, dc: dc });
+          if !good { ok_all = false; }
+        }
+        let pwr = if type_of(r4.pw_bad_ts.dc) == "map" { r4.pw_bad_ts.dc.response_result } else { #{} };
+        let args_ok = type_of(pwr) == "map" && pwr.device_id == "propane_utility_01" && jv(pwr.payload) == #{ ppm: 750 }
+          && fnum(pwr.warn_ppm) == 500.0 && fnum(pwr.critical_ppm) == 1000.0
+          && type_of(r4.leak_ok.dc) == "map" && jv(r4.leak_ok.dc.response_result.payload) == #{ water_leak: true }
+          && r4.mal_bad_ts.dc == () && r4.hb_ok.dc == ();
+        c.push(tc_case("ingest-safety-dispatch-ok-no-failure-record-trusted-args", "TC-001-41 review r8 P1", ok_all && args_ok, to_json(ok_detail)));
+        // a failing (exit != 0), non-ok (status error / ok false) or missing response never drops the event: the run
+        // completes, records ONE critical safety_dispatch_failed event + open alert (counted per device and kind), then
+        // still applies the state update (valid ts) or the critical rejection (invalid / future ts)
+        fn failed_ok(x, dev, knd, tail, why) {
+          if type_of(x) != "map" || x.rc != 0 || type_of(x.dc) != "map" { return false; }
+          let q = x.dc.sql;
+          x.steps == ["start", "clock", "normalize", "dispatch_safety", "dispatch_check", "record_dispatch_failure", tail, "end"]
+            && x.dc.ok == false && x.dc.reason.contains(why)
+            && q.contains("INSERT INTO iot.event") && q.contains("'safety_dispatch_failed', 'critical'")
+            && q.contains("INSERT INTO iot.alert AS a") && q.contains("VALUES ('" + dev + "', 'safety_dispatch_failed', '" + knd + "', 'critical', 'open'")
+            && q.contains("ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET")
+            && q.contains("'count', COALESCE((a.details->>'count')::int, 0) + 1")
+        }
+        let f_all = true;
+        for v in [["fail", "exited with code"], ["nonok", "non-ok result"], ["missing", "exited with code"]] {
+          let r = n4[v[0]];
+          if !(failed_ok(r.leak_ok, "leak_kitchen_01", "leak", "upsert_state", v[1])
+               && failed_ok(r.pw_bad_ts, "propane_utility_01", "propane", "reject", v[1])
+               && failed_ok(r.pc_future, "propane_utility_01", "propane", "reject", v[1])) { f_all = false; }
+        }
+        c.push(tc_case("ingest-safety-dispatch-failure-still-persists-and-alerts", "TC-001-41 review r8 P1", f_all, to_json([n4.fail, n4.nonok, n4.missing])));
+        // the UNCHANGED playbooks/safety/*_response.yaml (noetl 9.20 refactor deferred to #22) cannot load locally: the
+        // real dispatch path records safety_dispatch_failed instead of aborting (run only while they cannot load)
+        let rr = n4.real;
+        let real_ok = if n4.real_loadable == false {
+          failed_ok(rr.leak_ok, "leak_kitchen_01", "leak", "upsert_state", "exited with code")
+            && failed_ok(rr.pw_bad_ts, "propane_utility_01", "propane", "reject", "exited with code")
+            && failed_ok(rr.pc_future, "propane_utility_01", "propane", "reject", "exited with code")
+        } else { rr.skipped == true };
+        c.push(tc_case("ingest-safety-dispatch-real-unrefactored-response-recorded", "TC-001-41 review r8 P1 / #22", real_ok, to_json(#{ real_loadable: n4.real_loadable, real: rr })));
         // P2: device-level trunks only on infrastructure
         let vdt = p(j_v_dev_trunk);
         let tneedle = "trunk_vlans is only allowed on infrastructure devices";
@@ -1251,6 +1374,21 @@ workflow:
         let vsp = p(j_v_ssid_placeholders); let vsg = p(j_v_ssid_git); let vse = p(j_v_ssid_edge);
         let sneedle = "must be a <PLACEHOLDER> SSID in git";
         c.push(tc_case("reject-real-ssid-inside-collections-git-mode", "TC-001-37 review r7 P2", vsp.ok == true && vsg.ok == false && vsg.errors.len() == 3 && has(vsg.errors, "'ap-guest-wing': field 'wifi_ssid' " + sneedle) && has(vsg.errors, "'ap-guest-wing': field 'ssid_map' " + sneedle) && has(vsg.errors, "'ap-main-house': field 'radio.ssid_by_band' " + sneedle) && !to_json(vsg).contains("Ranch") && vse.ok == true, to_json(vsp.errors) + " " + to_json(vsg.errors) + " " + to_json(vse.errors)));
+        // review r8 P2 (Codex PR #23 round 5): SSID map KEYS checked in git mode (declared VLAN names / bands allowed)
+        let vkp = p(j_v_ssid_keys_placeholders); let vkg = p(j_v_ssid_keys_git); let vke = p(j_v_ssid_keys_edge);
+        let vkg_s = to_json(vkg.errors);
+        c.push(tc_case("reject-real-ssid-map-keys-git-mode", "TC-001-39 review r8 P2", vkp.ok == true && vkp.errors.len() == 0 && vkg.ok == false && vkg.errors.len() == 3 && has(vkg.errors, "'ap-guest-wing': field 'ssid_map' " + sneedle) && has(vkg.errors, "'ap-guest-wing': field 'ssid_by_vlan' " + sneedle) && has(vkg.errors, "'ap-main-house': field 'radio.ssid_by_band' " + sneedle) && !vkg_s.contains("Ranch") && !vkg_s.contains("lobby") && vke.ok == true, to_json(vkp.errors) + " " + vkg_s + " " + to_json(vke.errors)));
+        // review r8 P2: IPv4 guard — CGNAT boundaries + leading-zero quads rejected in `ip` and in free text; dotted
+        // non-addresses (versions, dates, 5-part numbers, octets > 255) are not
+        let vip = p(j_v_ipv4_git);
+        let ip_ok = vip.ok == false && vip.errors.len() == 12 && !has(vip.errors, "motion_versions_01");
+        for d in ["ip_cgnat_low_01", "ip_cgnat_high_01", "ip_below_cgnat_01", "ip_above_cgnat_01", "ip_leading_zero_01", "ip_leading_zero_doc_01"] {
+          if !(has(vip.errors, "'" + d + "': ip is not a placeholder") && has(vip.errors, "'" + d + "': field 'notes' contains a")) { ip_ok = false; }
+        }
+        let vip_s = to_json(vip.errors);
+        // no address is echoed (the hints themselves mention 198.51.100.x, so look for the generated values)
+        for needle in ["100.6", "100.12", ".000.", "010."] { if vip_s.contains(needle) { ip_ok = false; } }
+        c.push(tc_case("reject-cgnat-and-leading-zero-ipv4-git-mode", "TC-001-40 review r8 P2", ip_ok, vip_s));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

@@ -1,0 +1,50 @@
+# Test fixture (spec 001, TC-001-39, Codex PR #23 round 5 / review r8 P2): MAPPING KEYS below SSID-named keys are data.
+# As committed, every key below an SSID-named key is a <PLACEHOLDER>, a declared VLAN name (guest, iot) or a radio
+# band / structural name (b5, primary), so the inventory validates in git mode. The suite's `prep` step replaces the
+# three quoted <SSID_*_KEY> tokens with names built at run time into .noetl/test/ssid_map_keys_real.yaml (git-ignored),
+# which git mode must reject (3 errors, value never echoed) and edge mode must accept:
+#   ap-guest-wing  ssid_map: {<SSID_MAP_KEY>: <IOT_SSID>}           -> a real-looking SSID used as a map KEY
+#   ap-guest-wing  ssid_by_vlan: {<SSID_VLAN_KEY>: <GUEST_SSID>}   -> a key that is not a declared VLAN name
+#   ap-main-house  radio.ssid_by_band.b5: {<SSID_NESTED_KEY>: ..}   -> a nested real-looking key
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - device_id: ap-guest-wing
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.5
+    ssid_map: { "<SSID_MAP_KEY>": "<IOT_SSID>" }
+    ssid_by_vlan: { "<SSID_VLAN_KEY>": "<GUEST_SSID>", guest: "<GUEST_SSID>", iot: "<IOT_SSID>" }
+    wifi_ssid: [{ "<IOT_SSID>": "<IOT_SSID>" }]
+    safety_critical: false
+  - device_id: ap-main-house
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.6
+    radio:
+      ssid_by_band:
+        b5: { "<SSID_NESTED_KEY>": "<IOT_SSID>", primary: "<IOT_SSID>" }
+    safety_critical: false
+network_links:
+  - { from: ap-guest-wing, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
+  - { from: ap-main-house, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }

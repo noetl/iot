@@ -67,9 +67,12 @@ Most cases call the playbooks in-process with `kind: playbook`. The `nested` ste
 (same binary, `$NOETL` or `noetl`) for what `kind: playbook` cannot observe: the non-zero exit of a rejected load
 (`fail_on_invalid=true`) and of a sweep with an invalid `new_device_grace_minutes` override, and an argv probe — a `bash` wrapper placed first on the child's `PATH` that logs the length
 of the largest argument every shell step receives — while loading the generated ~60-device inventory. The case fails
-if any shell argument reaches 100 KiB (Linux limit: 128 KiB per argument). The `nested4` step runs a copy of `device_event_ingest.yaml` whose postgres / playbook tools are
-replaced by rhai stubs (normalize code and arcs unchanged) with `apply=true`, and asserts the executed steps: a valid
-safety alarm reaches `dispatch_safety` first, also when its timestamp is rejected. `tests/check_repo.py` additionally rejects
+if any shell argument reaches 100 KiB (Linux limit: 128 KiB per argument). The `nested4` step runs copies of `device_event_ingest.yaml` whose postgres tools are
+replaced by rhai stubs (normalize, `dispatch_safety`, `dispatch_check` and every arc unchanged) with `apply=true`, from
+directories that hold stub `playbooks/safety/*_response.yaml` (ok / throws / non-ok result / missing) or the unchanged
+real ones, and asserts the executed steps and the `dispatch_check` result: a valid safety alarm reaches
+`dispatch_safety` first, also when its timestamp is rejected, and a failed response records `safety_dispatch_failed`
+and still persists the event (review r8). `tests/check_repo.py` additionally rejects
 `{{ step.sql|data|mermaid|result }}` inside any playbook shell command.
 
 ## Rules

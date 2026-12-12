@@ -216,13 +216,35 @@ def ssid_message(key: str) -> str:
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
-IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# dotted quads, parsed by hand (review r8 P2): an address may end a sentence (`10.1.2.3.`), but not continue a longer
+# dotted number (`1.2.3.4.5`)
+IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
+# `v1.0.0.1` / `V10.20.30.40`: a version token (a lone v/V right before the quad), not an address
+IPV4_VERSION_PREFIX = re.compile(r"(?:^|[^A-Za-z0-9_])[vV]$")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 RTSP_CRED = re.compile(r"rtsps?://[^/\s:@]+:[^/\s@]+@", re.I)
-DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))  # RFC 5737
+DOC_PREFIXES = ((192, 0, 2), (198, 51, 100), (203, 0, 113))  # RFC 5737 documentation ranges, as octets
 DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
 # IPv6 candidates: hex groups with >= 2 colons, validated with ipaddress (MACs and clock times are not valid IPv6)
 IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z_:])")
+
+
+def ipv4_problem(line: str, m) -> str | None:
+    """Review r8 P2 (Codex PR #23 round 5): EVERY valid dotted quad is a real-looking address except the explicit
+    allowlist — RFC 5737 documentation ranges, loopback 127.0.0.0/8 and the unspecified 0.0.0.0. Parsed by hand, so
+    CGNAT 100.64.0.0/10 (neither `is_private` nor `is_global` for ipaddress), multicast / reserved ranges and
+    leading-zero forms (`010.000.000.001`, which ipaddress refuses) are no longer skipped. A leading-zero octet is
+    rejected even inside the allowlist (ambiguous: some parsers read it as octal). Not addresses: an octet > 255
+    (`1.2.3.400`), five or more parts (`1.2.3.4.5`), a `v`/`V` version token (`v1.0.0.1`)."""
+    parts = m.group(1).split(".")
+    octs = [int(p) for p in parts]
+    if any(n > 255 for n in octs) or IPV4_VERSION_PREFIX.search(line[:m.start(1)]):
+        return None
+    if any(len(p) > 1 and p[0] == "0" for p in parts):
+        return "non-canonical IPv4 address with leading-zero octets (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)"
+    if tuple(octs[:3]) in DOC_PREFIXES or octs[0] == 127 or octs == [0, 0, 0, 0]:
+        return None
+    return f"real-looking IP {m.group(1)} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)"
 
 
 def kv_message(key: str) -> str:
@@ -256,7 +278,7 @@ def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = Fa
         val = raw[1:-1].strip() if quoted else raw
         if not quoted and opens_flow(raw):
             # an embedded flow collection (review r6 P2): extract it (balanced, quotes respected) and check every leaf
-            verdict = embedded_collection_ok(line, m.start(2), ssid_leaves_ok if ssid and not secret else secret_leaves_ok)
+            verdict = embedded_collection_ok(line, m.start(2), leaves_check(key, secret))
             if verdict is None:
                 # unclosed on this line: followed across lines by block_problems / continuation_problems
                 bm = BLOCK_KEY.match(line)
@@ -282,14 +304,9 @@ def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = Fa
     if RTSP_CRED.search(line):
         out.append("rtsp:// URL with embedded credentials")
     for m in IPV4.finditer(line):
-        try:
-            ip = ipaddress.ip_address(m.group(1))
-        except ValueError:
-            continue  # version strings etc.
-        if any(ip in net for net in DOC_NETS) or ip.is_loopback or ip.is_unspecified:
-            continue
-        if ip.is_private or ip.is_global:
-            out.append(f"real-looking IP {ip} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)")
+        problem = ipv4_problem(line, m)
+        if problem:
+            out.append(problem)
     for m in IPV6.finditer(line):
         try:
             ip6 = ipaddress.IPv6Address(m.group(1))
@@ -325,9 +342,38 @@ def is_ssid_placeholder(v) -> bool:
     return s == "" or bool(PLACEHOLDER.match(s)) or bool(SSID_PLACEHOLDER.match(s))
 
 
+# Review r8 P2 (Codex PR #23 round 5): mapping KEYS under an SSID- or secret-named key are data too (`ssid_map:
+# {<real SSID>: ...}`, `api_keys: {<short key>: ...}`), at any depth. A key passes only when it is a placeholder or one
+# of the narrowly scoped metadata names below (keep in sync with SSID_META_KEYS in
+# playbooks/inventory/inventory_validate.yaml, which additionally allows the inventory's DECLARED VLAN names):
+#   - under SSID keys: VLAN names used by the inventories, radio band ids and structural field names;
+#   - under secret keys: structural field names of a credential reference (`value`, `ref`, `type`, ...);
+#   - the declared credential-alias map `credentials: {<alias_id>: gsm://...}` (config/devices.example.yaml): an alias
+#     id key is allowed there only when its value is a gsm:// reference.
+SSID_META_KEYS = frozenset({
+    "mgmt", "iot", "cameras", "guest", "staff",                                      # VLAN names
+    "b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz",  # radio bands
+    "primary", "secondary", "name", "ssid", "band", "bands", "vlan", "vlans", "hidden", "enabled", "security",
+})
+SECRET_META_KEYS = frozenset({"value", "ref", "type", "kind", "alias", "source", "provider", "format", "name", "env",
+                              "path", "version"})
+ALIAS_MAP_KEYS = frozenset({"credentials"})
+
+
+def ssid_key_ok(k) -> bool:
+    return is_ssid_placeholder(k) or (isinstance(k, str) and snake(k) in SSID_META_KEYS)
+
+
+def secret_key_ok(k, v, parent) -> bool:
+    if is_placeholder_scalar(k) or (isinstance(k, str) and snake(k) in SECRET_META_KEYS):
+        return True
+    return (isinstance(parent, str) and snake(parent) in ALIAS_MAP_KEYS and isinstance(k, str)
+            and bool(ALIAS_VALUE.match(k)) and isinstance(v, str) and v.startswith("gsm://"))
+
+
 def ssid_leaves_ok(v) -> bool:
     if isinstance(v, dict):
-        return all(ssid_leaves_ok(x) for x in v.values())
+        return all(ssid_key_ok(k) and ssid_leaves_ok(x) for k, x in v.items())
     if isinstance(v, list):
         return all(ssid_leaves_ok(x) for x in v)
     return is_ssid_placeholder(v)
@@ -370,12 +416,18 @@ def embedded_collection_ok(line: str, start: int, leaves_ok):
     return leaves_ok(val)
 
 
-def secret_leaves_ok(v) -> bool:
+def secret_leaves_ok(v, parent=None) -> bool:
+    """Every key and leaf below the secret-named key `parent` is a placeholder (keys: see secret_key_ok)."""
     if isinstance(v, dict):
-        return all(secret_leaves_ok(x) for x in v.values())
+        return all(secret_key_ok(k, x, parent) and secret_leaves_ok(x, k) for k, x in v.items())
     if isinstance(v, list):
-        return all(secret_leaves_ok(x) for x in v)
+        return all(secret_leaves_ok(x, parent) for x in v)
     return is_placeholder_scalar(v)
+
+
+def leaves_check(key: str, secret: bool):
+    """The key/leaf check for the value of `key` (secret wins over SSID, as everywhere in this scanner)."""
+    return (lambda val: secret_leaves_ok(val, key)) if secret else ssid_leaves_ok
 
 
 def is_auth_alias_location(doc, path: tuple) -> bool:
@@ -407,7 +459,7 @@ def structural_problems(doc) -> tuple[list[str], set[str]]:
                             and ALIAS_VALUE.match(v):
                         aliases.add(v)
                         continue
-                    if not secret_leaves_ok(v):
+                    if not secret_leaves_ok(v, k):
                         problems.append(kv_message(dotted(kp)) + " (structural)")
                     continue
                 walk(v, kp)
@@ -497,7 +549,7 @@ def block_problems(lines: list[str], i: int) -> list[str]:
     key = m.group(3)
     secret = is_secret_key(key)
     msg = kv_message if secret else ssid_message
-    leaves_ok = secret_leaves_ok if secret else ssid_leaves_ok
+    leaves_ok = leaves_check(key, secret)
     rest = m.group(4) or ""
     if not BLOCK_START.match(rest):
         return []  # a plain scalar: scan_line's KV rule handles it
@@ -549,7 +601,7 @@ def continuation_problems(lines: list[str], i: int) -> list[str]:
         if not (secret or ssid):
             continue
         msg = kv_message if secret else ssid_message
-        leaves_ok = secret_leaves_ok if secret else ssid_leaves_ok
+        leaves_ok = leaves_check(key, secret)
         rest = line[m.start(2):].strip()
         if opens_flow(rest):
             if balanced_collection(line, m.start(2)) is None:
@@ -595,18 +647,40 @@ def selftest_scanner() -> int:
     """The scanner must flag the `bad` samples and pass the `good` ones. Bad samples are assembled at run time from
     harmless parts, so no secret- or address-shaped literal is committed (this file is also excluded from the scan)."""
     v = "-".join(["not", "a", "real", "value"])
+
+    def q(*parts) -> str:
+        return ".".join(str(x) for x in parts)
+
     bad = [
         f"wifi_psk: {v}", f"psk: {v}", f"doorPin: {12 * 100 + 34}", f"pin: '{40 + 2}'", f"lock_code: {v}",
         f"wifi_key: {v}", f"apiToken: ab{1}", f"token: {'x' + 'y9'}", f'"client_secret": "{v}"', f"adminpass: {v}",
         f"network_key: {v}", f"rootPass={v}", f"  - {{ device_id: d1, wpa_passphrase: {v} }}", f"credential: {v}",
         f"api-key: {v}", "host: " + ":".join(["fe80", "", "1"]), "ip: " + ":".join(["2600", "1f18", "", "7"]),
         "credential: " + "ha_" + "token",
+        # review r8 P2 (Codex PR #23 round 5): CGNAT 100.64.0.0/10 (both ends + inside), its neighbours, leading-zero
+        # (non-canonical) dotted quads, also of a documentation address, and an address ending a sentence
+        "ip: " + q(100, 64, 0, 0), "ip: " + q(100, 127, 255, 255), "host " + q(100, 100, 12, 34), "ip: " + q(100, 63, 255, 255),
+        "ip: " + q(100, 128, 0, 0), "ip: " + q("010", "000", "000", "001"), "ip: " + q("192", "000", "002", "010"),
+        "see " + q(100, 64, 12, 34) + ".", "gw=" + q(100, "064", 1, 1), "x " + q(224, 0, 0, 1),
+        # review r8 P2: mapping KEYS under secret-named keys are data (flow collection on one line)
+        "api_keys: {actualshortkey: <VALUE>}", '{"token": {"' + "actual" + 'shortkey": "<VALUE>"}}', "pin_codes: {1234: <VALUE>}",
+        "ssid_map: {" + "Ranch" + 'Wifi: "<IOT_SSID>"}',
     ]
     good = [
         "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
         'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
         "spin_rate: 3", 'ip: "2001:db8::10"', "time: 04:15:00", 'mac: "aa:bb:cc:00:01:01"', "pin:",
         'doorPin: "<DUMMY_VALUE_5>"', "std::fs", "'[\"cloud_reachable\"]'::jsonb", "passive: true", "x = ::1",
+        # review r8 P2: non-IP dotted numbers stay allowed (versions, dates, identifiers, out-of-range / 5-part numbers),
+        # and the explicit allowlist (RFC 5737 documentation, loopback, unspecified, 10.0.X.Y)
+        "version: 1.2.3", "firmware: v1.0.0.1", "release V10.20.30.40", "date: 2026.12.11", "oid 1.2.3.4.5",
+        "build 1.2.3.400", "x 999.1.1.1", "ip: 192.0.2.10", "ip: 198.51.100.7", "ip: 203.0.113.250", "lo 127.0.0.1",
+        "any 0.0.0.0", "ip: 10.0.X.Y", "section 4.1.2.", "id: sensor_v2.3.4",
+        # review r8 P2: placeholder / metadata / declared-alias keys under secret / SSID keys
+        'ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}', '{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}',
+        "ssid_by_vlan: {guest: <GUEST_SSID>, iot: <IOT_SSID>}", "ssid_by_band: {b24: <SSID>, b5: {primary: <SSID>}}",
+        'api_keys: {"<KEY_NAME>": "<VALUE>"}', "credentials: {mrcool_api: 'gsm://<GCP_PROJECT>/x'}",
+        "token: {value: '{{ secret.x }}'}",
     ]
     for i, line in enumerate(bad):
         if not scan_line(line):
@@ -647,6 +721,18 @@ def selftest_scanner() -> int:
         ("wifi_ssid:\n- " + ssid + "\n", False), ("wifi_ssid:\n- " + ssid + "\n", True),
         ('{"wifi_ssid":\n  ["%s"]}\n' % ssid, False), ('{"network": {"wifi_ssid": [\n  {"name": "%s"}\n]}}\n' % ssid, False),
         ("radio:\n  ssid_by_band:\n    b24:\n    - " + ssid + "\n", False),
+        # review r8 P2 (Codex PR #23 round 5): mapping KEYS under SSID / secret contexts are data — exact probes
+        ("ssid_map: {%s: \"<IOT_SSID>\"}\n" % ssid, True), ("ssid_map: {%s: \"<IOT_SSID>\"}\n" % ssid, False),
+        ('{"ssid_map": {"%s": "<IOT_SSID>"}}\n' % ssid, True), ('{"ssid_map": {"%s": "<IOT_SSID>"}}\n' % ssid, False),
+        ("ssid_map:\n  %s: <IOT_SSID>\n" % ssid, True), ("ssid_map:\n  %s: <IOT_SSID>\n" % ssid, False),
+        ("radio:\n  ssid_by_band:\n    b5:\n      %s: <SSID>\n" % ssid, True),
+        ("radio:\n  ssid_by_band:\n    b5:\n      %s: <SSID>\n" % ssid, False),
+        ("wifi_ssid:\n- {%s: <SSID>}\n" % ssid, False), ('{"ssid_map": {\n  "%s":\n    "<IOT_SSID>"\n}}\n' % ssid, False),
+        ("api_keys: {actualshortkey: <VALUE>}\n", True), ("api_keys: {actualshortkey: <VALUE>}\n", False),
+        ('{"api_keys": {"actualshortkey": "<VALUE>"}}\n', True), ('{"token": {\n  "actualshortkey": "<VALUE>"\n}}\n', False),
+        ("api_keys:\n  actualshortkey: <VALUE>\n", True), ("api_keys:\n  actualshortkey: <VALUE>\n", False),
+        ("auth:\n  token:\n  - {actualshortkey: <A>}\n", False), ("credentials:\n  actualshortkey: <VALUE>\n", True),
+        ("lock_codes:\n  %d: <VALUE>\n" % (1200 + 34), True), ("token:\n  inner: '{{ secret.x }}'\n", True),
     ]
     good_docs = [
         (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
@@ -654,17 +740,27 @@ def selftest_scanner() -> int:
         ("secret_block: |\n  <PLACEHOLDER>\n", True), ("bypass_mode: false\npin:\n", True),
         ("secret_block: |\n  <PLACEHOLDER>\nnext: 1\n", False),
         ("api_key:\n  - <A>\n  - gsm://<GCP_PROJECT>/k\n", False), ("token: [<A>, '{{ x }}']\npin:\nother: 1\n", False),
-        ('{"api_key": ["<API_KEY>"]}\n', False), ('{"token": {"inner": "{{ secret.x }}"}}\n', False),
+        ('{"api_key": ["<API_KEY>"]}\n', False), ('{"token": {"value": "{{ secret.x }}"}}\n', False),
         ('See `{"api_key": ["<A>", "gsm://<GCP_PROJECT>/k"]}` here.\n', False), ('token: "{{ workload.t }}"\n', False),
         ("ssid: <GUEST_SSID>\n", True), ("ssid: <GUEST_SSID>\n", False), ("wifi_ssid: example-guest\n", False),
         ('{"ssid": "placeholder-iot"}\n', True), ("ssid_iot: REDACTED\n", True), ('ssid: "${WIFI_SSID}"\n', False),
         ('{"ssid": ["<A>", "example-b"]}\n', False), ("ssid:\n", True),
         # review r7 P2: the same multi-line shapes with placeholders only, and prose that merely ends with `token:`
         ("api_key:\n- <A>\n- gsm://<GCP_PROJECT>/k\nnext: 1\n", False), ('{\n  "api_key":\n  [\n    "<API_KEY>"\n  ]\n}\n', False),
-        ('{"auth": {"token": {\n  "inner": "{{ secret.x }}"\n}}}\n', False), ('{"api_key":\n  "<API_KEY>"}\n', False),
+        ('{"auth": {"token": {\n  "value": "{{ secret.x }}"\n}}}\n', False), ('{"api_key":\n  "<API_KEY>"}\n', False),
         ("wifi_ssid:\n- example-guest\n- <IOT_SSID>\n", False), ('{"wifi_ssid":\n  ["<SSID>", "REDACTED"]}\n', False),
         ("- api_key:\n- other: 1\n", False), ("The token:\n- is stored in Secret Manager\n", False),
         ("api_key:\n\nnext: 1\n", False), ("radio:\n  ssid_by_band:\n    b24:\n    - <SSID>\n", False),
+        # review r8 P2: placeholder keys, the declared credential-alias map (alias id -> gsm:// reference) and the
+        # metadata key vocabulary (VLAN names / radio bands / structural field names under SSID keys; `value` / `type`
+        # / `ref` ... under secret keys) stay allowed
+        ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', True), ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', False),
+        ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', True), ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', False),
+        ('ssid_map:\n  "<IOT_SSID>": "<IOT_SSID>"\n', False), ("ssid_by_vlan:\n  guest: <GUEST_SSID>\n  iot: <IOT_SSID>\n", True),
+        ("radio:\n  ssid_by_band:\n    b5:\n    - {primary: <SSID>, hidden: false}\n", True),
+        ('api_keys: {"<KEY_NAME>": "<VALUE>"}\n', True), ('{"api_keys": {"<KEY_NAME>": "<VALUE>"}}\n', False),
+        ("credentials:\n  mrcool_api: gsm://<GCP_PROJECT>/iot-mrcool\n  lock_api: gsm://<GCP_PROJECT>/iot-lock\n", False),
+        ('{"token": {"value": "{{ secret.x }}"}}\n', False), ("token:\n  ref: gsm://<GCP_PROJECT>/t\n", True),
     ]
     for i, (text, structured) in enumerate(bad_docs):
         if not scan_text(text, structured):

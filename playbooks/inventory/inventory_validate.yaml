@@ -140,10 +140,13 @@ workflow:
           for c in (p[2] + p[3]).chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false; } }
           true
         }
+        // review r8 P2 (Codex PR #23 round 5): a dotted quad with a leading-zero (0-prefixed) octet is
+        // non-canonical (some parsers read it as octal): never a placeholder, always reported in git mode
+        fn has_leading_zero(s) { for p in s.split(".") { if p.len() > 1 && p.starts_with("0") { return true; } } false }
         fn is_placeholder_ip(s) {
           if is_angle(s) || is_ten_zero(s) { return true; }
           let o = octets(s);
-          type_of(o) == "array" && is_doc_octets(o)
+          type_of(o) == "array" && is_doc_octets(o) && !has_leading_zero(s)
         }
         // strict IPv4 only — the same rule inventory_load uses to fill the inet column (review r4 P3); IPv6 is rejected
         // explicitly below until it is supported end to end
@@ -232,21 +235,32 @@ workflow:
         }
         fn real_network_problems(v) {
           let p = [];
-          // dotted quads anywhere in the text
-          let run = "";
+          // dotted quads anywhere in the text (parsed by hand): every valid quad except RFC 5737 documentation and
+          // loopback 127/8 is reported — CGNAT 100.64/10 and any other range included (review r8 P2) — and so is
+          // any leading-zero form, even of a documentation address. Not addresses: octets > 255, 5+ parts, and a
+          // version token `v1.0.0.1` / `V10.20.30.40` (a lone v/V right before the digits)
+          let run = ""; let p1 = ' '; let p2 = ' '; let b1 = ' '; let b2 = ' ';
           for c in (v + " ").chars() {
-            if is_digit(c) || c == '.' { run += c; continue; }
+            if is_digit(c) || c == '.' {
+              if run.len() == 0 { b1 = p1; b2 = p2; }
+              run += c; p2 = p1; p1 = c; continue;
+            }
             if run.len() > 0 {
               let r = run;
               while r.ends_with(".") { r = r.sub_string(0, r.len() - 1); }
               while r.starts_with(".") { r = r.sub_string(1); }
               let o = octets(r);
-              if type_of(o) == "array" && !is_doc_octets(o) && o[0] != 127 {
+              let vtok = (b1 == 'v' || b1 == 'V') && !(is_digit(b2) || (b2 >= 'a' && b2 <= 'z') || (b2 >= 'A' && b2 <= 'Z') || b2 == '_');
+              if type_of(o) == "array" && !vtok && has_leading_zero(r) {
+                p.push("contains a non-canonical IPv4 address with leading-zero octets (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y placeholders)");
+                break;
+              }
+              if type_of(o) == "array" && !vtok && !is_doc_octets(o) && o[0] != 127 {
                 p.push("contains a real-looking IPv4 address (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y placeholders)");
                 break;
               }
             }
-            run = "";
+            run = ""; p2 = p1; p1 = c;
           }
           // MAC-shaped tokens
           let tok = "";
@@ -274,17 +288,26 @@ workflow:
           p
         }
         // true if any leaf below an SSID-named key is not a <PLACEHOLDER> string (null / empty collections are fine;
-        // numbers, booleans and real-looking strings are not)
-        fn ssid_leaves_bad(v) {
+        // numbers, booleans and real-looking strings are not). Review r8 P2 (Codex PR #23 round 5): mapping KEYS are
+        // data too (`ssid_map: {<real SSID>: ...}`): a key must be a <PLACEHOLDER> or one of `meta` = the inventory's
+        // DECLARED VLAN names + radio band ids + structural field names (SSID_META below; keep in sync with
+        // SSID_META_KEYS in tests/check_repo.py)
+        fn ssid_leaves_bad(v, meta) {
           let t = type_of(v);
           if t == "()" { return false; }
           if t == "string" { return !is_angle(v); }
-          if t == "array" { for x in v { if ssid_leaves_bad(x) { return true; } } return false; }
-          if t == "map" { for k in v.keys() { if ssid_leaves_bad(v[k]) { return true; } } return false; }
+          if t == "array" { for x in v { if ssid_leaves_bad(x, meta) { return true; } } return false; }
+          if t == "map" {
+            for k in v.keys() {
+              if !is_angle(k) && !meta.contains(k.to_lower()) { return true; }
+              if ssid_leaves_bad(v[k], meta) { return true; }
+            }
+            return false;
+          }
           true
         }
         // recursive scan of keys and values; returns [ [location, message], ... ]
-        fn scan(location, value, path, strict, skip) {
+        fn scan(location, value, path, strict, skip, meta) {
           let errs = [];
           let t = type_of(value);
           if t == "map" {
@@ -302,14 +325,14 @@ workflow:
               // SSID-named keys (review r7 P2): EVERY leaf below the key (strings in lists / maps, any depth) must be a
               // <PLACEHOLDER> in git mode; a list or map holding a real-looking SSID is rejected like a plain string.
               // Edge mode (real SSIDs on the edge box) is unchanged.
-              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v) {
-                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value, also inside lists / maps)"]);
+              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v, meta) {
+                errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value and map key, also inside lists / maps)"]);
                 continue;
               }
-              errs += scan(location, v, sub, strict, []);
+              errs += scan(location, v, sub, strict, [], meta);
             }
           } else if t == "array" {
-            for (v, i) in value { errs += scan(location, v, path + "[" + i + "]", strict, []); }
+            for (v, i) in value { errs += scan(location, v, path + "[" + i + "]", strict, [], meta); }
           } else if t == "string" {
             for pr in secret_value_problems(value) { errs.push([location, "field '" + path + "' " + pr]); }
             if strict { for pr in real_network_problems(value) { errs.push([location, "field '" + path + "' " + pr]); } }
@@ -388,6 +411,10 @@ workflow:
 
         let mode = workload.mode;
         let strict = mode != "edge";
+        // keys allowed below SSID-named keys besides <PLACEHOLDER>s (review r8 P2): radio band ids, structural field
+        // names and — added once the inventory is parsed — its declared VLAN names
+        let meta = ["b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz",
+                    "primary", "secondary", "name", "ssid", "band", "bands", "vlan", "vlans", "hidden", "enabled", "security"];
         let errs = [];
         let warns = [];
         let raw = if type_of(load_yaml.result) == "string" { load_yaml.result } else { load_yaml.data };
@@ -398,6 +425,9 @@ workflow:
           errs.push(["inventory", "top level must be a mapping"]);
         } else {
           errs += ctrl_scan(inv, "");
+          if type_of(inv.vlans) == "array" {
+            for vl in inv.vlans { if type_of(vl) == "map" && type_of(vl.name) == "string" && vl.name != "" { meta.push(vl.name.to_lower()); } }
+          }
           if inv.version != 1 { errs.push(["version", "must be 1"]); }
           // zones
           let r = entries(inv, "zones", true); let zents = r[0]; errs += r[1];
@@ -405,7 +435,7 @@ workflow:
           for pair in zents {
             let l = loc("zones", pair[0], pair[1], "zone_id");
             if type_of(pair[1].name) == "()" || pair[1].name == "" { errs.push([l, "name is required"]); }
-            errs += scan(l, pair[1], "", strict, []);
+            errs += scan(l, pair[1], "", strict, [], meta);
           }
           // rooms
           r = entries(inv, "rooms", true); let rents = r[0]; errs += r[1];
@@ -416,7 +446,7 @@ workflow:
             let l = loc("rooms", pair[0], r, "room_id");
             if !(type_of(r.zone_id) == "string" && r.zone_id in zones) { errs.push([l, "zone_id " + show(r.zone_id) + " is not a declared zone"]); }
             if !ROOM_KINDS.contains(r.kind) { errs.push([l, "kind " + show(r.kind) + " must be one of " + join(ROOM_KINDS, ", ")]); }
-            errs += scan(l, r, "", strict, []);
+            errs += scan(l, r, "", strict, [], meta);
             if type_of(r.room_id) == "string" && rooms_seen[r.room_id] == pair[0] { rooms[r.room_id] = r; }
           }
           // vlans
@@ -437,7 +467,7 @@ workflow:
               else if strict && !(is_doc_network(subnet) || is_angle(subnet)) { errs.push([l, "subnet must be an RFC 5737 documentation range or <PLACEHOLDER> in git"]); }
             }
             if "isolated" in v && type_of(v.isolated) != "bool" { errs.push([l, "isolated must be true/false"]); }
-            errs += scan(l, v, "", strict, ["subnet"]);
+            errs += scan(l, v, "", strict, ["subnet"], meta);
           }
           let vlans = [];
           for n in vnames.keys() { if VLAN_NAMES.contains(n) { vlans.push(n); } }
@@ -451,7 +481,7 @@ workflow:
             let l = "vlan_routes[" + pair[0] + "]";
             for end in ["from", "to"] { if !ROUTE_TARGETS.contains(r[end]) { errs.push([l, end + " " + show(r[end]) + " must be one of " + join(ROUTE_TARGETS, ", ")]); } }
             if r["from"] == r["to"] { errs.push([l, "from and to must differ"]); }
-            errs += scan(l, r, "", strict, []);
+            errs += scan(l, r, "", strict, [], meta);
           }
           // credentials
           let creds = [];
@@ -471,7 +501,7 @@ workflow:
           // cloud services
           r = entries(inv, "cloud_services", false); let cents = r[0]; errs += r[1];
           r = unique_ids("cloud_services", cents, "service_id"); let clouds = r[0]; errs += r[1];
-          for pair in cents { errs += scan(loc("cloud_services", pair[0], pair[1], "service_id"), pair[1], "", strict, []); }
+          for pair in cents { errs += scan(loc("cloud_services", pair[0], pair[1], "service_id"), pair[1], "", strict, [], meta); }
           // devices
           r = entries(inv, "devices", true); let dents = r[0]; errs += r[1];
           if dents.len() == 0 && type_of(inv.devices) == "array" { errs.push(["devices", "at least one device is required"]); }
@@ -576,7 +606,7 @@ workflow:
               }
               if !okd { errs.push([l, "install_date must be a real calendar date YYYY-MM-DD (year 0001-9999, month length and leap years checked) or a <PLACEHOLDER>"]); }
             }
-            errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"]);
+            errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"], meta);
           }
           if dents.len() > 0 && edge_count != 1 { errs.push(["devices", "exactly one device_type: edge_box is required (found " + edge_count + ")"]); }
           // links
@@ -610,7 +640,7 @@ workflow:
             let key = if a < b { a + "|" + b } else { b + "|" + a };
             if key in seen_pairs { errs.push([l, "duplicate link (also network_links[" + seen_pairs[key] + "])"]); }
             seen_pairs[key] = pair[0];
-            errs += scan(l, k, "", strict, []);
+            errs += scan(l, k, "", strict, [], meta);
             // directed tree (review r4 P2): `from` is the child, `to` its parent towards the edge box (device links
             // only; links to/from cloud services are WAN dependencies, not LAN parents)
             if type_of(k["from"]) == "string" && type_of(k["to"]) == "string" && k["from"] in dev_ids && k["to"] in dev_ids && a != b {
@@ -676,7 +706,7 @@ workflow:
               let okg = (type_of(g) == "i64" && g >= 0) || (type_of(g) == "f64" && g >= 0.0 && g - g == 0.0);
               if !okg { errs.push(["health_policy.new_device_grace_minutes", "must be a non-negative number of minutes (0 disables the new-device grace period)"]); }
             }
-            errs += scan("health_policy", pol, "", strict, []);
+            errs += scan("health_policy", pol, "", strict, [], meta);
           } else if type_of(pol) != "()" { errs.push(["health_policy", "must be a mapping"]); }
           // unknown sections: warned AND scanned (must not smuggle secrets / real network data into git)
           for key in inv.keys() {
@@ -684,7 +714,7 @@ workflow:
               warns.push([key_label(key), "unknown top-level section (ignored)"]);
               let wrapped = #{};
               wrapped[key] = inv[key];
-              errs += scan(key_label(key), wrapped, "", strict, []);
+              errs += scan(key_label(key), wrapped, "", strict, [], meta);
             }
           }
         }

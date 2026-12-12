@@ -1,0 +1,45 @@
+# Test fixture (spec 001, TC-001-40, Codex PR #23 round 5 / review r8 P2): the git-mode IPv4 guard. Real-looking
+# addresses are NEVER committed: the suite's `prep` step substitutes the @@...@@ tokens (shell arithmetic) into
+# .noetl/test/ipv4_guard.yaml (git-ignored). Each device carries its address twice — as `ip` and inside free text
+# (`notes`) — so the expected git-mode result is exactly 12 errors (2 per device), none for `motion_versions_01`:
+#   ip_cgnat_low_01   first CGNAT address (100.64/10)     ip_below_cgnat_01  the last address before CGNAT
+#   ip_cgnat_high_01  last CGNAT address (100.127/16 end)  ip_above_cgnat_01  the first address after CGNAT
+#   ip_leading_zero_01      the 10/8 address ...1 written with 0-prefixed octets
+#   ip_leading_zero_doc_01  an RFC 5737 192.0.2/24 address written with 0-prefixed octets (non-canonical)
+# `motion_versions_01` holds dotted NON-addresses only (versions, dates, five-part numbers) and stays clean.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: ip_cgnat_low_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@CGNAT_LOW@@", notes: "uplink @@CGNAT_LOW@@", safety_critical: false }
+  - { device_id: ip_cgnat_high_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@CGNAT_HIGH@@", notes: "uplink @@CGNAT_HIGH@@", safety_critical: false }
+  - { device_id: ip_below_cgnat_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@BELOW_CGNAT@@", notes: "uplink @@BELOW_CGNAT@@", safety_critical: false }
+  - { device_id: ip_above_cgnat_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@ABOVE_CGNAT@@", notes: "uplink @@ABOVE_CGNAT@@", safety_critical: false }
+  - { device_id: ip_leading_zero_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@LEADING_ZERO@@", notes: "uplink @@LEADING_ZERO@@", safety_critical: false }
+  - { device_id: ip_leading_zero_doc_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: "@@LEADING_ZERO_DOC@@", notes: "uplink @@LEADING_ZERO_DOC@@", safety_critical: false }
+  - { device_id: motion_versions_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, notes: "firmware v1.0.0.1, release V10.20.30.40, app 1.2.3, oid 1.2.3.4.5, build 1.2.3.400, date 2026.12.11, lo 127.0.0.1",
+      safety_critical: false }
+network_links:
+  - { from: ip_cgnat_low_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ip_cgnat_high_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ip_below_cgnat_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ip_above_cgnat_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ip_leading_zero_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ip_leading_zero_doc_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_versions_01, to: edge-box, medium: wifi, vlan: iot }

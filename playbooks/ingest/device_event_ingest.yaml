@@ -39,6 +39,23 @@
 #     critical `rejected` event plus one open critical `safety_event_rejected` alert per device and kind (counted,
 #     details.dispatched). With apply == "true" the response runs FIRST, before any database write. A payload that is
 #     malformed AND has a bad timestamp is still a malformed safety event (critical, no dispatch).
+#   - dispatch-failure resilience (review r8 = Codex PR #23 round 5 P1, in-scope part): the noetl 9.20 runtime cannot
+#     catch a failing child playbook — a `kind: playbook` child that throws or ends with status error fails the
+#     calling step and aborts the whole run (child_result() bails; step `spec.on_error` is not applied by any runtime,
+#     tool `spec.policy` is refused locally), which would have dropped the event, the state update and the critical
+#     rejection alert. So `dispatch_safety` starts the response in its OWN `noetl run` process (a shell step that
+#     always exits 0 and prints the child's exit code + JSON envelope) and `dispatch_check` classifies the outcome:
+#     ok only if exit code 0 AND envelope status "ok" AND the response's final result is not an error (status
+#     error/failed/failure, ok: false or a non-empty `error`). Otherwise `record_dispatch_failure` writes one critical
+#     `safety_dispatch_failed` event + one open critical `safety_dispatch_failed` alert per device and kind
+#     (details.count incremented per failure, details.reason / rc / response), and the run STILL continues to
+#     `upsert_state` (valid ts) or `reject` (invalid / future ts). The response still runs before any database write.
+#     The response playbook is resolved as playbooks/safety/<kind>_response.yaml relative to the working directory
+#     (the repository / edge checkout root, like config/devices.yaml) and run with `${NOETL:-noetl} run --runtime
+#     local`. DRAFT: playbooks/safety/water_leak_response.yaml and propane_leak_response.yaml are unchanged from main
+#     and do not load in the noetl 9.20 local runtime yet (scalar HTTP auth, `kind: python`); until that refactor
+#     (deferred by the owner to a separate PR under #22) every real dispatch is recorded as safety_dispatch_failed.
+#     No timeout is applied to the response process yet (tasks.md).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -257,12 +274,21 @@ workflow:
                  "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
         }
         let safety_payload = if kind == "propane" && type_of(ppm) != "()" { #{ ppm: ppm } } else { payload };
+        // review r8: the response runs in its own `noetl run` process. Its workload overrides are ONE shell-quoted JSON
+        // argument built here from validated values only (device id [a-z0-9_-], correlation id [A-Za-z0-9_.:-], the
+        // validated reading, the trusted thresholds); the path is one of two constants
+        fn sq(v) { let t = "" + v; t.replace("'", "'\\''"); "'" + t + "'" }
+        let dispatch_cmd = if dispatch {
+          #{ path: sq(if knd == "leak" { "playbooks/safety/water_leak_response.yaml" } else { "playbooks/safety/propane_leak_response.yaml" }),
+             payload: sq(to_json(#{ device_id: dev, correlation_id: corr, payload: safety_payload, warn_ppm: warn_ppm, critical_ppm: crit_ppm })) }
+        } else { #{ path: "", payload: "" } };
         #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons,
            device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
            severity: severity, malformed_safety: malformed_safety, alarm: alarm, alarm_rejected: alarm_rejected,
            dispatch: dispatch, reject_severity: rej_sev, reject_alert_kind: alert_kind,
            thresholds: #{ propane_warn_ppm: warn_ppm, propane_critical_ppm: crit_ppm },
-           correlation_id: corr, payload: payload, safety_payload: safety_payload, state_patch: patch, state_remove: remove,
+           correlation_id: corr, payload: payload, safety_payload: safety_payload, dispatch_cmd: dispatch_cmd,
+           state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
                    ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
                    reject: rej } }
@@ -297,16 +323,87 @@ workflow:
     # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
     # Runs for every valid alarm payload from a well-formed device id, also when the event's timestamp was rejected
     # (review r7 P1): event-time validation gates the iot.device state update, never the safety response.
+    # Review r8: a separate process, so a failing response can be observed instead of aborting this run. The step
+    # itself always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>` followed by the child's --json envelope.
+    # Only the validated reading (propane: {ppm}) and the TRUSTED thresholds are passed, never event-supplied levels.
     tool:
-      kind: playbook
-      path: "{{ 'iot/safety/water_leak_response' if normalize.kind == 'leak' else 'iot/safety/propane_leak_response' }}"
-      args:
-        device_id: "{{ normalize.device_id }}"
-        correlation_id: "{{ normalize.correlation_id }}"
-        # only the validated reading (propane: {ppm}) and the TRUSTED thresholds, never event-supplied alarm levels
-        payload: "{{ normalize.safety_payload }}"
-        warn_ppm: "{{ normalize.thresholds.propane_warn_ppm }}"
-        critical_ppm: "{{ normalize.thresholds.propane_critical_ppm }}"
+      kind: shell
+      command: |
+        out=$("${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json 2>/dev/null) && rc=0 || rc=$?
+        printf 'NOETL_DISPATCH_RC=%s\n' "$rc"
+        printf '%s\n' "$out" | sed -n '/^{/,$p'
+    next: { arcs: [ { step: dispatch_check } ] }
+
+  - step: dispatch_check
+    # Review r8: classify the response outcome and build the safety_dispatch_failed SQL (escaped here, like `normalize`).
+    # The child's error text is never copied into the database (only its exit code and run status).
+    tool:
+      kind: rhai
+      code: |
+        fn lit(v) { if type_of(v) == "()" { return "NULL"; } let s = "" + v; s.replace("'", "''"); "'" + s + "'" }
+        fn jlit(v) { lit(to_json(v)) + "::jsonb" }
+        let r = dispatch_safety;
+        let out = if type_of(r) == "string" { r } else if type_of(r) == "map" && "result" in r && type_of(r.result) == "string" { r.result } else { "" };
+        let rc = -1; let env = ();
+        let nl = out.index_of("\n");
+        let first = if nl >= 0 { out.sub_string(0, nl) } else { out };
+        first.trim();
+        if first.starts_with("NOETL_DISPATCH_RC=") {
+          let n = first.sub_string(18);
+          let digits = n.len() > 0 && n.len() <= 3;
+          for ch in n.chars() { if ch < '0' || ch > '9' { digits = false; } }
+          if digits { rc = parse_int(n); }
+          if nl >= 0 { let body = out.sub_string(nl + 1); try { env = parse_json(body); } catch { env = (); } }
+        }
+        let status = if type_of(env) == "map" && type_of(env.status) == "string" { env.status } else { "" };
+        let fr = if type_of(env) == "map" { env.final_result } else { () };
+        if type_of(fr) == "string" { let x = (); try { x = parse_json(fr); } catch { x = fr; } fr = x; }
+        let fr_bad = false;
+        if type_of(fr) == "map" {
+          let st = if type_of(fr.status) == "string" { fr.status.to_lower() } else { "" };
+          let err = fr.error;
+          fr_bad = ["error", "failed", "failure", "fail"].contains(st) || fr.ok == false
+                   || (type_of(err) == "string" && err != "") || err == true || type_of(err) == "map";
+        }
+        let reason = if rc != 0 { "safety response exited with code " + rc }
+                     else if status != "ok" { "safety response run status is not ok" }
+                     else if fr_bad { "safety response returned a non-ok result" }
+                     else { "" };
+        let ok = reason == "";
+        let dev = normalize.device_id; let knd = normalize.kind; let corr = normalize.correlation_id;
+        // step results may reach rhai as text: accept the bool and its string form
+        let valid = normalize.valid == true || normalize.valid == "true";
+        let resp = if knd == "leak" { "iot/safety/water_leak_response" } else { "iot/safety/propane_leak_response" };
+        let sql = "";
+        if !ok {
+          let msg = knd + " safety response for " + dev + " FAILED (" + reason + "); the event is still persisted (" +
+                    (if valid { "state updated" } else { "state update rejected" }) + "): check the device and actuators";
+          let det = #{ count: 1, reason: reason, rc: rc, response: resp, severity: normalize.severity, state_applied: valid };
+          sql = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
+                "VALUES (" + lit(dev) + ", 'safety_dispatch_failed', 'critical', " + lit(corr) + ", now(), " +
+                jlit(#{ kind: knd, reason: reason, rc: rc, response: resp, state_applied: valid }) + ");\n" +
+                "INSERT INTO iot.alert AS a (device_id, kind, alert_key, severity, status, correlation_id, message, details)\n" +
+                "VALUES (" + lit(dev) + ", 'safety_dispatch_failed', " + lit(knd) + ", 'critical', 'open', " + lit(corr) + ", " + lit(msg) + ", " + jlit(det) + ")\n" +
+                "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET\n" +
+                "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reason', EXCLUDED.details->'reason', 'rc', EXCLUDED.details->'rc', 'state_applied', EXCLUDED.details->'state_applied'),\n" +
+                "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
+        }
+        #{ ok: ok, rc: rc, status: status, reason: reason, response: resp, response_result: fr, sql: sql }
+    next:
+      arcs:
+        # a failed response is recorded FIRST, then the event is persisted exactly as on success
+        - { step: record_dispatch_failure, when: "{{ not dispatch_check.ok }}" }
+        - { step: upsert_state, when: "{{ dispatch_check.ok and normalize.valid }}" }
+        - { step: reject, when: "{{ dispatch_check.ok and not normalize.valid }}" }
+
+  - step: record_dispatch_failure
+    # Review r8: one critical `safety_dispatch_failed` event + open alert per device and kind (details.count per
+    # failure). Then the state update (valid ts) or the critical rejection (invalid / future ts) still follows.
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        {{ dispatch_check.sql }}
     next:
       arcs:
         - { step: upsert_state, when: "{{ normalize.valid }}" }

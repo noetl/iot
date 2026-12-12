@@ -48,6 +48,21 @@ is not a `<PLACEHOLDER>`/`gsm://` reference, regardless of length) and also reje
 values and URLs with embedded credentials are rejected in both modes. Error messages name the entry and field, never
 the value.
 
+Review r8 (Codex PR #23 round 5 P2): **mapping keys are data** under secret- and SSID-named keys, at any depth —
+`ssid_map: {<real SSID>: "<IOT_SSID>"}` is rejected in git mode and by `tests/check_repo.py`, `api_keys: {<short key>:
+<VALUE>}` by `tests/check_repo.py` (the runtime validator already rejects every non-empty secret-named field). Allowed
+keys: placeholders (`{"<IOT_SSID>": "<IOT_SSID>"}`) and narrowly scoped metadata names — below SSID keys the
+inventory's declared VLAN names (check_repo, without an inventory: `mgmt`, `iot`, `cameras`, `guest`, `staff`), radio
+band ids (`b24`, `b5`, `b6`, `2g`/`5g`/`6g`, `2_4ghz`/`5ghz`/`6ghz`, …) and structural names (`primary`, `secondary`,
+`name`, `ssid`, `band(s)`, `vlan(s)`, `hidden`, `enabled`, `security`); below secret keys (check_repo) the structural
+names of a credential reference (`value`, `ref`, `type`, `kind`, `alias`, `source`, `provider`, `format`, `name`,
+`env`, `path`, `version`) and the declared credential-alias map `credentials: {<alias_id>: gsm://...}`, where an alias id
+key is allowed only with a `gsm://` value. **IPv4 guard** (git mode and check_repo): dotted quads are parsed by hand and
+every valid address is rejected except the RFC 5737 documentation ranges, loopback 127/8 and (check_repo) the
+unspecified 0.0.0.0 — so CGNAT 100.64/10, multicast and reserved ranges are rejected too — and any leading-zero
+(0-prefixed) octet form is rejected as non-canonical, even of a documentation address. Not addresses: octets > 255,
+five or more dotted parts, dates / versions with fewer parts, and a `v`/`V` version token directly before the digits.
+
 ## 2. Topology (`playbooks/inventory/topology_check.yaml`)
 
 - Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, DIRECTED child → parent.
@@ -144,15 +159,30 @@ ignored (`event_input.ignored.{bad_ts,future,future_observation,bad_observation}
 Event kinds written by spec 001 (all only on the `apply=true` path, which has not yet run against a database — T031/T033):
 `inventory_load`, `device_added`, `device_updated`, `room_change`, `device_deactivated`, `segmentation_violation`,
 `health_transition`, `alert_raised`, `alert_escalated`, `alert_resolved`, `task_opened`, `task_closed`, and from
-`device_event_ingest.yaml` the event's own kind or `rejected` (severity `critical` for a malformed safety event,
-else `warning`). Inventory-level events use `device_id = 'inventory'`. **Planned, not yet implemented:**
+`device_event_ingest.yaml` the event's own kind, `rejected` or `safety_dispatch_failed`. A `rejected` event is
+`critical` in two cases — a malformed safety event (`propane` / `leak` with a missing / wrongly typed payload field), and
+a VALID safety alarm (propane ≥ warn, `water_leak: true`) whose state update was rejected because of an invalid or
+> 300 s future timestamp (or a malformed device id) — and `warning` for every other rejection. A
+`safety_dispatch_failed` event (review r8) is always `critical`. Inventory-level events use `device_id = 'inventory'`. **Planned, not yet implemented:**
 `inventory_load_rejected` (tasks.md T016a — a rejected load currently only fails the run and writes nothing).
 
 Alert kinds: `device_offline`, `segmentation_violation`, `malformed_safety_event` (ingest: one open critical alert
 per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per malformed event), and
 `safety_event_rejected` (ingest, review r7 P1: a VALID safety alarm whose state update was rejected because of an
 invalid / > 300 s future timestamp or a malformed device id; critical, same key and count rules, `details.dispatched`
-= whether the safety response ran — it does whenever the device id is well-formed).
+= whether the safety response ran — it does whenever the device id is well-formed), and `safety_dispatch_failed`
+(ingest, review r8 = Codex PR #23 round 5 P1: the safety response for a dispatched alarm exited non-zero, did not end
+with run status `ok`, or returned a non-ok result (`status` error / failed, `ok: false`, a non-empty `error`); one open
+critical alert per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per failure,
+`details.reason` / `rc` / `response` / `state_applied`; written together with a critical `safety_dispatch_failed`
+event BEFORE the state update or the critical rejection, which still follow — a failed response never drops the event).
+
+**Safety response playbooks (DRAFT, deferred):** `playbooks/safety/water_leak_response.yaml` and
+`playbooks/safety/propane_leak_response.yaml` are unchanged from `main` and are **not yet refactored for noetl 9.20.0**:
+they fail strict validation and do not load in the local runtime (scalar HTTP `auth:` values, `kind: python` steps the
+local runtime does not run). The owner deferred that refactor to a separate PR under #22 (tasks.md T048). Until then the
+ingest's dispatch of a real alarm is recorded as `safety_dispatch_failed` (exit code ≠ 0) instead of aborting the run;
+the HA-local / hardware shutoffs stay the primary safety layer (Constitution).
 
 ## 5. Playbook inputs and results (local runtime)
 
@@ -163,7 +193,7 @@ invalid / > 300 s future timestamp or a malformed device id; critical, same key 
 | `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
 | `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply`, `confirm_apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
 | `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply`, `confirm_apply` | `sweep` → the `evaluate` result |
-| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, alarm, alarm_rejected, dispatch, reject_severity, reject_alert_kind, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info. Safety actuation is separate from event-time validation (review r7 P1): a valid alarm (propane ≥ warn, `water_leak: true`) with a bad / future `ts` still has `dispatch: true` (`alarm_rejected: true`, `valid: false`, `reject_severity: critical`, `reject_alert_kind: safety_event_rejected`); with `apply` the response runs first, then the state update (valid) or the critical rejection |
+| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, alarm, alarm_rejected, dispatch, reject_severity, reject_alert_kind, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info. Safety actuation is separate from event-time validation (review r7 P1): a valid alarm (propane ≥ warn, `water_leak: true`) with a bad / future `ts` still has `dispatch: true` (`alarm_rejected: true`, `valid: false`, `reject_severity: critical`, `reject_alert_kind: safety_event_rejected`); with `apply` the response runs first, then the state update (valid) or the critical rejection. Review r8: the response runs in its own `noetl run --runtime local` process (`dispatch_safety`, `playbooks/safety/<kind>_response.yaml` relative to the working directory); `dispatch_check` → `{ok, rc, status, reason, response, response_result, sql}`; when not ok, `record_dispatch_failure` writes the `safety_dispatch_failed` event + alert and the run still continues to the state update / critical rejection |
 | `device_event_ingest_subscribe.yaml` (DRAFT) | event fields from the subscription message | calls `device_event_ingest.yaml` with `apply: "true"` and `pg_auth: pg_iot` hard-coded after binding |
 
 Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,
