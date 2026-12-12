@@ -31,9 +31,12 @@ drills are mandatory for safety-critical features (003, 005, 006, 007).
 `water_leak_detected`, `propane_ppm_high`, `sensor_heartbeat_missing`, `sensor_heartbeat_ok`, `sensor_battery_low`,
 `coordinator_heartbeat_missing`, `cloud_unreachable`, `motion_detected`, `hvac_telemetry`, `checkin_request`,
 `window_contact_open`, `energy_reading`; spec 001 health cases also use `coordinator_heartbeat_ok`,
-`hvac_heartbeat_ok`, `leak_heartbeat_25min_ago`, `window_heartbeat_25min_ago`, `motion_battery_ok`.
+`hvac_heartbeat_ok`, `leak_heartbeat_25min_ago`, `window_heartbeat_25min_ago`, `motion_battery_ok`,
+`new_device_heartbeat_ok`.
 
-`tests/fixtures/inventory/` — spec 001 inventories: `valid_minimal`, `health_small` (health cases), `invalid_*`
+`tests/fixtures/inventory/` — spec 001 inventories: `valid_minimal`, `health_small` (health cases),
+`health_new_device` (new-device grace period, TC-001-25: `health_policy.new_device_grace_minutes`; the suite's `prep`
+step derives `.noetl/test/grace_{0,-5,sixty,true,absent}.yaml` from its policy line), `invalid_*`
 (missing room, literal secret, secret-named keys incl. camelCase / run-together `*pass` / radio keys / unknown
 section, secrets in `vlan_routes` + `health_policy` and control characters (`invalid_routes_policy_control`),
 duplicate id, duplicate MAC, bad references, real network data, camera in guest room) and `violation_*`
@@ -55,8 +58,8 @@ The suite writes its per-case report to `.noetl/test/report.json` (`kind: sink`)
 `run_local.sh` prints PASS/FAIL per case even when the run fails.
 
 Most cases call the playbooks in-process with `kind: playbook`. The `nested` step starts child `noetl run` processes
-(same binary, `$NOETL` or `noetl`) for two things `kind: playbook` cannot observe: the non-zero exit of a rejected load
-(`fail_on_invalid=true`), and an argv probe — a `bash` wrapper placed first on the child's `PATH` that logs the length
+(same binary, `$NOETL` or `noetl`) for what `kind: playbook` cannot observe: the non-zero exit of a rejected load
+(`fail_on_invalid=true`) and of a sweep with an invalid `new_device_grace_minutes` override, and an argv probe — a `bash` wrapper placed first on the child's `PATH` that logs the length
 of the largest argument every shell step receives — while loading the generated ~60-device inventory. The case fails
 if any shell argument reaches 100 KiB (Linux limit: 128 KiB per argument). `tests/check_repo.py` additionally rejects
 `{{ step.sql|data|mermaid|result }}` inside any playbook shell command.

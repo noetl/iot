@@ -40,6 +40,11 @@ workflow:
         mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 60 34 251 1 2 3)
         sed -e "s/@@REAL_LOOKING_IP@@/$priv/" -e "s/@@REAL_LOOKING_PUBLIC_IP@@/$pub/" -e "s/@@REAL_LOOKING_MAC@@/$mac/" \
           "{{ workload.fx }}/invalid_real_network_data.yaml" > "{{ workload.out }}/real_network.yaml"
+        # new-device grace period variants (owner decision 2026-12-11): rewrite the one policy line of the fixture
+        g="{{ workload.fx }}/health_new_device.yaml"; gl='  new_device_grace_minutes: 1440'
+        grep -qx "$gl" "$g"
+        for v in 0 -5 sixty true; do sed -e "s/^$gl\$/  new_device_grace_minutes: $v/" "$g" > "{{ workload.out }}/grace_$v.yaml"; done
+        sed -e "/^$gl\$/d" "$g" > "{{ workload.out }}/grace_absent.yaml"
         printf '{"priv":"%s","pub":"%s","mac":"%s"}\n' "$priv" "$pub" "$mac"
     next: { arcs: [ { step: nested } ] }
 
@@ -96,8 +101,16 @@ workflow:
         rej_msg=false; grep -q 'inventory rejected (nothing written)' "$o/l_reject.log" && rej_msg=true
         rej_room=false; grep -q "room_id (room assignment) is required" "$o/l_reject.log" && rej_room=true
         rej_files=false; [ -e "$o/l_reject/inventory_load.sql" ] || [ -e "$o/l_reject/topology.json" ] && rej_files=true
-        printf '{"n":%d,"big_rc":%d,"big_bytes":%d,"big_upserts":%d,"big_begins":%d,"big_commits":%d,"big_second":"%s","big_last":"%s","big_topology_bytes":%d,"probe_calls":%d,"max_arg":%d,"rej_rc":%d,"rej_msg":%s,"rej_room":%s,"rej_files":%s}\n' \
-          $n $big_rc $bytes $upserts $begins $commits "$second" "$last" $tbytes $calls $max_arg $rej_rc $rej_msg $rej_room $rej_files
+        # 3. an invalid workload override of the grace period stops the sweep (non-zero exit, value not echoed)
+        "$nb" run playbooks/inventory/health_evaluate.yaml --runtime local --set inventory=tests/fixtures/inventory/health_new_device.yaml \
+          --set event_files=tests/fixtures/events/coordinator_heartbeat_ok.json --set new_device_grace_minutes=-90x \
+          --set out_dir="$o/h_grace_bad" > "$o/h_grace_bad.log" 2>&1
+        gbad_rc=$?
+        gbad_msg=false; grep -q 'new_device_grace_minutes must be a non-negative number' "$o/h_grace_bad.log" && gbad_msg=true
+        gbad_echo=false; grep -q -- '-90x' "$o/h_grace_bad.log" && gbad_echo=true
+        gbad_files=false; [ -e "$o/h_grace_bad/health_sweep.sql" ] && gbad_files=true
+        printf '{"n":%d,"big_rc":%d,"big_bytes":%d,"big_upserts":%d,"big_begins":%d,"big_commits":%d,"big_second":"%s","big_last":"%s","big_topology_bytes":%d,"probe_calls":%d,"max_arg":%d,"rej_rc":%d,"rej_msg":%s,"rej_room":%s,"rej_files":%s,"gbad_rc":%d,"gbad_msg":%s,"gbad_echo":%s,"gbad_files":%s}\n' \
+          $n $big_rc $bytes $upserts $begins $commits "$second" "$last" $tbytes $calls $max_arg $rej_rc $rej_msg $rej_room $rej_files $gbad_rc $gbad_msg $gbad_echo $gbad_files
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -241,6 +254,68 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
             args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
                     event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_heartbeat_missing.json" } }
+    next: { arcs: [ { step: g_new } ] }
+
+  # ---------------- new-device grace period (T043, owner decision 2026-12-11; inventory: health_new_device.yaml) ----
+  # leak_kitchen_01 last heartbeat 03:50 (seen, then silent > 15 min); motion_kitchen_02 never seen, installed today;
+  # motion_kitchen_03 never seen, installed 2026-12-07; window_room1_01 registered 04:00 via `registered_at`;
+  # motion_common_01 has a registration time in the future (ignored => no grace).
+  - step: g_new
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/g_new",
+                    registered_at: '{"window_room1_01":"2026-12-09T04:00:00Z","motion_common_01":"2026-12-20T00:00:00Z"}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/leak_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: g_expired } ] }
+  - step: g_expired
+    # grace 240 min (workload override): registered 2026-12-09T00:00Z + 4 h = 04:00Z < now 04:15Z => offline as usual
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    new_device_grace_minutes: "240", previous: '{"motion_kitchen_02":"unmonitored"}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_zero_override } ] }
+  - step: g_zero_override
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    new_device_grace_minutes: "0", registered_at: '{"window_room1_01":"2026-12-09T04:00:00Z"}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_zero_inventory } ] }
+  - step: g_zero_inventory
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.out }}/grace_0.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_absent } ] }
+  - step: g_absent
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.out }}/grace_absent.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_seen } ] }
+  - step: g_seen
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"motion_kitchen_02":"unmonitored"}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/new_device_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_was_online } ] }
+  - step: g_was_online
+    # classified online by an earlier sweep (so it HAS been seen) and silent now, no heartbeat in this sweep's events
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"motion_kitchen_02":"online"}', event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: v_grace_zero } ] }
+  - step: v_grace_zero
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/grace_0.yaml" } }
+    next: { arcs: [ { step: v_grace_negative } ] }
+  - step: v_grace_negative
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/grace_-5.yaml" } }
+    next: { arcs: [ { step: v_grace_text } ] }
+  - step: v_grace_text
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/grace_sixty.yaml" } }
+    next: { arcs: [ { step: v_grace_bool } ] }
+  - step: v_grace_bool
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/grace_true.yaml" } }
     next: { arcs: [ { step: s_sweep } ] }
   - step: s_sweep
     tool: { kind: playbook, path: ../../playbooks/inventory/device_health_sweep.yaml, return_result: true, result_step: sweep,
@@ -277,7 +352,7 @@ workflow:
                  l_dup_id/inventory_load.sql l_dup_mac/inventory_load.sql l_refs/inventory_load.sql \
                  l_cam_room/inventory_load.sql l_real_git/inventory_load.sql l_real_git/topology.json \
                  t_example/topology.mmd t_example/topology.json h_offline/health_sweep.sql h_recover/health_sweep.sql \
-                 s_sweep/health_sweep.sql l_routes_ctrl/inventory_load.sql pwned_quote pwned_subst; do
+                 s_sweep/health_sweep.sql g_new/health_sweep.sql l_routes_ctrl/inventory_load.sql pwned_quote pwned_subst; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -332,6 +407,17 @@ workflow:
         j_h_recover: "{{ h_recover.data }}"
         j_h_watchdog: "{{ h_watchdog.data }}"
         j_s_sweep: "{{ s_sweep.data }}"
+        j_g_new: "{{ g_new.data }}"
+        j_g_expired: "{{ g_expired.data }}"
+        j_g_zero_override: "{{ g_zero_override.data }}"
+        j_g_zero_inventory: "{{ g_zero_inventory.data }}"
+        j_g_absent: "{{ g_absent.data }}"
+        j_g_seen: "{{ g_seen.data }}"
+        j_g_was_online: "{{ g_was_online.data }}"
+        j_v_grace_zero: "{{ v_grace_zero.data }}"
+        j_v_grace_negative: "{{ v_grace_negative.data }}"
+        j_v_grace_text: "{{ v_grace_text.data }}"
+        j_v_grace_bool: "{{ v_grace_bool.data }}"
         j_i_missing: "{{ i_missing.data }}"
         j_i_ok: "{{ i_ok.data }}"
       code: |
@@ -438,6 +524,30 @@ workflow:
         c.push(tc_case("health-watchdog-missing-does-not-refresh", "TC-001-22", h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:30:00Z", to_json(h.states["leak_kitchen_01"])));
         h = p(j_s_sweep);
         c.push(tc_case("sweep-wrapper-local", "FR-006/FR-008", h.valid == true && h.status["motion_common_01"] == "degraded" && h.sql.starts_with("-- generated") && fx["s_sweep/health_sweep.sql"] == true, to_json(h.status)));
+        // --- new-device grace period (T043, owner decision 2026-12-11) ---
+        h = p(j_g_new);
+        let gn = h.states["motion_kitchen_02"];
+        let gtr = (); for x in h.transitions { if x.device_id == "motion_kitchen_02" { gtr = x; } }
+        let gsql = if type_of(h.sql) == "string" { h.sql } else { "" };
+        c.push(tc_case("grace-never-seen-new-device-not-offline", "TC-001-25 owner 2026-12-11", h.valid == true && h.policy.new_device_grace_minutes == 1440 && h.status["motion_kitchen_02"] == "unmonitored" && gn.in_grace == true && gn.registered_at == "2026-12-09T00:00:00Z" && gn.registered_from == "install_date" && gn.grace_until == "2026-12-10T00:00:00Z" && has(gn.reasons, "new device: no heartbeat yet") && !ids_of(h.alerts_raise).contains("motion_kitchen_02") && type_of(gtr) == "map" && gtr.to == "unmonitored" && gtr.severity == "info" && gsql.contains("('motion_kitchen_02', 'unmonitored', ") && fx["g_new/health_sweep.sql"] == true && h.summary.counts["unmonitored"] == 2, to_json(gn)));
+        let gw = h.states["window_room1_01"];
+        c.push(tc_case("grace-registered-at-workload-input", "TC-001-25 owner 2026-12-11", h.status["window_room1_01"] == "unmonitored" && gw.in_grace == true && gw.registered_from == "registered_at" && gw.grace_until == "2026-12-10T04:00:00Z" && !ids_of(h.alerts_raise).contains("window_room1_01"), to_json(gw)));
+        c.push(tc_case("grace-past-period-or-unknown-registration-offline", "TC-001-25 owner 2026-12-11", h.status["motion_kitchen_03"] == "offline" && ids_of(h.alerts_raise).contains("motion_kitchen_03") && h.states["motion_kitchen_03"].in_grace == false && has(h.states["motion_kitchen_03"].reasons, "grace period ended") && h.status["motion_common_01"] == "offline" && ids_of(h.alerts_raise).contains("motion_common_01") && h.states["motion_common_01"].in_grace == false, to_json(h.states["motion_kitchen_03"]) + " " + to_json(h.states["motion_common_01"])));
+        let la = (); for a in h.alerts_raise { if a.device_id == "leak_kitchen_01" { la = a; } }
+        c.push(tc_case("grace-never-hides-real-outage", "TC-001-25 owner 2026-12-11", h.status["leak_kitchen_01"] == "offline" && type_of(la) == "map" && la.severity == "critical" && h.states["leak_kitchen_01"].in_grace == false && h.summary.severity == "critical", to_json(h.states["leak_kitchen_01"])));
+        let ge = p(j_g_expired);
+        let etr = false; for x in ge.transitions { if x.device_id == "motion_kitchen_02" && x.from == "unmonitored" && x.to == "offline" && x.severity == "warning" { etr = true; } }
+        c.push(tc_case("grace-expired-offline-as-usual", "TC-001-25 owner 2026-12-11", ge.policy.new_device_grace_minutes == 240.0 && ge.status["motion_kitchen_02"] == "offline" && etr && ids_of(ge.alerts_raise).contains("motion_kitchen_02") && has(ge.states["motion_kitchen_02"].reasons, "grace period ended 2026-12-09T04:00:00Z"), to_json(ge.states["motion_kitchen_02"])));
+        let gz = p(j_g_zero_override); let gi = p(j_g_zero_inventory); let ga = p(j_g_absent);
+        c.push(tc_case("grace-zero-disables", "TC-001-25 owner 2026-12-11", gz.policy.new_device_grace_minutes == 0.0 && gz.status["motion_kitchen_02"] == "offline" && gz.status["window_room1_01"] == "offline" && ids_of(gz.alerts_raise).contains("motion_kitchen_02") && gi.valid == true && gi.policy.new_device_grace_minutes == 0 && gi.status["motion_kitchen_02"] == "offline" && ids_of(gi.alerts_raise).contains("motion_kitchen_02"), to_json(gz.status) + " " + to_json(gi.status)));
+        c.push(tc_case("grace-default-1440-when-absent", "TC-001-25 proposed default", ga.valid == true && ga.policy.new_device_grace_minutes == 1440 && ga.status["motion_kitchen_02"] == "unmonitored" && ga.status["motion_kitchen_03"] == "offline", to_json(ga.policy)));
+        let gs = p(j_g_seen); let gwo = p(j_g_was_online);
+        c.push(tc_case("grace-first-heartbeat-normal-rules", "TC-001-25 owner 2026-12-11", gs.status["motion_kitchen_02"] == "online" && gs.states["motion_kitchen_02"].in_grace == false && gs.states["motion_kitchen_02"].last_seen_at == "2026-12-09T04:05:00Z", to_json(gs.states["motion_kitchen_02"])));
+        c.push(tc_case("grace-not-applied-after-device-was-seen", "TC-001-25 owner 2026-12-11", gwo.status["motion_kitchen_02"] == "offline" && gwo.states["motion_kitchen_02"].in_grace == false && ids_of(gwo.alerts_raise).contains("motion_kitchen_02") && has(gwo.states["motion_kitchen_02"].reasons, "grace not applied"), to_json(gwo.states["motion_kitchen_02"])));
+        let vz = p(j_v_grace_zero); let vn = p(j_v_grace_negative); let vt = p(j_v_grace_text); let vb = p(j_v_grace_bool);
+        let gneedle = "health_policy.new_device_grace_minutes: must be a non-negative number";
+        c.push(tc_case("grace-policy-validated", "TC-001-25 owner 2026-12-11", vz.ok == true && vn.ok == false && has(vn.errors, gneedle) && vt.ok == false && has(vt.errors, gneedle) && !to_json(vt).contains("sixty") && vb.ok == false && has(vb.errors, gneedle) && vn.errors.len() == 1 && vt.errors.len() == 1 && vb.errors.len() == 1, to_json(vz.errors) + " " + to_json(vn.errors) + " " + to_json(vt.errors) + " " + to_json(vb.errors)));
+        c.push(tc_case("grace-workload-override-validated", "TC-001-25 owner 2026-12-11", nz.gbad_rc != 0 && nz.gbad_msg == true && nz.gbad_echo == false && nz.gbad_files == false, to_json(nz)));
         let im = p(j_i_missing); let io = p(j_i_ok);
         c.push(tc_case("ingest-watchdog-missing-not-seen", "TC-001-22", im.valid == true && im.seen == false && im.state_patch == #{ cloud_reachable: false } && im.state_remove.len() == 0, to_json(im)));
         c.push(tc_case("ingest-sign-of-life-clears-cloud-flag", "TC-001-22 / FR-008", io.valid == true && io.seen == true && io.state_remove == ["cloud_reachable"] && io.correlation_id.starts_with("ingest-"), to_json(io)));

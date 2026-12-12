@@ -33,6 +33,8 @@ workload:
   safety_critical_window_minutes: ""     # empty: inventory health_policy, else 15 (owner decision 2026-12-10)
   default_window_minutes: ""             # empty: inventory health_policy, else 60
   low_battery_pct: ""
+  new_device_grace_minutes: ""           # empty: inventory health_policy, else 1440 (proposed; owner decision 2026-12-11)
+  registered_at: "{}"                    # JSON device_id -> ISO time for devices without install_date (device_added)
   correlation_id: ""
   out_dir: .noetl/out
   apply: "false"
@@ -63,6 +65,8 @@ workflow:
         safety_critical_window_minutes: "{{ workload.safety_critical_window_minutes }}"
         default_window_minutes: "{{ workload.default_window_minutes }}"
         low_battery_pct: "{{ workload.low_battery_pct }}"
+        new_device_grace_minutes: "{{ workload.new_device_grace_minutes }}"
+        registered_at: "{{ workload.registered_at }}"
         correlation_id: "{{ workload.correlation_id }}"
         out_dir: "{{ workload.out_dir }}"
     next:

@@ -44,6 +44,11 @@ fixtures, no DB/network), acceptance cases in `tests/acceptance/001-device-inven
 are deactivated, never deleted; safety-critical-on-guest-VLAN alerts staff without blocking the load, a camera in a
 guest room rejects the load; cloud-dependent devices are assumed to be MRCOOL and the lock vendor only (revisit with
 the real inventory, #18).
+Owner, 2026-12-11: derived correlation ids (`load-`/`sweep-`/`ingest-` + sha256 prefix) are fine when none is
+passed in; real IPs in the git-ignored `.noetl/out/topology.json` in edge mode are fine; the new-device grace period
+(T043) is tunable: `health_policy.new_device_grace_minutes` (0 disables; proposed default 1440 = 24 h, no number
+given by the owner). In-grace devices are `unmonitored` (no new status value, schema CHECK unchanged), registration
+time = `install_date` 00:00 UTC, else the `registered_at` sweep input; unknown = no grace.
 
 ## Constitution Check
 

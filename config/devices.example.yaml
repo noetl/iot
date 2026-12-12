@@ -47,6 +47,11 @@ health_policy:
   safety_critical_window_minutes: 15
   window_minutes_by_type: { water_leak: 15, propane_detector: 15 }
   low_battery_pct: 20
+  # New-device grace period (owner decision 2026-12-11: tunable; T043): a monitored device that has never sent a
+  # heartbeat stays `unmonitored` (no offline alert) for this many minutes after it was registered (install_date
+  # 00:00 UTC, else the sweep's `registered_at` input). 0 disables it. Default 1440 (24 h) — a proposed default,
+  # the owner has not picked a number. A device that was seen and then goes silent is never covered by it.
+  new_device_grace_minutes: 1440
 devices:
   # --- network / edge infrastructure (devices too: FR-001 includes the edge box) ---------------------------
   - device_id: edge-box

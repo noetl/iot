@@ -18,6 +18,12 @@
 - Q: Does a segmentation finding block the inventory load? → A: A safety-critical device on the guest VLAN raises an alert to staff but does not block the load; a camera (or other capture device) in a guest room blocks the load (validation error, nothing written).
 - Q: Which devices are cloud-dependent? → A: No full list yet. Assume only the MRCOOL mini-splits (MRCOOL cloud) and the locks (lock vendor cloud) are cloud-dependent; revisit once the real inventory (#18) is filled in.
 
+### Session 2026-12-11 (owner decisions)
+
+- Q: When no correlation id is passed in, may the playbooks derive one (`load-` / `sweep-` / `ingest-` + sha256 prefix)? → A: Yes, derived correlation ids are fine.
+- Q: In edge mode, may the git-ignored `.noetl/out/topology.json` contain the real IPs/MACs of `config/devices.yaml`? → A: Yes, fine (it stays on the edge box; git mode still rejects real network data).
+- Q: A newly added device has no heartbeat yet: grace period before the first sweep marks it offline, or a commissioning check? → A: Grace period, tunable in the health policy (`health_policy.new_device_grace_minutes`, 0 disables). The owner gave no number: 1440 min (24 h) is the proposed default. A never-seen device inside the grace period is reported `unmonitored` with a "new device" reason and raises no offline alert; registration time = `install_date` 00:00 UTC, else the `registered_at` sweep input (later fed from the `device_added` event); unknown registration time = no grace. A device that has been seen and then goes silent is never covered by the grace period.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Register every device with room/zone (Priority: P1)

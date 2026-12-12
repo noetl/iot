@@ -42,12 +42,13 @@ ever committed.
 | TC-001-22 | FR-006 data integrity | Leak sensor last seen 03:30 | `sensor_heartbeat_missing.json` (watchdog report) through the sweep and through `device_event_ingest` normalize | `last_seen_at` is **not** refreshed by a "missing" heartbeat (only `cloud_reachable` merged); a real heartbeat clears a stale cloud flag | Yes | `health-watchdog-missing-does-not-refresh`, `ingest-watchdog-missing-not-seen`, `ingest-sign-of-life-clears-cloud-flag` | Open (T033) |
 | TC-001-23 | FR-008 audit safety | — | `correlation_id` with SQL metacharacters; zone name with an apostrophe | Unsafe correlation id replaced by a derived id matching `^[A-Za-z0-9_.:-]{1,128}$` (never echoed); literals SQL-escaped | No | `correlation-id-sanitized-and-sql-escaped` | n/a |
 | TC-001-24 | FR-006 | Health inventory | All heartbeats fresh; `gateway-fw` `monitored: false` | All monitored devices `online`; `gateway-fw` `unmonitored`; no alerts | No | `health-online-and-unmonitored` | n/a |
+| TC-001-25 | FR-006/FR-007, T043 (owner 2026-12-11: tunable grace) | `health_new_device.yaml`, `health_policy.new_device_grace_minutes: 1440`, now 2026-12-09T04:15Z | Never-seen devices installed today / via `registered_at` / installed 2 days ago / registration time unknown or in the future; leak seen 03:50 then silent; grace override 240 and 0; policy line removed; first heartbeat; previous status `online`; invalid policy values (-5, `sixty`, `true`) and override (`-90x`) | In grace: `unmonitored`, `in_grace: true`, "new device" reason, `info` transition, no offline alert, valid status in the sweep SQL. Past grace / grace 0 / unknown or future registration / previously seen: `offline` + alert as before. Leak stays `offline` (critical). Absent field → 1440 (proposed default). First heartbeat → `online`. Invalid policy → validation error naming `health_policy.new_device_grace_minutes`, value not echoed; invalid override → run stops, nothing written | Yes | `grace-never-seen-new-device-not-offline`, `grace-registered-at-workload-input`, `grace-past-period-or-unknown-registration-offline`, `grace-never-hides-real-outage`, `grace-expired-offline-as-usual`, `grace-zero-disables`, `grace-default-1440-when-absent`, `grace-first-heartbeat-normal-rules`, `grace-not-applied-after-device-was-seen`, `grace-policy-validated`, `grace-workload-override-validated` | Open (T033) |
 
 ## Recorded runs
 
 Safety-critical TCs need a recorded L1-DB run (date, result, correlation id) before the feature is enabled
-(tests/README.md rules). None recorded yet. L1-local: `bash tests/run_local.sh` passes 32/32 cases (2026-12-11,
-noetl 9.19.0) — this is not a substitute for the DB run.
+(tests/README.md rules). None recorded yet. L1-local: `bash tests/run_local.sh` passes 53/53 cases (2026-12-11,
+noetl 9.20.0, incl. TC-001-25) — this is not a substitute for the DB run.
 
 | TC | Date | Result | Correlation id | Notes |
 |----|------|--------|----------------|-------|

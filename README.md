@@ -87,6 +87,13 @@ name the entry but never echo the value, and no SQL is written. The real invento
 the edge box and is validated with `--set mode=edge`. Format:
 [data-model.md](specs/001-device-inventory-topology/data-model.md).
 
+Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
+`default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type`, `low_battery_pct`
+(20), `new_device_grace_minutes` (1440 — proposed default; owner decision 2026-12-11: tunable, 0 disables). Within
+the grace period a never-seen device is reported `unmonitored` instead of `offline` (no alert); its registration time
+is its `install_date` (00:00 UTC) or, for devices without one, the sweep input `--set registered_at='{"<device_id>":
+"<ISO-8601>"}'`.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 ## Specs

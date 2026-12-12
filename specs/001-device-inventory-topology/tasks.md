@@ -113,8 +113,8 @@ safety-critical devices; battery tasks; auto-resolve.
 
 ### Tests for User Story 3 ⚠️
 
-- [X] T026 [P] [US3] TC-001-06..-09, -16, -21, -22, -24 in the acceptance table
-- [X] T027 [P] [US3] Event fixtures `sensor_heartbeat_ok`, `sensor_battery_low`, `coordinator_heartbeat_missing`, `cloud_unreachable`, `sensor_heartbeat_missing`, plus `coordinator_heartbeat_ok`, `hvac_heartbeat_ok`, `leak_heartbeat_25min_ago`, `window_heartbeat_25min_ago`, `motion_battery_ok`; inventory `health_small.yaml`
+- [X] T026 [P] [US3] TC-001-06..-09, -16, -21, -22, -24, -25 in the acceptance table
+- [X] T027 [P] [US3] Event fixtures `sensor_heartbeat_ok`, `sensor_battery_low`, `coordinator_heartbeat_missing`, `cloud_unreachable`, `sensor_heartbeat_missing`, plus `coordinator_heartbeat_ok`, `hvac_heartbeat_ok`, `leak_heartbeat_25min_ago`, `window_heartbeat_25min_ago`, `motion_battery_ok`, `new_device_heartbeat_ok`; inventories `health_small.yaml`, `health_new_device.yaml` (grace period, T043)
 - [X] T028 [P] [US3] Suite cases `health-*`, `sweep-wrapper-local`, `ingest-*`
 
 ### Implementation for User Story 3
@@ -128,7 +128,7 @@ safety-critical devices; battery tasks; auto-resolve.
 - [X] T035 [US3] Owner decision on heartbeat windows per device class (FR-007). *Decided 2026-12-10: 15 min safety-critical, 60 min otherwise, configurable — implemented as the defaults.*
 - [ ] T036 [US3] Feed `unreachable_clouds` from the spec 010 WAN/cloud probe. *Open: depends on 010.*
 
-**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 42/42 after review round 3); DB runs pending.
+**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 42/42 after review round 3, 53/53 with the new-device grace period cases, 2026-12-11); DB runs pending.
 
 ---
 
@@ -173,7 +173,7 @@ review fixes of that round are preserved in the playbooks and covered by suite c
 
 - [X] T041 (was: python-step input rendering) Obsolete: no python steps; structured inputs are JSON strings parsed in rhai.
 - [ ] T042 Where the heartbeat policy lives for the DB-backed sweep: the playbooks use the inventory `health_policy` (overridable per run); the DB has no policy table. *Open: decide whether the load stores it.*
-- [ ] T043 A newly added device has no heartbeat, so its first sweep reports it `offline` ("never seen") and raises a burst of alerts. *Open: owner decision (grace period vs. commissioning check).*
+- [X] T043 A newly added device has no heartbeat, so its first sweep reports it `offline` ("never seen") and raises a burst of alerts. *Decided 2026-12-11 (D9): tunable grace period `health_policy.new_device_grace_minutes` (0 disables; proposed default 1440 = 24 h). Never-seen devices inside it are `unmonitored` with a "new device" reason, no offline alert; registration time = `install_date` 00:00 UTC, else the `registered_at` sweep input; unknown = no grace; never applied once the device was seen.* → `grace-*` suite cases (TC-001-25). Follow-up: feed `registered_at` from the `device_added` event once the DB-backed sweep inputs exist (T044).
 - [ ] T044 DB-backed sweep inputs: previous statuses, open alerts/tasks and last_seen/battery are not read from Postgres yet (the old `read_state` SQL depended on the Python bridge). Locally they are workload JSON / event files. *Open: add a guarded `kind: postgres` read step and map its rows to the health inputs (with T033).*
 - [ ] T045 DRAFT — before the first `apply=true` run: confirm how the noetl template engine renders the pre-escaped SQL literals into `kind: postgres` commands (no autoescape / HTML-escaping of `'`, `"`, `<`, `&`), for `inventory_load` (`{{ plan.sql }}`), `device_health_sweep` and `device_event_ingest` (`{{ normalize.sql.* }}`, which replaced `'{{ x | tojson }}'`, whose single-quote handling was never confirmed). Prefer bound parameters if `kind: postgres` in the target runtime supports them. *Open: needs the staging DB (T031/T033).*
 
@@ -192,6 +192,14 @@ Recorded in spec.md → Clarifications. All five are implemented in the playbook
 ## Owner direction (2026-12-11)
 
 - [X] D6 Spec 001 as NoETL playbooks in local run mode, no Python package → this task list, plan.md.
+
+## Owner decisions (2026-12-11, edge-case questions)
+
+Recorded in spec.md → Clarifications (Session 2026-12-11). Numbered D7–D9 because D6 above is already taken.
+
+- [X] D7 Derived correlation ids (`load-`/`sweep-`/`ingest-` + sha256 prefix) when none is passed in are fine → R3, `correlation-id-sanitized-and-sql-escaped`, `ingest-sign-of-life-clears-cloud-flag`.
+- [X] D8 Real IPs/MACs in the git-ignored `.noetl/out/topology.json` in edge mode are fine (git mode still rejects them) → `accept-real-network-data-edge-mode`, `reject-real-network-data-git-mode`.
+- [X] D9 New-device grace period is tunable in the health policy: `health_policy.new_device_grace_minutes` (0 disables; 1440 = 24 h is a proposed default, the owner gave no number) → T043; `grace-never-seen-new-device-not-offline`, `grace-registered-at-workload-input`, `grace-past-period-or-unknown-registration-offline`, `grace-expired-offline-as-usual`, `grace-zero-disables`, `grace-default-1440-when-absent`, `grace-first-heartbeat-normal-rules`, `grace-not-applied-after-device-was-seen`, `grace-never-hides-real-outage`, `grace-policy-validated`, `grace-workload-override-validated`.
 
 ## Dependencies & Execution Order
 

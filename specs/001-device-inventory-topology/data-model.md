@@ -17,7 +17,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `vlan_routes` | `[{from, to}]` | inter-VLAN **allow-list** (default deny) over VLAN names + `internet` |
 | `credentials` | `{alias: gsm-ref}` | alias `[a-z][a-z0-9_]*`; value `gsm://<GCP_PROJECT>/<secret>` (git) or `gsm://<project>/<secret>` (edge) — never a secret value |
 | `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices. Assumed set (2026-12-10): MRCOOL and the lock vendor only, revisit with #18 |
-| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct}` | positive numbers; FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise |
+| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct, new_device_grace_minutes}` | windows/battery: positive numbers; FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise. `new_device_grace_minutes`: non-negative number, 0 disables (owner decision 2026-12-11: tunable; proposed default 1440 = 24 h); negative / non-numeric / boolean → validation error naming `health_policy.new_device_grace_minutes`, value not echoed |
 | `devices` | see below | exactly one `device_type: edge_box` |
 | `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links |
 
@@ -38,7 +38,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
 | `heartbeat_window_minutes` | no | per-device override of the policy |
 | `power` | no | battery, mains, poe, usb |
-| `install_date` | no | `YYYY-MM-DD` or `<PLACEHOLDER>` |
+| `install_date` | no | `YYYY-MM-DD` (month 1–12, day 1–31) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
 | anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
 
 Secrets: any field named like password/secret/token/api_key/psk/lock_code/pin with a value is rejected; token-shaped
@@ -77,13 +77,26 @@ the value.
 | `unmonitored` | `monitored: false` |
 | `cloud-unreachable` | `cloud_dependency` in `unreachable_clouds` or last state `cloud_reachable: false` |
 | `unreachable-via-parent` | an ancestor on the path to the edge box is offline (`via` = nearest offline ancestor) |
-| `offline` | never seen, or `now - last_seen_at > window` |
+| `unmonitored` (in grace) | never seen **and** inside the new-device grace period (see below); `in_grace: true` |
+| `offline` | never seen (outside the grace period), or `now - last_seen_at > window` |
 | `degraded` | battery < `low_battery_pct` (default 20) → `replace_battery` task |
 | `online` | otherwise (heartbeat within window, battery OK or unknown) |
 
 Window = device `heartbeat_window_minutes` → `window_minutes_by_type` (default water_leak/propane_detector 15) →
 `safety_critical_window_minutes` (15) → `default_window_minutes` (60). Defaults are the owner decision of 2026-12-10
 (FR-007); `unreachable-via-parent` and `unmonitored` are kept as states by the same decision.
+
+New-device grace period (T043, owner decision 2026-12-11, tunable): `new_device_grace_minutes` = defaults (1440,
+proposed) < inventory `health_policy` < workload override (same precedence as the windows). A monitored device with
+no heartbeat recorded is `unmonitored` (reason `new device: no heartbeat yet (grace period until …, registered … from
+install_date|registered_at)`; state fields `in_grace`, `grace_until`, `registered_at`, `registered_from`) while
+`now < registered + grace`; it raises no `device_offline` alert and its transition is `info`. Registration time:
+`install_date` at 00:00 UTC, else the `registered_at` input (JSON `device_id → ISO-8601`, later fed from the
+`device_added` event). The grace period does **not** apply — the device is `offline` as before — when: grace is 0;
+the registration time is unknown, unparseable or in the future; `now ≥ registered + grace` (reason `new-device grace
+period ended …`); or the device has been seen (a heartbeat in the events, previous status online/degraded/offline,
+or an open `device_offline` alert). Once a heartbeat arrives the normal rules apply. No new status value: the
+`iot.device_health.status` CHECK constraint is unchanged.
 
 Alerts: `device_offline` raised once per open alert (critical if the device or any device behind it is
 safety-critical, else warning; children behind an offline parent get no alert of their own — the parent's alert
@@ -118,7 +131,7 @@ Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `d
 |----------|---------------------------|---------------------|
 | `inventory_validate.yaml` | `inventory` (path), `mode` (`git`\|`edge`) | `validate` → `{ok, mode, errors[], warnings[], counts, inventory}` (`inventory` only when ok) |
 | `topology_check.yaml` | `inventory`, `mode`, `out_dir`, `write_files` | `topology` → section 2 (`valid: false` + `errors` when validation failed) |
-| `health_evaluate.yaml` | `inventory`, `now` (ISO-8601 UTC), `events_dir` or `event_files`, `previous` (JSON map id→status), `open_alerts` / `open_tasks` (JSON lists of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides, `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_raise, alerts_resolve, tasks_open, tasks_resolve, summary{counts, critical, severity}, sql}` |
+| `health_evaluate.yaml` | `inventory`, `now` (ISO-8601 UTC), `events_dir` or `event_files`, `previous` (JSON map id→status), `open_alerts` / `open_tasks` (JSON lists of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides, `new_device_grace_minutes` (override), `registered_at` (JSON map id→ISO time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_raise, alerts_resolve, tasks_open, tasks_resolve, summary{counts, critical, severity}, sql}` |
 | `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
 | `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply` | `sweep` → the `evaluate` result |
 

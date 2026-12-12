@@ -21,6 +21,9 @@
 #     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
 #   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
 #     owner decision 2026-12-10)
+#   - health_policy: window/battery fields positive numbers; new_device_grace_minutes (owner decision 2026-12-11,
+#     tunable) a non-negative number, 0 disables the grace period
+#   - install_date: YYYY-MM-DD or a <PLACEHOLDER> (a real date also starts the new-device grace period)
 # Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
 apiVersion: noetl.io/v2
 kind: Playbook
@@ -492,6 +495,8 @@ workflow:
             if type_of(inst) != "()" && !is_angle(inst) {
               let okd = type_of(inst) == "string" && inst.len() == 10;
               if okd { for (ch, i) in inst.chars() { if i == 4 || i == 7 { if ch != '-' { okd = false; } } else if !is_digit(ch) { okd = false; } } }
+              // month/day range too: a real install_date starts the new-device grace period in health_evaluate
+              if okd { let mo = parse_int(inst.sub_string(5, 2)); let dy = parse_int(inst.sub_string(8, 2)); if mo < 1 || mo > 12 || dy < 1 || dy > 31 { okd = false; } }
               if !okd { errs.push([l, "install_date must be YYYY-MM-DD or a <PLACEHOLDER>"]); }
             }
             errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"]);
@@ -532,6 +537,13 @@ workflow:
               let bad = type_of(bt) != "map";
               if !bad { for t in bt.keys() { if !is_pos_num(bt[t]) { bad = true; } } }
               if bad { errs.push(["health_policy", "window_minutes_by_type must map device_type -> positive minutes"]); }
+            }
+            // new-device grace period (owner decision 2026-12-11, tunable): finite number >= 0, 0 disables it.
+            // Booleans / strings / negatives are rejected; the message never echoes the value.
+            let g = pol.new_device_grace_minutes;
+            if "new_device_grace_minutes" in pol {
+              let okg = (type_of(g) == "i64" && g >= 0) || (type_of(g) == "f64" && g >= 0.0 && g - g == 0.0);
+              if !okg { errs.push(["health_policy.new_device_grace_minutes", "must be a non-negative number of minutes (0 disables the new-device grace period)"]); }
             }
             errs += scan("health_policy", pol, "", strict, []);
           } else if type_of(pol) != "()" { errs.push(["health_policy", "must be a mapping"]); }

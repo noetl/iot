@@ -12,7 +12,8 @@
 # window: 15 min safety-critical, 60 min others, owner decision 2026-12-10; per-type and per-device overrides) |
 # cloud-unreachable (only devices with a cloud_dependency: MRCOOL + lock vendor) | unreachable-via-parent (an
 # upstream coordinator/IO module is offline; the parent's alert lists the affected devices) | unmonitored
-# (`monitored: false`). Transitions vs `previous`, alert raise (critical when safety-critical) / auto-resolve,
+# (`monitored: false`, or a never-seen new device inside its grace period — see below; no new status value, so the
+# iot.device_health CHECK constraint is unchanged). Transitions vs `previous`, alert raise (critical when safety-critical) / auto-resolve,
 # battery tasks open/auto-close.
 # Workload inputs (strings; JSON for the structured ones):
 #   now                ISO-8601 UTC evaluation time (required in tests; there is no clock in pure rhai)
@@ -22,6 +23,16 @@
 #   open_tasks         JSON list of {device_id, kind} still open        (default [])
 #   unreachable_clouds comma list of cloud service ids known to be down (default empty)
 #   safety_critical_window_minutes / default_window_minutes / low_battery_pct: override the inventory health_policy
+#   new_device_grace_minutes  override of health_policy.new_device_grace_minutes (non-negative number, 0 disables;
+#                             anything else stops the run without echoing the value)
+#   registered_at      JSON map device_id -> ISO-8601 registration time, for devices without an install_date (later fed
+#                      from the `device_added` event in iot.event)                      (default {})
+# New-device grace period (T043, owner decision 2026-12-11: tunable): a monitored device that has NEVER been seen (no
+# heartbeat recorded) is classified `unmonitored` (reason "new device: no heartbeat yet ...", in_grace: true; no
+# offline alert) while now < registered + new_device_grace_minutes. Default 1440 min (24 h) — a PROPOSED default, the
+# owner did not pick a number. Registration time: the device's install_date at 00:00 UTC, else `registered_at[id]`;
+# unknown, unparseable or in the future => no grace (offline as before). Never applied once the device has been seen:
+# a heartbeat in the events, or a previous status online/degraded/offline, or an open device_offline alert.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -41,6 +52,8 @@ workload:
   safety_critical_window_minutes: ""
   default_window_minutes: ""
   low_battery_pct: ""
+  new_device_grace_minutes: ""     # empty: inventory health_policy, else 1440 (proposed default, owner decision 2026-12-11)
+  registered_at: "{}"
   correlation_id: ""
   out_dir: .noetl/out
   write_files: "true"
@@ -149,6 +162,24 @@ workflow:
           let secs = parse_int(tp[0]) * 3600 + parse_int(tp[1]) * 60 + (if tp.len() > 2 { parse_int(tp[2]) } else { 0 });
           days * 86400 + secs - off
         }
+        fn p2(n) { if n < 10 { "0" + n } else { "" + n } }
+        // epoch seconds -> YYYY-MM-DDTHH:MM:SSZ (civil from days, Howard Hinnant)
+        fn iso(ep) {
+          let e = if type_of(ep) == "f64" { ep.floor().to_int() } else { ep };
+          let days = if e >= 0 { e / 86400 } else { (e - 86399) / 86400 };
+          let s = e - days * 86400;
+          let z = days + 719468;
+          let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+          let doe = z - era * 146097;
+          let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+          let y = yoe + era * 400;
+          let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+          let mp = (5 * doy + 2) / 153;
+          let d = doy - (153 * mp + 2) / 5 + 1;
+          let m = if mp < 10 { mp + 3 } else { mp - 9 };
+          if m <= 2 { y += 1; }
+          "" + y + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + "Z"
+        }
         fn num(v) { if type_of(v) == "i64" || type_of(v) == "f64" { v } else { () } }
         fn fmt(v) { if type_of(v) == "f64" && v == v.floor() { "" + v.to_int() } else { "" + v } }
         fn safe_corr(v) {
@@ -169,18 +200,40 @@ workflow:
         // a shell step whose stdout is a JSON array exposes it as `.result` only (objects also as `.data`)
         let ev_raw = if type_of(load_events.result) == "string" { load_events.result } else { load_events.data };
         let inv_events = if type_of(ev_raw) == "string" { parse_json(ev_raw) } else { [] };
+        // new_device_grace_minutes: 1440 (24 h) is a PROPOSED default (owner decision 2026-12-11: tunable, no number given)
         let pol = #{ default_window_minutes: 60, safety_critical_window_minutes: 15, low_battery_pct: 20,
-                     window_minutes_by_type: #{ water_leak: 15, propane_detector: 15 } };
+                     window_minutes_by_type: #{ water_leak: 15, propane_detector: 15 }, new_device_grace_minutes: 1440 };
         let ip = topo.health_policy;
         if type_of(ip) == "map" {
           for k in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] { if type_of(num(ip[k])) != "()" { pol[k] = ip[k]; } }
           if type_of(ip.window_minutes_by_type) == "map" { for t in ip.window_minutes_by_type.keys() { pol.window_minutes_by_type[t] = ip.window_minutes_by_type[t]; } }
+          // inventory_validate already rejects anything but a non-negative number here
+          let g = num(ip.new_device_grace_minutes);
+          if type_of(g) != "()" && g >= 0 { pol.new_device_grace_minutes = g; }
         }
         for k in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] {
           let w = workload[k];
           if type_of(w) == "string" && w != "" { pol[k] = parse_float(w); }
           else if type_of(w) == "i64" || type_of(w) == "f64" { pol[k] = w; }
         }
+        // workload override of the grace period: plain non-negative decimal only; the value is never echoed
+        let wg = workload.new_device_grace_minutes;
+        if type_of(wg) == "string" && wg != "" {
+          let okg = wg.len() <= 12; let dots = 0; let digs = 0;
+          for ch in wg.chars() { if ch == '.' { dots += 1; } else if ch >= '0' && ch <= '9' { digs += 1; } else { okg = false; } }
+          if !okg || dots > 1 || digs == 0 { throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)"; }
+          pol.new_device_grace_minutes = parse_float(wg);
+        } else if type_of(wg) == "i64" || type_of(wg) == "f64" {
+          if !(wg >= 0) { throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)"; }
+          pol.new_device_grace_minutes = wg;
+        } else if type_of(wg) != "string" && type_of(wg) != "()" {
+          throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)";
+        }
+        let grace_s = pol.new_device_grace_minutes * 60;
+        let reg_in = workload.registered_at;
+        if type_of(reg_in) == "string" { reg_in = if reg_in == "" { #{} } else { parse_json(reg_in) }; }
+        if type_of(reg_in) == "()" { reg_in = #{}; }
+        if type_of(reg_in) != "map" { throw "health_evaluate: registered_at must be a JSON object device_id -> ISO-8601 timestamp"; }
         let prev = parse_json(workload.previous); if type_of(prev) != "map" { prev = #{}; }
         let alerts_open = pairs(parse_json(workload.open_alerts));
         let tasks_open = pairs(parse_json(workload.open_tasks));
@@ -227,6 +280,11 @@ workflow:
           let dep = n.cloud_dependency;
           let via = ();
           let status = ""; let reasons = [];
+          // registration time (new-device grace period): install_date 00:00 UTC, else registered_at[id]
+          let reg = (); let reg_from = (); let in_grace = false; let grace_until = ();
+          let inst = n.install_date;
+          if type_of(inst) == "string" && inst.len() == 10 { let e = epoch(inst + "T00:00:00Z"); if type_of(e) != "()" { reg = e; reg_from = "install_date"; } }
+          if type_of(reg) == "()" && id in reg_in { let e = epoch(reg_in[id]); if type_of(e) != "()" { reg = e; reg_from = "registered_at"; } }
           if dt == "edge_box" { status = "online"; reasons = ["edge box hosts the sweep"]; }
           else if !n.monitored { status = "unmonitored"; reasons = ["no heartbeat source (monitored: false)"]; }
           else if type_of(dep) == "string" && (clouds_down.contains(dep) || o.cloud_reachable == false) { status = "cloud-unreachable"; reasons = ["vendor cloud " + dep + " unreachable"]; }
@@ -237,7 +295,21 @@ workflow:
               if states[a].status == "unreachable-via-parent" { via = states[a].via; break; }
             }
             if type_of(via) == "string" { status = "unreachable-via-parent"; reasons = ["upstream " + via + " is offline"]; }
-            else if type_of(last) == "()" { status = "offline"; reasons = ["never seen (no heartbeat recorded)"]; }
+            else if type_of(last) == "()" {
+              status = "offline"; reasons = ["never seen (no heartbeat recorded)"];
+              if pol.new_device_grace_minutes > 0 && type_of(reg) != "()" {
+                let old = if id in prev { prev[id] } else { "unknown" };
+                let seen_before = ["online", "degraded", "offline"].contains(old) || alerts_open.contains(id + "|device_offline");
+                let g_end = reg + grace_s;
+                if reg > now { reasons.push("registration time is in the future: new-device grace not applied"); }
+                else if now >= g_end { reasons.push("new-device grace period ended " + iso(g_end)); }
+                else if seen_before { reasons.push("new-device grace not applied (previous status " + old + (if alerts_open.contains(id + "|device_offline") { ", offline alert open" } else { "" }) + ")"); }
+                else {
+                  status = "unmonitored"; in_grace = true; grace_until = iso(g_end);
+                  reasons = ["new device: no heartbeat yet (grace period until " + grace_until + ", registered " + iso(reg) + " from " + reg_from + ")"];
+                }
+              }
+            }
             else if now - last > window * 60 { status = "offline"; reasons = ["last seen " + fmt((now - last) / 60) + " min ago (window " + fmt(window) + " min)"]; }
             else if type_of(battery) != "()" && battery < pol.low_battery_pct { status = "degraded"; reasons = ["battery " + fmt(battery) + "% below " + fmt(pol.low_battery_pct) + "%"]; }
             else { status = "online"; }
@@ -245,7 +317,9 @@ workflow:
           states[id] = #{ status: status, reasons: reasons, via: via, device_type: dt, room_id: n.room_id,
                           safety_critical: n.safety_critical, window_minutes: window,
                           last_seen_at: if type_of(last) == "()" { () } else { o.last_seen_at },
-                          battery_pct: battery, correlation_id: cid + ":" + id };
+                          battery_pct: battery, correlation_id: cid + ":" + id,
+                          in_grace: in_grace, grace_until: grace_until, registered_from: reg_from,
+                          registered_at: if type_of(reg) == "()" { () } else { iso(reg) } };
           order.push(id);
         }
         let affected = #{};

@@ -155,6 +155,7 @@ workflow:
                         trunk_vlans: if type_of(d.trunk_vlans) == "array" { d.trunk_vlans } else { [] },
                         safety_critical: d.safety_critical == true, monitored: d.monitored != false,
                         cloud_dependency: d.cloud_dependency, heartbeat_window_minutes: d.heartbeat_window_minutes,
+                        install_date: d.install_date,
                         reachable: id in hops,
                         parent: if id in parent { parent[id] } else { () }, hops: if id in hops { hops[id] } else { () },
                         path: path });
