@@ -25,7 +25,12 @@
 #     types are errors, so the rule cannot be bypassed by naming); capture = camera / doorbell_camera / microphone type
 #     OR captures_video / captures_audio: true (booleans)
 #   - network_links form a directed tree towards the edge box (`from` child -> `to` parent): the edge box has no
-#     parent, a device has at most one parent link, no parent cycles
+#     parent, a device has at most one parent link, no parent cycles, every device's parent chain ENDS at the edge box
+#     (disconnected components are errors, review r5 P2), and only infrastructure (edge_box, router, switch,
+#     access_point, zigbee_coordinator, zwave_controller, io_module) can be a parent (an end device as parent = a link
+#     reversed inside a component)
+#   - cloud_dependency (owner decision D5, 2026-12-10): only MRCOOL hvac -> mrcool-cloud and lock -> lock-vendor-cloud;
+#     any other device type / vendor / cloud combination is an error (review r5 P2)
 #   - health_policy: window fields positive finite numbers, low_battery_pct in (0, 100]; new_device_grace_minutes (owner decision 2026-12-11,
 #     tunable) a non-negative number, 0 disables the grace period
 #   - install_date: YYYY-MM-DD or a <PLACEHOLDER> (a real date also starts the new-device grace period)
@@ -351,6 +356,8 @@ workflow:
         let DEVICE_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller",
                             "io_module", "hvac", "lock", "water_leak", "water_valve", "propane_detector", "gas_valve",
                             "motion", "window_contact", "energy_monitor", "camera", "doorbell_camera", "microphone"];
+        // device types that may be the `to` (parent) end of a device link (review r5 P2)
+        let PARENT_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller", "io_module"];
         let POWER = ["battery", "mains", "poe", "usb"];
         let SECTIONS = ["version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services", "devices",
                         "network_links", "health_policy"];
@@ -447,6 +454,7 @@ workflow:
           r = unique_ids("devices", dents, "device_id"); let dev_ids = r[0]; errs += r[1];
           for id in dev_ids.keys() { if id in clouds { errs.push(["devices " + show(id), "device_id collides with a cloud_services service_id"]); } }
           let macs = #{};
+          let dtype = #{};
           let edge_count = 0;
           let edge_id = ();
           for pair in dents {
@@ -459,6 +467,7 @@ workflow:
               if type_of(d[key]) == "()" || d[key] == "" { errs.push([l, key + (if key == "room_id" { " (room assignment)" } else { "" }) + " is required"]); }
             }
             if d.device_type == "edge_box" { edge_count += 1; edge_id = d.device_id; }
+            if type_of(d.device_id) == "string" { dtype[d.device_id] = d.device_type; }
             if type_of(d.device_type) == "string" && d.device_type != "" && !DEVICE_TYPES.contains(d.device_type) {
               errs.push([l, "device_type " + show(d.device_type) + " is not a known device type (one of " + join(DEVICE_TYPES, ", ") + ")"]);
             }
@@ -512,6 +521,14 @@ workflow:
             }
             let dep = d.cloud_dependency;
             if type_of(dep) != "()" && !(dep in clouds) { errs.push([l, "cloud_dependency " + show(dep) + " is not a declared cloud_services entry"]); }
+            else if type_of(dep) != "()" {
+              // owner decision D5 (2026-12-10, review r5 P2): only MRCOOL HVAC units depend on mrcool-cloud and locks on
+              // lock-vendor-cloud. Anything else (a leak/propane sensor, a non-MRCOOL HVAC, a lock on the wrong cloud) is an
+              // error: a cloud-unreachable status must never replace a safety device's offline alert.
+              let vend = if type_of(d.vendor) == "string" { d.vendor.to_lower() } else { "" };
+              let allowed = (dep == "mrcool-cloud" && d.device_type == "hvac" && vend == "mrcool") || (dep == "lock-vendor-cloud" && d.device_type == "lock");
+              if !allowed { errs.push([l, "cloud_dependency " + show(dep) + " is not allowed for this device: only MRCOOL hvac devices may depend on mrcool-cloud and locks on lock-vendor-cloud (owner decision D5)"]); }
+            }
             if "monitored" in d && type_of(d.monitored) != "bool" { errs.push([l, "monitored must be true or false"]); }
             let hb = d.heartbeat_window_minutes;
             if type_of(hb) != "()" && !(type_of(hb) == "i64" && hb > 0) { errs.push([l, "heartbeat_window_minutes must be a positive integer"]); }
@@ -557,6 +574,12 @@ workflow:
               if a == edge_id { errs.push([l, "the edge box has no parent: links point child -> parent (towards the edge box); reverse this link"]); }
               else if a in up { if !(a in multi) { multi[a] = [up_idx[a]]; } multi[a].push(pair[0]); }
               else { up[a] = b; up_idx[a] = pair[0]; }
+              // review r5 P2 (internally reversed component): only network infrastructure carries child devices. An
+              // end device (sensor, lock, HVAC, camera, ...) as a parent means the link points the wrong way.
+              let pt = if b in dtype { dtype[b] } else { () };
+              if a != edge_id && !PARENT_TYPES.contains(pt) {
+                errs.push([l, "parent " + show(b) + " (device_type " + show(pt) + ") cannot carry child devices: only " + join(PARENT_TYPES, ", ") + " can be a parent; links point child -> parent (reverse this link?)"]);
+              }
             }
           }
           for pair in dents {
@@ -566,19 +589,21 @@ workflow:
               let refs = []; for i in multi[id] { refs.push("network_links[" + i + "]"); }
               errs.push(["devices " + show(id), "more than one parent link (" + join(refs, ", ") + "); links point child -> parent and must form a tree towards the edge box"]);
             }
-            // a parent chain that returns to its start is a cycle (never reaches the edge box)
-            let chain = [id]; let cur = id;
+            // walk the single parent chain: it must END at the edge box (review r5 P2). A chain that returns to its start
+            // is a cycle; one that stops at a device without a parent (disconnected component) or runs into another
+            // cycle never reaches the edge box. Bounded by the device count.
+            if id == edge_id || edge_count != 1 { continue; }
+            let chain = [id]; let cur = id; let reached = false; let cyc = false;
             while cur in up && chain.len() <= dents.len() {
               cur = up[cur];
-              if cur == id {
-                chain.push(cur);
-                let names = []; for x in chain { names.push(if is_id(x) { x } else { "?" }); }
-                errs.push(["devices " + show(id), "parent chain forms a cycle (" + join(names, " -> ") + ")"]);
-                break;
-              }
-              if chain.contains(cur) { break; }
+              if cur == edge_id { reached = true; break; }
+              if cur == id { cyc = true; chain.push(cur); break; }
+              if chain.contains(cur) { chain.push(cur); break; }
               chain.push(cur);
             }
+            let names = []; for x in chain { names.push(if is_id(x) { x } else { "?" }); }
+            if cyc { errs.push(["devices " + show(id), "parent chain forms a cycle (" + join(names, " -> ") + ")"]); }
+            else if !reached { errs.push(["devices " + show(id), "parent chain does not reach the edge box (" + join(names, " -> ") + "); every device needs a child -> parent link chain ending at the edge box"]); }
           }
           // health policy
           let pol = inv.health_policy;

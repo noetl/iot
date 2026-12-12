@@ -19,7 +19,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices. Assumed set (2026-12-10): MRCOOL and the lock vendor only, revisit with #18 |
 | `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct, new_device_grace_minutes}` | windows: positive finite numbers; `low_battery_pct` in (0, 100] (same rule for the health_evaluate workload overrides); FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise. `new_device_grace_minutes`: non-negative number, 0 disables (owner decision 2026-12-11: tunable; proposed default 1440 = 24 h); negative / non-numeric / boolean → validation error naming `health_policy.new_device_grace_minutes`, value not echoed |
 | `devices` | see below | exactly one `device_type: edge_box` |
-| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links. Device→device links must form a directed tree: the edge box has no parent link, a device has at most one parent link, no parent cycles (validation errors) |
+| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links. Device→device links must form a directed tree: the edge box has no parent link, a device has at most one parent link, only edge_box / router / switch / access_point / zigbee_coordinator / zwave_controller / io_module may be a parent (an end device as parent = reversed link), no parent cycles, and every device's parent chain must end at the edge box (disconnected components are rejected) — all validation errors |
 
 ### Device entry
 
@@ -35,7 +35,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `trunk_vlans` | no | tagged VLANs carried by switches/APs/edge box/firewall |
 | `ip`, `mac` | no | git: RFC 5737 / `10.0.X.Y` / `<PLACEHOLDER>` IPs and `aa:bb:cc:..` / `<PLACEHOLDER>` MACs; edge: strict IPv4; IPv6 is rejected in both modes until supported end to end; MACs unique (case-insensitive) |
 | `credential_alias` | no | key of `credentials` or a `gsm://` reference |
-| `cloud_dependency` | no | `cloud_services` id → health `cloud-unreachable` when that cloud is down |
+| `cloud_dependency` | no | `cloud_services` id → health `cloud-unreachable` when that cloud is down. Owner decision D5: only MRCOOL `hvac` devices → `mrcool-cloud` and `lock` devices → `lock-vendor-cloud`; any other combination is a validation error |
 | `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
 | `heartbeat_window_minutes` | no | per-device override of the policy |
 | `power` | no | battery, mains, poe, usb |
@@ -52,7 +52,9 @@ the value.
 
 - Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, DIRECTED child → parent.
 - Each device follows its single parent link up to the edge box → `parent`, `hops`, `path` (device … edge-box). Cloud
-  nodes are never on a LAN path. A reversed link, a second parent or a cycle is a validation error (not reachability).
+  nodes are never on a LAN path. A reversed link, a second parent, a cycle or a chain that does not end at the edge
+  box (including a device with no parent link at all) is a validation error (not reachability), so `NO_PATH_TO_EDGE`
+  below can no longer occur for a valid inventory; it is kept as a defensive check.
 - Effective VLAN: own `vlan`, else inherited from the parent (`vlan_inherited: true`).
 - Violations (fail the topology, logged as `segmentation_violation` events on load):
 
@@ -106,14 +108,22 @@ safety-critical, else warning; children behind an offline parent get no alert of
 lists them). Auto-resolved when the device is `online`/`degraded` again; superseded (resolved, resolution
 `superseded: <status> ...`) when it becomes `unreachable-via-parent`, `cloud-unreachable` or `unmonitored`, so an
 offline alert never outlives the offline status. `last_seen_at` only moves forward (a later watchdog "missing" report
-with an older `last_seen_at` never rolls back a newer heartbeat). `alert_raised` / `alert_resolved` events are written
-only for rows the INSERT / UPDATE actually touched (`RETURNING`). Battery tasks open once and auto-close
-when battery ≥ threshold. Correlation id per device per sweep: `<sweep-id>:<device_id>` links transition event,
+with an older `last_seen_at` never rolls back a newer heartbeat). The generated SQL is written against the database
+state, not only the workload inputs: the offline alert is an upsert (`ON CONFLICT ... DO UPDATE`) that raises the
+severity of an already-open alert (warning → critical when safety-critical devices fall behind it; never lowered)
+and refreshes message/details; `alert_raised` is written only when the row was inserted, `alert_escalated` only
+when the severity went up (re-opening an acknowledged alert); resolve/supersede runs for every non-offline device and
+writes `alert_resolved` only for rows the `UPDATE` actually touched (`RETURNING`); `health_transition` is written
+only when the stored status differs. Battery tasks open once (`task_opened` only on insert) and auto-close
+(`task_closed`) when battery ≥ threshold. Correlation id per device per sweep: `<sweep-id>:<device_id>` links transition event,
 alert and notification (FR-008, Constitution V).
 
-Observations: `{device_id: {last_seen_at, battery_pct, cloud_reachable}}`, built from `iot.device.last_seen_at` /
-`last_state` (sweep playbook) or from events (`observations_from_events`). A heartbeat with `payload.status:
-missing` is a watchdog report and does not count as seen.
+Observations: `{device_id: {last_seen_at, battery_pct, cloud_reachable}}` — the base state. On a sweep apply they are
+read from Postgres (`read_state` step: latest `iot.device.last_seen_at` / `last_state` per device, DRAFT); locally they
+come from the `observations` workload input (JSON, default `{}`). Events (event files) are then folded over that base
+in parsed-time order. A heartbeat with `payload.status: missing` is a watchdog report and does not count as seen.
+Timestamps must be RFC 3339; events / observations with an unparseable time or more than 300 s after `now` are
+ignored (`event_input.ignored.{bad_ts,future,future_observation,bad_observation}`).
 
 ## 4. Tables (`db/schema.sql`, schema `iot`)
 
@@ -130,7 +140,7 @@ missing` is a watchdog report and does not count as seen.
 
 Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `device_added`, `device_updated`,
 `room_change`, `device_deactivated`, `segmentation_violation`, `health_transition`, `alert_raised`,
-`alert_resolved`, `task_opened`, `task_closed`. Inventory-level events use `device_id = 'inventory'`.
+`alert_escalated`, `alert_resolved`, `task_opened`, `task_closed`. Inventory-level events use `device_id = 'inventory'`.
 
 ## 5. Playbook inputs and results (local runtime)
 
@@ -138,10 +148,14 @@ Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `d
 |----------|---------------------------|---------------------|
 | `inventory_validate.yaml` | `inventory` (path), `mode` (`git`\|`edge`) | `validate` → `{ok, mode, errors[], warnings[], counts, inventory}` (`inventory` only when ok) |
 | `topology_check.yaml` | `inventory`, `mode`, `out_dir`, `write_files` | `topology` → section 2 (`valid: false` + `errors` when validation failed) |
-| `health_evaluate.yaml` | `inventory`, `now` (ISO-8601 UTC), `events_dir` or `event_files`, `previous` (JSON map id→status), `open_alerts` / `open_tasks` (JSON lists of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides, `new_device_grace_minutes` (override), `registered_at` (JSON map id→ISO time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_raise, alerts_resolve, tasks_open, tasks_resolve, summary{counts, critical, severity}, sql}` |
-| `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
-| `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply` | `sweep` → the `evaluate` result |
+| `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
+| `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply`, `confirm_apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
+| `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply`, `confirm_apply` | `sweep` → the `evaluate` result |
+| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply) | `normalize` → `{valid, reject_reasons, ts (UTC), now, sql, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied |
+| `device_event_ingest_subscribe.yaml` (DRAFT) | event fields from the subscription message | calls `device_event_ingest.yaml` with `apply: "true"` and `pg_auth: pg_iot` hard-coded after binding |
 
 Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,
-`payload.battery_pct`, `payload.last_seen_at`, `payload.cloud_reachable`). The DB-backed sweep inputs (previous
-statuses, open alerts/tasks, last_seen/battery from `iot.device`) are not read from Postgres yet (tasks.md T044).
+`payload.battery_pct`, `payload.last_seen_at`, `payload.cloud_reachable`). They are a local/test input only: a sweep
+apply refuses event files and reads previous statuses, open alerts (with severity) / tasks, the latest observation
+per device and `device_added` registration times from Postgres in one `kind: postgres` read step (tasks.md T044,
+DRAFT until run against the staging database).

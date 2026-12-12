@@ -1,0 +1,62 @@
+# DRAFT — the NATS -> subscription -> Postgres path has never run (no NATS/DB here; tasks.md T033). The binding below is
+# tested locally (tests/run_local.sh `ingest-subscription-wrapper-*`) by running THIS file unchanged next to a stub
+# device_event_ingest.yaml that echoes what it receives.
+# Subscription entry point for device events (review r5 P1). subscriptions/iot_events.yaml dispatches every NATS
+# IOT_EVENTS message here (message.json merged into this workload). This wrapper is the TRUSTED layer:
+#   - it forwards ONLY the event fields (device_id, kind, ts, correlation_id, payload) to device_event_ingest.yaml;
+#   - it hard-codes apply: "true", pg_auth: pg_iot and now: "" (system clock) in the sub-playbook ARGS, which take
+#     precedence over anything a message carries (noetl 9.20 local runtime: args > the child's own workload defaults >
+#     the caller's workload), so a message field `apply`, `pg_auth` or `now` can neither disable persistence nor pick
+#     another database credential nor fake the clock.
+# device_event_ingest.yaml itself keeps apply: "false" by default, so calling it directly (tests, replays) only
+# normalizes. DRAFT: the subscription runtime's merge of message.json into the workload is unverified (T033).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: device_event_ingest_subscribe
+  path: iot/ingest/device_event_ingest_subscribe
+  description: Trusted subscription wrapper - persist a NATS device event via device_event_ingest with apply hard-coded.
+workload:
+  # event fields, overwritten by the NATS message (message.json)
+  device_id: "<DEVICE_ID>"
+  kind: heartbeat
+  ts: "1970-01-01T00:00:00Z"
+  correlation_id: ""
+  payload: {}
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: bind } ] }
+
+  - step: bind
+    # the event fields as strings (payload as a JSON string, so a nested object survives the template rendering);
+    # nothing else from the message is read
+    tool:
+      kind: rhai
+      code: |
+        fn s(v) { if type_of(v) == "string" { v } else if type_of(v) == "()" { "" } else { "" + v } }
+        let p = workload.payload;
+        #{ device_id: s(workload.device_id), kind: s(workload.kind), ts: s(workload.ts), correlation_id: s(workload.correlation_id),
+           payload_json: if type_of(p) == "string" { p } else if type_of(p) == "map" { to_json(p) } else { "{}" } }
+    next: { arcs: [ { step: ingest } ] }
+
+  - step: ingest
+    tool:
+      kind: playbook
+      path: device_event_ingest.yaml
+      return_result: true
+      result_step: normalize
+      args:
+        device_id: "{{ bind.device_id }}"
+        kind: "{{ bind.kind }}"
+        ts: "{{ bind.ts }}"
+        correlation_id: "{{ bind.correlation_id }}"
+        payload: "{{ bind.payload_json }}"
+        # trusted, never from the message:
+        apply: "true"
+        pg_auth: pg_iot
+        now: ""
+    next: { arcs: [ { step: end } ] }
+
+  - step: end
+    tool: { kind: noop }

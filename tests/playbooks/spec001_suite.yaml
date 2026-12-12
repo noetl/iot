@@ -51,10 +51,38 @@ workflow:
         h="{{ workload.fx }}/health_small.yaml"
         grep -q 'ip: 192.0.2.33, credential_alias' "$h"
         sed -e 's/ip: 192.0.2.33, credential_alias/ip: "2001:db8::33", credential_alias/' "$h" > "{{ workload.out }}/ipv6.yaml"
-        # an inventory + events outside tests/fixtures, as on the edge box (review r4 P1: apply gate positive case)
+        # a RENAMED fixture outside tests/ (review r5 P2: must NOT open an apply gate any more)
         mkdir -p "{{ workload.out }}/edge/events"
         cp "$h" "{{ workload.out }}/edge/devices.yaml"
         cp "{{ workload.ev }}/coordinator_heartbeat_ok.json" "{{ workload.ev }}/sensor_heartbeat_ok.json" "{{ workload.out }}/edge/events/"
+        # edge-box-like working directories (review r5 P2, canonical apply sources). Each has config/ and a `tests`
+        # link to the repository's tests/ (like a checkout); child `noetl run`s are started from inside them.
+        repo="$PWD"
+        mk_root() { mkdir -p "{{ workload.out }}/$1/config"; ln -sfn "$repo/tests" "{{ workload.out }}/$1/tests"; }
+        mk_root edgeroot      # positive: config/devices.yaml = an edited (not byte-identical) inventory
+        { cat "$h"; printf '# edge box copy (suite): differs from the fixture by this line\n'; } > "{{ workload.out }}/edgeroot/config/devices.yaml"
+        mk_root edge_link_file  # config/devices.yaml -> symlink to a fixture
+        ln -sfn "$repo/$h" "{{ workload.out }}/edge_link_file/config/devices.yaml"
+        mkdir -p "{{ workload.out }}/edge_link_dir"; ln -sfn "$repo/tests" "{{ workload.out }}/edge_link_dir/tests"
+        ln -sfn "$repo/{{ workload.fx }}" "{{ workload.out }}/edge_link_dir/config"   # config/ itself a symlink into fixtures
+        mk_root edge_copy     # byte-identical copy of a fixture in config/
+        cp "$h" "{{ workload.out }}/edge_copy/config/devices.yaml"
+        # bounded event input (review r5 P2): 30 event files with increasing mtimes; the 10 newest hold a STALE leak
+        # heartbeat (03:00Z) + a fresh coordinator heartbeat, the 20 older ones a fresh leak heartbeat (04:14Z)
+        me="{{ workload.out }}/many_events"; mkdir -p "$me"
+        k=0
+        while [ $k -lt 30 ]; do
+          f="$me/ev_$(printf %02d $k).json"
+          if [ $k -eq 29 ]; then
+            printf '{"device_id":"zigbee-coordinator","kind":"heartbeat","ts":"2026-12-09T04:14:00Z","payload":{"status":"ok"}}\n' > "$f"
+          elif [ $k -ge 20 ]; then
+            printf '{"device_id":"leak_kitchen_01","kind":"heartbeat","ts":"2026-12-09T03:00:%02dZ","payload":{"status":"ok"}}\n' $k > "$f"
+          else
+            printf '{"device_id":"leak_kitchen_01","kind":"heartbeat","ts":"2026-12-09T04:14:%02dZ","payload":{"status":"ok"}}\n' $k > "$f"
+          fi
+          touch -t "2026120903$(printf %02d $k).00" "$f"
+          k=$((k + 1))
+        done
         printf '{"priv":"%s","pub":"%s","mac":"%s"}\n' "$priv" "$pub" "$mac"
     next: { arcs: [ { step: nested } ] }
 
@@ -123,54 +151,133 @@ workflow:
           $n $big_rc $bytes $upserts $begins $commits "$second" "$last" $tbytes $calls $max_arg $rej_rc $rej_msg $rej_room $rej_files $gbad_rc $gbad_msg $gbad_echo $gbad_files
     next: { arcs: [ { step: nested2 } ] }
 
-  # Review round 4 (Codex, PR #23): runs that must STOP (non-zero exit) and write nothing. Every out_dir used here
-  # lies inside .noetl/test, so even an unguarded run could not write outside the git-ignored test directory.
-  #  ap_*  P1  apply=true is refused unless mode=edge + a non-example, non-fixture inventory (+ non-fixture events and
-  #            the system clock for the sweep) + confirm_apply; checked before anything else runs
-  #  od_*  P2  out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment)
-  #  ov_*  P2  heartbeat-window / battery workload overrides are validated like the inventory health_policy
+  # Review rounds 4 + 5 (Codex, PR #23): runs that must STOP (non-zero exit) and write nothing, plus the positive apply
+  # gate and the subscription wrapper, all as separate `noetl run` processes. Every out_dir lies inside .noetl/test (or a
+  # temporary directory that must stay EMPTY), so even an unguarded run could not write into the repository.
+  #  ap_*  P1  apply=true refused unless mode=edge + confirm_apply + a canonical apply source (r4 P1, r5 P2)
+  #  cn_*  P2  canonical apply sources: renamed fixture elsewhere, symlinked config/devices.yaml, symlinked config/,
+  #            byte copy of a fixture are refused; the edge-like root opens the gate (eg_*: apply stays "false")
+  #  od_*  P2  out_dir: lexical (absolute, '..') AND canonical (symlink leaving .noetl/, symlinked .noetl, symlink at
+  #            the output file) confinement; a symlink that stays inside .noetl/ is fine
+  #  ov_*  P2  heartbeat-window / battery / per-type workload overrides validated like the inventory health_policy
+  #  ts_*  P2  `now` must be RFC 3339; event-input bounds must be integers
   - step: nested2
     tool:
       kind: shell
       command: |
-        o="{{ workload.out }}"; nb="${NOETL:-noetl}"; C=apply-to-edge-db
+        o="{{ workload.out }}"; nb="${NOETL:-noetl}"; C=apply-to-edge-db; repo="$PWD"
         r() { name=$1; pb=$2; shift 2; "$nb" run "$pb" --runtime local "$@" > "$o/$name.log" 2>&1; echo $?; }
+        # run from another working directory (an edge-like root); output JSON (--json) kept for result checks
+        rin() { dir=$1; name=$2; pb=$3; shift 3; (cd "$o/$dir" && "$nb" run "$repo/$pb" --runtime local "$@" > "$repo/$o/$name.log" 2>&1); echo $?; }
+        jin() { dir=$1; name=$2; pb=$3; shift 3; (cd "$o/$dir" && "$nb" run "$repo/$pb" --runtime local --json "$@" > "$repo/$o/$name.json" 2>/dev/null); echo $?; }
         has() { grep -qF -- "$2" "$o/$1.log" && echo true || echo false; }
         gone() { [ -e "$1" ] && echo false || echo true; }
+        step_json() { v=$(yq -p=json -o=json -r ".step_results.$2 // \"{}\"" "$o/$1.json" 2>/dev/null); [ -n "$v" ] && printf '%s' "$v" || printf '{}'; }
         L=playbooks/inventory/inventory_load.yaml; S=playbooks/inventory/device_health_sweep.yaml
         T=playbooks/inventory/topology_check.yaml; H=playbooks/inventory/health_evaluate.yaml
         hs=tests/fixtures/inventory/health_small.yaml; ok_ev=tests/fixtures/events/coordinator_heartbeat_ok.json
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/spec001-escape.XXXXXX")
+        # ---- apply gate (refusals) ----
         ap_default=$(r ap_default $L --set apply=true --set out_dir="$o/ap_default")
         ap_fixture=$(r ap_fixture $L --set apply=true --set mode=edge --set inventory=$hs --set confirm_apply=$C --set out_dir="$o/ap_fixture")
-        ap_noconfirm=$(r ap_noconfirm $L --set apply=true --set mode=edge --set inventory="$o/edge/devices.yaml" --set out_dir="$o/ap_noconfirm")
-        sw_default=$(r sw_default $S --set apply=true --set out_dir="$o/sw_default")
-        sw_fixed_now=$(r sw_fixed_now $S --set apply=true --set mode=edge --set inventory="$o/edge/devices.yaml" \
-          --set events_dir="$o/edge/events" --set now=2026-12-09T04:15:00Z --set confirm_apply=$C --set out_dir="$o/sw_fixed_now")
+        ap_noconfirm=$(rin edgeroot ap_noconfirm $L --set apply=true --set mode=edge --set inventory=config/devices.yaml --set out_dir=.noetl/ap_noconfirm)
+        sw_default=$(r sw_default $S --set apply=true --set events_dir=tests/fixtures/events --set out_dir="$o/sw_default")
+        sw_fixed_now=$(rin edgeroot sw_fixed_now $S --set apply=true --set mode=edge --set inventory=config/devices.yaml \
+          --set now=2026-12-09T04:15:00Z --set confirm_apply=$C --set out_dir=.noetl/sw_fixed_now)
+        # ---- canonical apply sources (review r5 P2) ----
+        cn_renamed=$(r cn_renamed $L --set apply=true --set mode=edge --set inventory="$o/edge/devices.yaml" --set confirm_apply=$C --set out_dir="$o/cn_renamed")
+        cn_link_file=$(rin edge_link_file cn_link_file $L --set apply=true --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C --set out_dir=.noetl/cn)
+        cn_link_dir=$(rin edge_link_dir cn_link_dir $L --set apply=true --set mode=edge --set inventory=config/health_small.yaml --set confirm_apply=$C --set out_dir=.noetl/cn)
+        cn_copy=$(rin edge_copy cn_copy $L --set apply=true --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C --set out_dir=.noetl/cn)
+        cn_sw_link=$(rin edge_link_file cn_sw_link $S --set apply=true --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C)
+        cn_sw_events=$(rin edgeroot cn_sw_events $S --set apply=true --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C --set events_dir=tests/fixtures/events)
+        # ---- positive gates from the edge-like root (apply stays "false": there is no database here) ----
+        eg_load=$(jin edgeroot eg_load $L --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C --set write_files=false)
+        eg_sweep=$(jin edgeroot eg_sweep $S --set mode=edge --set inventory=config/devices.yaml --set confirm_apply=$C --set out_dir=.noetl/eg_sweep)
+        # ---- out_dir confinement ----
         od_abs=$(r od_abs $T --set out_dir="$PWD/$o/od_abs")
         od_dotdot=$(r od_dotdot $H --set inventory=$hs --set event_files=$ok_ev --set out_dir="$o/x/../od_dotdot")
         od_outside=$(r od_outside $L --set inventory=$hs --set out_dir="tests/../$o/od_outside")
+        ln -sfn "$tmp" "$o/escape_link"
+        od_link_t=$(r od_link_t $T --set out_dir="$o/escape_link/t")
+        od_link_l=$(r od_link_l $L --set inventory=$hs --set out_dir="$o/escape_link/l")
+        od_link_h=$(r od_link_h $H --set inventory=$hs --set event_files=$ok_ev --set out_dir="$o/escape_link/h")
+        mkdir -p "$o/od_file"; ln -sfn "$tmp/pwn.json" "$o/od_file/topology.json"
+        od_file=$(r od_file $T --set out_dir="$o/od_file")
+        mkdir -p "$o/edge_noetl_link" "$tmp/noetl_elsewhere"; ln -sfn "$tmp/noetl_elsewhere" "$o/edge_noetl_link/.noetl"
+        od_noetl=$(rin edge_noetl_link od_noetl $T --set inventory="$repo/config/devices.example.yaml" --set out_dir=.noetl/out)
+        mkdir -p "$o/inner_target"; ln -sfn "$repo/$o/inner_target" "$o/inner_link"
+        od_inner=$(r od_inner $T --set out_dir="$o/inner_link")
+        inner_written=false; [ -s "$o/inner_target/topology.json" ] && inner_written=true
+        escaped=$(find "$tmp" -mindepth 1 ! -name noetl_elsewhere | head -n 1)
+        escaped_noetl=$(find "$tmp/noetl_elsewhere" -mindepth 1 | head -n 1)
+        rm -rf "$tmp"
+        # ---- overrides / timestamps / bounds ----
         ov_neg=$(r ov_neg $H --set inventory=$hs --set event_files=$ok_ev --set default_window_minutes=-5 --set out_dir="$o/ov_neg")
         ov_batt=$(r ov_batt $H --set inventory=$hs --set event_files=$ok_ev --set low_battery_pct=150 --set out_dir="$o/ov_batt")
         ov_text=$(r ov_text $H --set inventory=$hs --set event_files=$ok_ev --set safety_critical_window_minutes=abc --set out_dir="$o/ov_text")
+        ov_bytype=$(r ov_bytype $H --set inventory=$hs --set event_files=$ok_ev --set window_minutes_by_type='{"motion":-1}' --set out_dir="$o/ov_bytype")
+        ts_now=$(r ts_now $H --set inventory=$hs --set event_files=$ok_ev --set now=2026-12-09T04:15:00 --set out_dir="$o/ts_now")
+        ts_now_date=$(r ts_now_date $H --set inventory=$hs --set event_files=$ok_ev --set now=2026-02-30T04:15:00Z --set out_dir="$o/ts_now_date")
+        ts_bound=$(r ts_bound $H --set inventory=$hs --set event_files=$ok_ev --set max_event_files=0 --set out_dir="$o/ts_bound")
         P="apply refused"; M="mode must be 'edge'"; I="not config/devices.example.yaml or a test fixture"
-        E="events must not come from test fixtures"; N="now must be empty"; K="confirm_apply must be"
-        O="out_dir must be a relative path under .noetl/"
+        E="events must not come from event files"; N="now must be empty"; K="confirm_apply must be"
+        O="out_dir must be a relative path under .noetl/"; OR="out_dir must resolve to a directory under the real .noetl/"
+        RF="must be an RFC 3339 timestamp"
+        lg=$(step_json eg_load gate); sg=$(step_json eg_sweep gate); ss=$(step_json eg_sweep state)
         printf '{"ap_default":{"rc":%d,"refused":%s,"mode":%s,"inv":%s,"confirm":%s,"clean":%s},' $ap_default \
           $(has ap_default "$P") $(has ap_default "$M") $(has ap_default "$I") $(has ap_default "$K") $(gone "$o/ap_default")
         printf '"ap_fixture":{"rc":%d,"refused":%s,"mode":%s,"inv":%s,"confirm":%s,"clean":%s},' $ap_fixture \
           $(has ap_fixture "$P") $(has ap_fixture "$M") $(has ap_fixture "$I") $(has ap_fixture "$K") $(gone "$o/ap_fixture")
         printf '"ap_noconfirm":{"rc":%d,"refused":%s,"inv":%s,"confirm":%s,"clean":%s},' $ap_noconfirm \
-          $(has ap_noconfirm "$P") $(has ap_noconfirm "$I") $(has ap_noconfirm "$K") $(gone "$o/ap_noconfirm")
+          $(has ap_noconfirm "$P") $(has ap_noconfirm "$I") $(has ap_noconfirm "$K") $(gone "$o/edgeroot/.noetl/ap_noconfirm")
         printf '"sw_default":{"rc":%d,"refused":%s,"mode":%s,"inv":%s,"events":%s,"confirm":%s,"clean":%s},' $sw_default \
           $(has sw_default "$P") $(has sw_default "$M") $(has sw_default "$I") $(has sw_default "$E") $(has sw_default "$K") $(gone "$o/sw_default")
         printf '"sw_fixed_now":{"rc":%d,"refused":%s,"now":%s,"inv":%s,"events":%s,"confirm":%s,"clean":%s},' $sw_fixed_now \
-          $(has sw_fixed_now "$P") $(has sw_fixed_now "$N") $(has sw_fixed_now "$I") $(has sw_fixed_now "$E") $(has sw_fixed_now "$K") $(gone "$o/sw_fixed_now")
+          $(has sw_fixed_now "$P") $(has sw_fixed_now "$N") $(has sw_fixed_now "$I") $(has sw_fixed_now "$E") $(has sw_fixed_now "$K") $(gone "$o/edgeroot/.noetl/sw_fixed_now")
+        for c in cn_renamed cn_link_file cn_link_dir cn_copy cn_sw_link; do
+          printf '"%s":{"rc":%d,"refused":%s,"inv":%s,"mode":%s,"confirm":%s},' $c "$(eval echo \$$c)" $(has $c "$P") $(has $c "$I") $(has $c "$M") $(has $c "$K")
+        done
+        printf '"cn_sw_events":{"rc":%d,"refused":%s,"events":%s,"inv":%s},' $cn_sw_events $(has cn_sw_events "$P") $(has cn_sw_events "$E") $(has cn_sw_events "$I")
+        printf '"eg_load":{"rc":%d,"gate":%s},"eg_sweep":{"rc":%d,"gate":%s,"state":%s},' $eg_load "$lg" $eg_sweep "$sg" "$ss"
         printf '"od_abs":{"rc":%d,"msg":%s,"clean":%s},' $od_abs $(has od_abs "$O") $(gone "$o/od_abs")
         printf '"od_dotdot":{"rc":%d,"msg":%s,"clean":%s},' $od_dotdot $(has od_dotdot "$O") $(gone "$o/od_dotdot")
         printf '"od_outside":{"rc":%d,"msg":%s,"clean":%s},' $od_outside $(has od_outside "$O") $(gone "$o/od_outside")
+        for c in od_link_t od_link_l od_link_h od_file od_noetl; do printf '"%s":{"rc":%d,"msg":%s},' $c "$(eval echo \$$c)" $(has $c "$OR"); done
+        printf '"od_escaped":"%s","od_escaped_noetl":"%s","od_inner":{"rc":%d,"written":%s},' "${escaped:+yes}" "${escaped_noetl:+yes}" $od_inner $inner_written
         printf '"ov_neg":{"rc":%d,"msg":%s,"clean":%s},' $ov_neg $(has ov_neg "default_window_minutes must be a positive number") $(gone "$o/ov_neg")
         printf '"ov_batt":{"rc":%d,"msg":%s,"clean":%s},' $ov_batt $(has ov_batt "low_battery_pct must be a number in (0, 100]") $(gone "$o/ov_batt")
-        printf '"ov_text":{"rc":%d,"msg":%s,"echo":%s,"clean":%s}}\n' $ov_text $(has ov_text "safety_critical_window_minutes must be a positive number") $(has ov_text "abc") $(gone "$o/ov_text")
+        printf '"ov_text":{"rc":%d,"msg":%s,"echo":%s,"clean":%s},' $ov_text $(has ov_text "safety_critical_window_minutes must be a positive number") $(has ov_text "abc") $(gone "$o/ov_text")
+        printf '"ov_bytype":{"rc":%d,"msg":%s,"clean":%s},' $ov_bytype $(has ov_bytype "window_minutes_by_type values must be positive") $(gone "$o/ov_bytype")
+        printf '"ts_now":{"rc":%d,"msg":%s,"clean":%s},' $ts_now $(has ts_now "$RF") $(gone "$o/ts_now")
+        printf '"ts_now_date":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_date $(has ts_now_date "$RF") $(gone "$o/ts_now_date")
+        printf '"ts_bound":{"rc":%d,"msg":%s,"clean":%s}}\n' $ts_bound $(has ts_bound "max_event_files must be an integer 1..100000") $(gone "$o/ts_bound")
+    next: { arcs: [ { step: nested3 } ] }
+
+  # Review round 5 P1: the NATS subscription path. subscriptions/iot_events.yaml must dispatch to the trusted wrapper,
+  # and the wrapper must call device_event_ingest with apply="true" / pg_auth=pg_iot / now="" no matter what the
+  # message says. The wrapper file is copied UNCHANGED next to a stub device_event_ingest.yaml (same workload defaults
+  # as the real one, its `normalize` step returns the workload it received), then run with a hostile message: the real
+  # runtime's argument precedence is exercised without any database. The apply path itself (Postgres) needs the
+  # staging stack (tasks.md T033).
+  - step: nested3
+    tool:
+      kind: shell
+      command: |
+        o="{{ workload.out }}"; nb="${NOETL:-noetl}"
+        w="$o/wrap"; mkdir -p "$w"
+        cp playbooks/ingest/device_event_ingest_subscribe.yaml "$w/"
+        yq '.metadata.name = "device_event_ingest_stub" | .workflow = [{"step": "start", "tool": {"kind": "noop"}, "next": {"arcs": [{"step": "normalize"}]}}, {"step": "normalize", "tool": {"kind": "rhai", "code": "workload"}, "next": {"arcs": [{"step": "end"}]}}, {"step": "end", "tool": {"kind": "noop"}}]' \
+          playbooks/ingest/device_event_ingest.yaml > "$w/device_event_ingest.yaml"
+        msg='{"device_id":"leak_kitchen_01","kind":"leak","ts":"2026-12-09T04:10:00Z","correlation_id":"test-wrap-0001","payload":{"water_leak":true,"note":"owner'"'"'s test"},"apply":"false","pg_auth":"evil_auth","now":"2000-01-01T00:00:00Z"}'
+        "$nb" run "$w/device_event_ingest_subscribe.yaml" --runtime local --payload "$msg" --json > "$o/wrap.json" 2>/dev/null
+        rc=$?
+        got=$(yq -p=json -o=json -r '.step_results.ingest // "{}"' "$o/wrap.json" 2>/dev/null); [ -n "$got" ] || got='{}'
+        dispatch=$(yq '.spec.dispatch.playbook' subscriptions/iot_events.yaml)
+        # only the trusted literals + the forwarded arg names (the template strings themselves must not be re-rendered)
+        args=$(yq -o=json -I=0 '.workflow[] | select(.step == "ingest") | .tool | {"path": .path, "apply": .args.apply, "pg_auth": .args.pg_auth, "now": .args.now, "forwards": (.args | keys)}' playbooks/ingest/device_event_ingest_subscribe.yaml)
+        dflt=$(yq '.workload.apply' playbooks/ingest/device_event_ingest.yaml)
+        printf '{"rc":%d,"got":%s,"dispatch":"%s","tool":%s,"ingest_default_apply":"%s"}\n' $rc "$got" "$dispatch" "${args:-{\}}" "$dflt"
     next: { arcs: [ { step: l_example } ] }
 
   # ---------------- inventory load (validate + topology + SQL) ----------------
@@ -250,11 +357,15 @@ workflow:
   - step: l_net_alerts
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
             args: { inventory: "{{ workload.fx }}/violation_guest_reaches_mgmt.yaml", fail_on_invalid: "false", write_files: "false" } }
-    next: { arcs: [ { step: l_gate_ok } ] }
-  - step: l_gate_ok
-    # everything an apply needs EXCEPT apply itself (apply stays "false": no database here)
+    next: { arcs: [ { step: l_topo_disc } ] }
+  # ---- review round 5 (Codex, PR #23) ----
+  - step: l_topo_disc
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
-            args: { inventory: "{{ workload.out }}/edge/devices.yaml", mode: edge, confirm_apply: apply-to-edge-db, write_files: "false" } }
+            args: { inventory: "{{ workload.fx }}/invalid_topology_disconnected.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_topo_disc" } }
+    next: { arcs: [ { step: v_cloud_dep } ] }
+  - step: v_cloud_dep
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/invalid_cloud_dependency.yaml" } }
     next: { arcs: [ { step: x_inject_quote } ] }
   # shell metacharacters in the inventory path must never reach a shell (rejected by the rhai guard)
   - step: x_inject_quote
@@ -351,6 +462,49 @@ workflow:
                     previous: '{"leak_kitchen_01":"offline","hvac_room1_01":"offline","zigbee-coordinator":"online"}',
                     open_alerts: '[{"device_id":"leak_kitchen_01","kind":"device_offline"},{"device_id":"hvac_room1_01","kind":"device_offline"}]',
                     event_files: "{{ workload.ev }}/coordinator_heartbeat_missing.json,{{ workload.ev }}/sensor_heartbeat_ok.json,{{ workload.ev }}/cloud_unreachable.json" } }
+    next: { arcs: [ { step: h_offset_order } ] }
+  # ---- review round 5: timestamps, observations, escalation, bounded input ----
+  - step: h_offset_order
+    # cloud watchdog at 04:30+01:00 (= 03:30Z) and a real heartbeat at 04:10Z: lexically the watchdog sorts LAST
+    # ("...04:10:00Z" < "...04:30:00+01:00"), by epoch it is first -> the heartbeat must win (online, flag cleared)
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json,{{ workload.ev }}/hvac_cloud_unreachable_offset.json" } }
+    next: { arcs: [ { step: h_future } ] }
+  - step: h_future
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/leak_heartbeat_25min_ago.json,{{ workload.ev }}/leak_heartbeat_future.json,{{ workload.ev }}/leak_heartbeat_bad_ts.json" } }
+    next: { arcs: [ { step: h_obs } ] }
+  - step: h_obs
+    # DB-backed input shape (what device_health_sweep's read_state yields): latest observation per device, no events
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", events_dir: "",
+                    observations: '{"zigbee-coordinator":{"last_seen_at":"2026-12-09T05:10:00+01:00"},"leak_kitchen_01":{"last_seen_at":"2026-12-09T04:10:00Z","battery_pct":15,"cloud_reachable":null},"motion_common_01":{"last_seen_at":"2027-06-01T00:00:00Z"},"window_room1_01":{"last_seen_at":"2026-12-09T04:12:00.250Z"}}' } }
+    next: { arcs: [ { step: h_escalate } ] }
+  - step: h_escalate
+    # coordinator already offline with an open WARNING alert; now the safety-critical leak sensor behind it is affected
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"zigbee-coordinator":"offline"}',
+                    open_alerts: '[{"device_id":"zigbee-coordinator","kind":"device_offline","severity":"warning"}]',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_missing.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
+    next: { arcs: [ { step: h_bytype } ] }
+  - step: h_bytype
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    window_minutes_by_type: '{"window_contact": 20}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/window_heartbeat_25min_ago.json" } }
+    next: { arcs: [ { step: h_bound } ] }
+  - step: h_bound
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false",
+                    events_dir: "{{ workload.out }}/many_events", max_event_files: "10" } }
+    next: { arcs: [ { step: h_max_events } ] }
+  - step: h_max_events
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", max_events: "2",
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json,{{ workload.ev }}/sensor_heartbeat_ok.json,{{ workload.ev }}/hvac_heartbeat_ok.json" } }
     next: { arcs: [ { step: g_new } ] }
 
   # ---------------- new-device grace period (T043, owner decision 2026-12-11; inventory: health_new_device.yaml) ----
@@ -428,29 +582,52 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/inventory/device_health_sweep.yaml, return_result: true, result_step: gate,
             args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", out_dir: "{{ workload.out }}/s_gate_default",
                     events_dir: "{{ workload.ev }}" } }
-    next: { arcs: [ { step: s_gate_ok } ] }
-  - step: s_gate_ok
-    # edge-style inputs, system clock (now empty), confirmation given; apply itself stays "false" (no database here)
-    tool: { kind: playbook, path: ../../playbooks/inventory/device_health_sweep.yaml, return_result: true, result_step: gate,
-            args: { inventory: "{{ workload.out }}/edge/devices.yaml", mode: edge, events_dir: "{{ workload.out }}/edge/events", now: "",
-                    confirm_apply: apply-to-edge-db, out_dir: "{{ workload.out }}/s_gate_ok" } }
     next: { arcs: [ { step: i_missing } ] }
+  # (the positive gate cases run from an edge-like working directory in `nested2`: eg_load / eg_sweep)
 
   # ---------------- ingest normalization (rhai; DB steps not run: apply defaults to "false") ----------------
   - step: i_missing
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
-            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:00:00Z", correlation_id: "test-corr-0003",
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:00:00Z", correlation_id: "test-corr-0003", now: "{{ workload.now }}",
                     payload: '{"status":"missing","last_seen_at":"2026-12-09T03:30:00Z","cloud_reachable":false}' } }
     next: { arcs: [ { step: i_ok } ] }
   - step: i_ok
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
-            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "x'; DROP TABLE iot.event;--",
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "x'; DROP TABLE iot.event;--", now: "{{ workload.now }}",
                     payload: '{"status":"ok","battery_pct":87}' } }
     next: { arcs: [ { step: i_quote } ] }
   - step: i_quote
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
-            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:12:00Z", correlation_id: "test-corr-0004",
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:12:00Z", correlation_id: "test-corr-0004", now: "{{ workload.now }}",
                     payload: '{"status":"ok","note":"owner''s test'');--"}' } }
+    next: { arcs: [ { step: i_future } ] }
+  # review round 5: strict RFC 3339 + bounded clock skew at ingest
+  - step: i_future
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2027-01-01T00:00:00Z", correlation_id: "test-corr-0005", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_skew_ok } ] }
+  - step: i_skew_ok
+    # 4 min ahead of `now`: inside the 300 s skew bound -> accepted
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:19:00Z", correlation_id: "test-corr-0006", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_bad_ts } ] }
+  - step: i_bad_ts
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T24:00:00Z", correlation_id: "test-corr-0007", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_bad_ts2 } ] }
+  - step: i_bad_ts2
+    # the round-4 character check accepted this (digits, '-', ':', ' '): not RFC 3339
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09 04:10:00-:", correlation_id: "test-corr-0008", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_offset } ] }
+  - step: i_offset
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T05:10:00.5+01:00", correlation_id: "test-corr-0009", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -466,7 +643,8 @@ workflow:
                  l_cam_room/inventory_load.sql l_real_git/inventory_load.sql l_real_git/topology.json \
                  t_example/topology.mmd t_example/topology.json h_offline/health_sweep.sql h_recover/health_sweep.sql \
                  s_sweep/health_sweep.sql g_new/health_sweep.sql l_routes_ctrl/inventory_load.sql pwned_quote pwned_subst \
-                 l_topo_dir/inventory_load.sql l_topo_dir/topology.json l_capture/inventory_load.sql l_capture/topology.json; do
+                 l_topo_dir/inventory_load.sql l_topo_dir/topology.json l_capture/inventory_load.sql l_capture/topology.json \
+                 l_topo_disc/inventory_load.sql l_topo_disc/topology.json; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -476,6 +654,7 @@ workflow:
         printf ',"h_recover_sql_tail":"%s"' "$(tail -n 1 "$o/h_recover/health_sweep.sql" 2>/dev/null)"
         printf ',"t_example_json_valid":%s' "$(yq -p=json '.valid' "$o/t_example/topology.json" 2>/dev/null || echo false)"
         # open alerts are unique per (device, kind, alert_key) — the old per-(device, kind) index is dropped
+        printf ',"schema_device_added_idx":%s' "$(grep -q "event_device_added_idx ON iot.event (device_id, occurred_at) WHERE kind = 'device_added';" db/schema.sql && echo true || echo false)"
         printf ',"schema_alert_key":%s' "$(grep -q 'alert_open_key_uniq ON iot.alert (device_id, kind, alert_key) WHERE status' db/schema.sql && grep -q 'DROP INDEX IF EXISTS iot.alert_open_uniq;' db/schema.sql && echo true || echo false)"
         printf '}\n'
     next: { arcs: [ { step: cwd } ] }
@@ -491,16 +670,29 @@ workflow:
         j_prep: "{{ prep.data }}"
         j_nested: "{{ nested.data }}"
         j_nested2: "{{ nested2.data }}"
+        j_nested3: "{{ nested3.data }}"
+        j_l_topo_disc: "{{ l_topo_disc.data }}"
+        j_v_cloud_dep: "{{ v_cloud_dep.data }}"
+        j_h_offset_order: "{{ h_offset_order.data }}"
+        j_h_future: "{{ h_future.data }}"
+        j_h_obs: "{{ h_obs.data }}"
+        j_h_escalate: "{{ h_escalate.data }}"
+        j_h_bytype: "{{ h_bytype.data }}"
+        j_h_bound: "{{ h_bound.data }}"
+        j_h_max_events: "{{ h_max_events.data }}"
+        j_i_future: "{{ i_future.data }}"
+        j_i_skew_ok: "{{ i_skew_ok.data }}"
+        j_i_bad_ts: "{{ i_bad_ts.data }}"
+        j_i_bad_ts2: "{{ i_bad_ts2.data }}"
+        j_i_offset: "{{ i_offset.data }}"
         j_l_topo_dir: "{{ l_topo_dir.data }}"
         j_l_capture: "{{ l_capture.data }}"
         j_l_ipv6_edge: "{{ l_ipv6_edge.data }}"
         j_l_net_alerts: "{{ l_net_alerts.data }}"
-        j_l_gate_ok: "{{ l_gate_ok.data }}"
         j_h_watchdog_after: "{{ h_watchdog_after.data }}"
         j_h_supersede: "{{ h_supersede.data }}"
         j_v_policy_battery: "{{ v_policy_battery.data }}"
         j_s_gate_default: "{{ s_gate_default.data }}"
-        j_s_gate_ok: "{{ s_gate_ok.data }}"
         j_files: "{{ files.data }}"
         j_l_routes_ctrl: "{{ l_routes_ctrl.data }}"
         j_x_inject_quote: "{{ x_inject_quote.data }}"
@@ -646,7 +838,7 @@ workflow:
         c.push(tc_case("health-unreachable-via-parent", "TC-001-16", h.status["zigbee-coordinator"] == "offline" && h.status["leak_kitchen_01"] == "unreachable-via-parent" && h.status["motion_common_01"] == "unreachable-via-parent" && h.alerts_raise.len() == 1 && type_of(coord) == "map" && coord.severity == "critical" && coord.details.affected_safety_critical == ["leak_kitchen_01"] && h.states["leak_kitchen_01"].via == "zigbee-coordinator", to_json(h.alerts_raise)));
         h = p(j_h_recover);
         let lt = false; for x in h.transitions { if x.device_id == "leak_kitchen_01" && x.from == "offline" && x.to == "online" { lt = true; } }
-        c.push(tc_case("health-recovery-auto-resolve", "TC-001-08", h.status["leak_kitchen_01"] == "online" && lt && ids_of(h.alerts_resolve) == ["leak_kitchen_01"] && h.alerts_resolve[0].resolution.starts_with("auto") && ids_of(h.tasks_resolve) == ["motion_common_01"] && h.sql.contains("UPDATE iot.alert SET status = 'resolved'") && fx["h_recover/health_sweep.sql"] == true && fx.h_recover_sql_tail == "COMMIT;", to_json(h.alerts_resolve)));
+        c.push(tc_case("health-recovery-auto-resolve", "TC-001-08", h.status["leak_kitchen_01"] == "online" && lt && ids_of(h.alerts_resolve) == ["leak_kitchen_01"] && h.alerts_resolve[0].resolution.starts_with("auto") && ids_of(h.tasks_resolve) == ["motion_common_01"] && h.sql.contains("UPDATE iot.alert a SET status = 'resolved'") && fx["h_recover/health_sweep.sql"] == true && fx.h_recover_sql_tail == "COMMIT;", to_json(h.alerts_resolve)));
         h = p(j_h_watchdog);
         c.push(tc_case("health-watchdog-missing-does-not-refresh", "TC-001-22", h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:30:00Z", to_json(h.states["leak_kitchen_01"])));
         h = p(j_s_sweep);
@@ -688,12 +880,16 @@ workflow:
         c.push(tc_case("apply-refused-for-example-fixture-or-unconfirmed", "review r4 P1", a.rc != 0 && a.refused && a.mode && a.inv && a.confirm && a.clean && af.rc != 0 && af.refused && af.inv && !af.mode && !af.confirm && af.clean && an.rc != 0 && an.refused && an.confirm && !an.inv && an.clean, to_json([a, af, an])));
         let sd = n2.sw_default; let sn = n2.sw_fixed_now;
         c.push(tc_case("sweep-apply-refused-for-fixtures-or-fixed-time", "review r4 P1", sd.rc != 0 && sd.refused && sd.mode && sd.inv && sd.events && sd.confirm && sd.clean && sn.rc != 0 && sn.refused && sn.now && !sn.inv && !sn.events && !sn.confirm && sn.clean, to_json([sd, sn])));
-        let lg = p(j_l_gate_ok); let lgx = p(j_l_example); let sg = p(j_s_gate_ok); let sgd = p(j_s_gate_default);
-        let sg_now = if type_of(sg.now) == "string" { sg.now } else { "" };
+        // positive gates: run from an edge-like working directory (config/devices.yaml, edited copy) — apply stays "false"
+        let lgx = p(j_l_example); let sgd = p(j_s_gate_default);
         let no_gate = #{ ok: (), blockers: [] };
-        let lgg = if type_of(lg.apply_gate) == "map" { lg.apply_gate } else { no_gate };
+        let eg = n2.eg_load; let es = n2.eg_sweep;
+        let egg = if type_of(eg.gate) == "map" { eg.gate } else { #{ apply_ok: (), apply_gate: no_gate } };
+        let sg = if type_of(es.gate) == "map" { es.gate } else { #{ ok: (), blockers: [], now: "" } };
+        let sst = if type_of(es.state) == "map" { es.state } else { #{ source: () } };
+        let sg_now = if type_of(sg.now) == "string" { sg.now } else { "" };
         let lgxg = if type_of(lgx.apply_gate) == "map" { lgx.apply_gate } else { no_gate };
-        c.push(tc_case("apply-gate-open-only-for-edge-inputs", "review r4 P1", lg.ok == true && lgg.ok == true && lgg.blockers.len() == 0 && lgxg.ok == false && lgxg.blockers.len() == 3 && sg.ok == true && sg.blockers.len() == 0 && sg_now.len() == 20 && sg_now != "2026-12-09T04:15:00Z" && sgd.ok == false && has(sgd.blockers, "now must be empty") && has(sgd.blockers, "events must not come from test fixtures"), to_json([lgg, lgxg, sg, sgd])));
+        c.push(tc_case("apply-gate-open-only-for-edge-inputs", "review r4 P1 / r5 P2", eg.rc == 0 && egg.apply_ok == true && egg.apply_gate.ok == true && egg.apply_gate.blockers.len() == 0 && lgxg.ok == false && lgxg.blockers.len() == 3 && es.rc == 0 && sg.ok == true && sg.blockers.len() == 0 && sg_now.len() == 20 && sg_now != "2026-12-09T04:15:00Z" && sst.source == "workload" && sgd.ok == false && has(sgd.blockers, "now must be empty") && has(sgd.blockers, "events must not come from event files"), to_json([egg, lgxg, sg, sgd])));
         let oa = n2.od_abs; let od = n2.od_dotdot; let oo = n2.od_outside;
         c.push(tc_case("out-dir-confined-to-noetl-dir", "review r4 P2", oa.rc != 0 && oa.msg && oa.clean && od.rc != 0 && od.msg && od.clean && oo.rc != 0 && oo.msg && oo.clean, to_json([oa, od, oo])));
         let vn2 = n2.ov_neg; let vb2 = n2.ov_batt; let vt2 = n2.ov_text; let vpb = p(j_v_policy_battery);
@@ -709,14 +905,58 @@ workflow:
         h = p(j_h_supersede);
         let rl = (); let rh = (); for x in h.alerts_resolve { if x.device_id == "leak_kitchen_01" { rl = x; } if x.device_id == "hvac_room1_01" { rh = x; } }
         let tl = false; for x in h.transitions { if x.device_id == "leak_kitchen_01" && x.from == "offline" && x.to == "unreachable-via-parent" && has(x.reasons, "upstream zigbee-coordinator is offline") { tl = true; } }
-        c.push(tc_case("health-offline-alert-superseded-by-parent-or-cloud", "TC-001-09/16 review r4 P2", h.status["leak_kitchen_01"] == "unreachable-via-parent" && h.status["hvac_room1_01"] == "cloud-unreachable" && type_of(rl) == "map" && rl.resolution.starts_with("superseded: unreachable-via-parent") && type_of(rh) == "map" && rh.resolution.starts_with("superseded: cloud-unreachable") && tl && ids_of(h.alerts_raise) == ["zigbee-coordinator"] && h.sql.contains("WHERE device_id = 'leak_kitchen_01' AND kind = 'device_offline' AND alert_key = '' AND status <> 'resolved'"), to_json(h.alerts_resolve)));
+        c.push(tc_case("health-offline-alert-superseded-by-parent-or-cloud", "TC-001-09/16 review r4 P2", h.status["leak_kitchen_01"] == "unreachable-via-parent" && h.status["hvac_room1_01"] == "cloud-unreachable" && type_of(rl) == "map" && rl.resolution.starts_with("superseded: unreachable-via-parent") && type_of(rh) == "map" && rh.resolution.starts_with("superseded: cloud-unreachable") && tl && ids_of(h.alerts_raise) == ["zigbee-coordinator"] && h.sql.contains("('leak_kitchen_01', 'superseded: unreachable-via-parent (upstream zigbee-coordinator") && h.sql.contains("('hvac_room1_01', 'superseded: cloud-unreachable") && h.sql.contains("a.kind = 'device_offline' AND a.alert_key = '' AND a.status <> 'resolved'"), to_json(h.alerts_resolve)));
         r = p(j_l_net_alerts);
         let nsql = if type_of(r.sql) == "string" { r.sql } else { "" };
         let nlines = nsql.split("\n");
         let hosql = p(j_h_offline).sql;
-        c.push(tc_case("segmentation-alert-per-code-raised-event-only-on-insert", "TC-001-05/15 review r4 P2", r.ok == true && r.critical_violations == 3 && count(nlines, "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING") == 3 && count(nlines, "RETURNING device_id, kind, alert_key, severity, message") == 3 && count(nlines, "FROM ins;") == 3 && nsql.contains("'GUEST_NOT_ISOLATED:guest'") && nsql.contains("'GUEST_REACHES_VLAN:iot'") && nsql.contains("'GUEST_REACHES_VLAN:mgmt'") && !nsql.contains("VALUES ('network', 'alert_raised'") && hosql.contains("ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING") && !hosql.contains("VALUES ('leak_kitchen_01', 'alert_raised'") && fx.schema_alert_key == true, "alert identity / alert_raised SQL wrong"));
+        c.push(tc_case("segmentation-alert-per-code-raised-event-only-on-insert", "TC-001-05/15 review r4 P2", r.ok == true && r.critical_violations == 3 && count(nlines, "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING") == 3 && count(nlines, "RETURNING device_id, kind, alert_key, severity, message") == 3 && count(nlines, "FROM ins;") == 3 && nsql.contains("'GUEST_NOT_ISOLATED:guest'") && nsql.contains("'GUEST_REACHES_VLAN:iot'") && nsql.contains("'GUEST_REACHES_VLAN:mgmt'") && !nsql.contains("VALUES ('network', 'alert_raised'") && hosql.contains("ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET") && !hosql.contains("VALUES ('leak_kitchen_01', 'alert_raised'") && fx.schema_alert_key == true, "alert identity / alert_raised SQL wrong"));
         r = p(j_l_ipv6_edge);
         c.push(tc_case("ipv6-rejected-until-supported", "TC-001-12 review r4 P3", rejected(r, ["'hvac_room1_01': IPv6 addresses are not supported yet"]), to_json(r.errors)));
+        // --- review round 5 (Codex, PR #23) ---
+        let n3 = p(j_nested3);
+        let wg = if type_of(n3.got) == "map" { n3.got } else { #{} };
+        let wp = if type_of(wg.payload) == "string" { parse_json(wg.payload) } else { wg.payload };
+        let wt = if type_of(n3.tool) == "map" { n3.tool } else { #{ path: (), forwards: [] } };
+        let fw = wt.forwards; if type_of(fw) != "array" { fw = []; } fw.sort();
+        c.push(tc_case("ingest-subscription-wrapper-forces-apply", "TC-001-29 review r5 P1", n3.rc == 0 && n3.dispatch == "../playbooks/ingest/device_event_ingest_subscribe.yaml" && n3.ingest_default_apply == "false" && wt.path == "device_event_ingest.yaml" && wt.apply == "true" && wt.pg_auth == "pg_iot" && wt.now == "" && fw == ["apply", "correlation_id", "device_id", "kind", "now", "payload", "pg_auth", "ts"] && wg.apply == "true" && wg.pg_auth == "pg_iot" && wg.now == "" && wg.device_id == "leak_kitchen_01" && wg.kind == "leak" && wg.ts == "2026-12-09T04:10:00Z" && wg.correlation_id == "test-wrap-0001" && type_of(wp) == "map" && wp.water_leak == true && wp.note == "owner's test", to_json(n3)));
+        r = p(j_l_topo_disc);
+        let ok_dev = has(r.errors, "'switch-a'") || has(r.errors, "'motion_a'") || has(r.errors, "'zigbee-coordinator'");
+        c.push(tc_case("topology-chain-must-end-at-edge-box", "TC-001-26b review r5 P2", rejected(r, ["devices 'switch-b': parent chain does not reach the edge box (switch-b)", "devices 'motion_b': parent chain does not reach the edge box (motion_b -> switch-b)", "devices 'window_d': parent chain does not reach the edge box (window_d)", "network_links[4] 'switch-c'->'motion_c': parent 'motion_c' (device_type 'motion') cannot carry child devices"]) && !ok_dev && r.errors.len() == 4 && fx["l_topo_disc/inventory_load.sql"] == false && fx["l_topo_disc/topology.json"] == false, to_json(r.errors)));
+        let vc = p(j_v_cloud_dep);
+        let d5 = " is not allowed for this device: only MRCOOL hvac devices may depend on mrcool-cloud and locks on lock-vendor-cloud (owner decision D5)";
+        c.push(tc_case("cloud-dependency-only-mrcool-hvac-and-locks", "TC-001-28 owner D5 review r5 P2", vc.ok == false && has(vc.errors, "'leak_kitchen_01': cloud_dependency 'mrcool-cloud'" + d5) && has(vc.errors, "'propane_utility_01': cloud_dependency 'lock-vendor-cloud'" + d5) && has(vc.errors, "'hvac_room2_01': cloud_dependency 'mrcool-cloud'" + d5) && has(vc.errors, "'lock_room2_01': cloud_dependency 'mrcool-cloud'" + d5) && !has(vc.errors, "'hvac_room1_01'") && !has(vc.errors, "'lock_room1_01'") && vc.errors.len() == 4, to_json(vc.errors)));
+        let cn_ok = true; let cn_all = [];
+        for k in ["cn_renamed", "cn_link_file", "cn_link_dir", "cn_copy", "cn_sw_link"] { let x = n2[k]; cn_all.push(x); if !(x.rc != 0 && x.refused && x.inv && !x.mode && !x.confirm) { cn_ok = false; } }
+        let ce = n2.cn_sw_events;
+        c.push(tc_case("apply-source-canonical-not-lexical", "review r5 P2", cn_ok && ce.rc != 0 && ce.refused && ce.events && !ce.inv, to_json(cn_all) + " " + to_json(ce)));
+        let ocl = true; let oc_all = [];
+        for k in ["od_link_t", "od_link_l", "od_link_h", "od_file", "od_noetl"] { let x = n2[k]; oc_all.push(x); if !(x.rc != 0 && x.msg) { ocl = false; } }
+        c.push(tc_case("out-dir-canonical-symlinks-cannot-escape", "review r5 P2", ocl && n2.od_escaped == "" && n2.od_escaped_noetl == "" && n2.od_inner.rc == 0 && n2.od_inner.written == true, to_json(oc_all) + " escaped=" + n2.od_escaped + n2.od_escaped_noetl + " inner=" + to_json(n2.od_inner)));
+        h = p(j_h_offset_order);
+        c.push(tc_case("health-events-ordered-by-epoch-not-string", "TC-001-22 review r5 P2", h.status["hvac_room1_01"] == "online" && h.states["hvac_room1_01"].last_seen_at == "2026-12-09T04:10:00Z" && h.event_input.events_used == 3, to_json(h.states["hvac_room1_01"])));
+        h = p(j_h_future);
+        let lf = (); for a in h.alerts_raise { if a.device_id == "leak_kitchen_01" { lf = a; } }
+        c.push(tc_case("health-future-and-invalid-timestamps-ignored", "TC-001-22 review r5 P2", h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:50:00Z" && h.event_input.ignored.future == 1 && h.event_input.ignored.bad_ts == 1 && type_of(lf) == "map" && lf.severity == "critical" && n2.ts_now.rc != 0 && n2.ts_now.msg && n2.ts_now.clean && n2.ts_now_date.rc != 0 && n2.ts_now_date.msg && n2.ts_now_date.clean, to_json(h.event_input) + " " + to_json([n2.ts_now, n2.ts_now_date])));
+        h = p(j_h_obs);
+        c.push(tc_case("health-db-observations-latest-per-device", "T044 review r5 P2", h.status["zigbee-coordinator"] == "online" && h.states["zigbee-coordinator"].last_seen_at == "2026-12-09T04:10:00Z" && h.status["leak_kitchen_01"] == "degraded" && ids_of(h.tasks_open) == ["leak_kitchen_01"] && h.status["window_room1_01"] == "online" && h.states["window_room1_01"].last_seen_at == "2026-12-09T04:12:00Z" && h.status["motion_common_01"] == "offline" && h.event_input.ignored.future_observation == 1 && h.event_input.files_found == 0 && fx.schema_device_added_idx == true, to_json(h.status) + " " + to_json(h.event_input)));
+        h = p(j_h_escalate);
+        let esc = (); for x in h.alerts_escalate { if x.device_id == "zigbee-coordinator" { esc = x; } }
+        let ups = (); for a in h.alerts_upsert { if a.device_id == "zigbee-coordinator" { ups = a; } }
+        let esql = if type_of(h.sql) == "string" { h.sql } else { "" };
+        c.push(tc_case("health-open-alert-upserted-and-escalated", "TC-001-16 review r5 P2", h.status["zigbee-coordinator"] == "offline" && h.status["leak_kitchen_01"] == "unreachable-via-parent" && !ids_of(h.alerts_raise).contains("zigbee-coordinator") && type_of(esc) == "map" && esc.from_severity == "warning" && esc.to_severity == "critical" && type_of(ups) == "map" && ups.severity == "critical" && ups.details.affected_safety_critical == ["leak_kitchen_01"] && h.summary.severity == "critical" && esql.contains("DO UPDATE SET\n  status = CASE WHEN EXCLUDED.severity = 'critical' AND a.severity <> 'critical' THEN 'open' ELSE a.status END") && esql.contains("severity = CASE WHEN a.severity = 'critical' OR EXCLUDED.severity = 'critical' THEN 'critical' ELSE EXCLUDED.severity END") && esql.contains("CASE WHEN up.inserted THEN 'alert_raised' ELSE 'alert_escalated' END") && esql.contains("(a.xmax = 0) AS inserted") && esql.contains("WHERE up.inserted OR (up.severity = 'critical' AND old.severity IS DISTINCT FROM 'critical')"), to_json(h.alerts_escalate) + " " + to_json(ups)));
+        let hd = p(j_h_dup_alert); let hr = p(j_h_recover); let hg = p(j_h_degraded);
+        let hdsql = if type_of(hd.sql) == "string" { hd.sql } else { "" };
+        let hrsql = if type_of(hr.sql) == "string" { hr.sql } else { "" };
+        let hgsql = if type_of(hg.sql) == "string" { hg.sql } else { "" };
+        c.push(tc_case("health-sql-idempotent-against-db-state", "FR-008 review r5 P2", ids_of(hd.alerts_upsert).contains("leak_kitchen_01") && !ids_of(hd.alerts_raise).contains("leak_kitchen_01") && hdsql.contains("VALUES ('leak_kitchen_01', 'device_offline', '', 'critical', 'open'") && hdsql.contains("LEFT JOIN iot.device_health h ON h.device_id = v.device_id\nWHERE h.status IS DISTINCT FROM v.status;") && hrsql.contains("('leak_kitchen_01', 'auto: heartbeat received', 'online',") && hrsql.contains("RETURNING a.device_id, a.kind, v.resolution, v.to_status, v.correlation_id") && hrsql.contains("RETURNING t.device_id, t.kind, v.correlation_id") && hrsql.index_of("UPDATE iot.alert a SET status = 'resolved'") < hrsql.index_of("INSERT INTO iot.device_health") && hgsql.contains("ON CONFLICT (device_id, kind) WHERE status = 'open' DO NOTHING\nRETURNING device_id, kind)") && hgsql.contains("SELECT device_id, 'task_opened', 'warning'") && !hgsql.contains("VALUES ('motion_common_01', 'task_opened'"), "SQL not DB-truthful"));
+        h = p(j_h_bytype);
+        c.push(tc_case("health-window-by-type-override", "TC-001-21 review r5 P3", h.status["window_room1_01"] == "offline" && h.policy.window_minutes_by_type.window_contact == 20 && h.policy.window_minutes_by_type.water_leak == 15 && n2.ov_bytype.rc != 0 && n2.ov_bytype.msg && n2.ov_bytype.clean, to_json(h.policy) + " " + to_json(n2.ov_bytype)));
+        h = p(j_h_bound); let hm = p(j_h_max_events);
+        c.push(tc_case("health-event-input-bounded", "SC-002 review r5 P2", h.event_input.files_found == 30 && h.event_input.files_used == 10 && h.event_input.events_used == 10 && h.status["leak_kitchen_01"] == "offline" && h.states["leak_kitchen_01"].last_seen_at == "2026-12-09T03:00:28Z" && h.status["zigbee-coordinator"] == "online" && hm.event_input.events_used == 2 && hm.event_input.ignored.over_limit == 1 && n2.ts_bound.rc != 0 && n2.ts_bound.msg && n2.ts_bound.clean, to_json(h.event_input) + " " + to_json(hm.event_input)));
+        let if1 = p(j_i_future); let isk = p(j_i_skew_ok); let ib = p(j_i_bad_ts); let ib2 = p(j_i_bad_ts2); let io2 = p(j_i_offset);
+        let io2s = if type_of(io2.sql) == "map" { io2.sql } else { #{ ts: "" } };
+        c.push(tc_case("ingest-rfc3339-and-future-skew", "TC-001-22 review r5 P2", if1.valid == false && has(if1.reject_reasons, "more than 300 s in the future") && type_of(if1.ts) == "()" && isk.valid == true && isk.ts == "2026-12-09T04:19:00Z" && ib.valid == false && has(ib.reject_reasons, "not an RFC 3339 timestamp") && ib2.valid == false && has(ib2.reject_reasons, "not an RFC 3339 timestamp") && io2.valid == true && io2.ts == "2026-12-09T04:10:00.500Z" && io2s.ts == "'2026-12-09T04:10:00.500Z'::timestamptz" && io2.now == "2026-12-09T04:15:00Z", to_json([if1.reject_reasons, ib.reject_reasons, ib2.reject_reasons, io2.ts])));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

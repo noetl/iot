@@ -11,7 +11,11 @@
   playbooks/inventory or playbooks/ingest, no .py files besides this checker and spec-kit tooling.
 - All text files: no non-placeholder value (any length) under a secret-named key (same vocabulary as `is_secret_key`
   in playbooks/inventory/inventory_validate.yaml), no token shapes, real IPv4/IPv6 addresses, real MACs, rtsp:// with
-  credentials. A built-in self-test pins the scanner on bad/good samples built at run time.
+  credentials. YAML/JSON files are PARSED and every leaf under a secret-named
+  key is checked — block scalars (`|`, `>`), lists and nested mappings included (review r5 P2). A generic
+  `credential:` alias is allowed only where NoETL resolves it: `workflow[*].tool.auth.credential` in a Playbook, with a
+  plain alias id. Other text files are scanned line by line, with the same rule for block scalars / flow collections.
+  A built-in self-test pins the scanner on bad/good samples built at run time.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
 from __future__ import annotations
@@ -165,9 +169,10 @@ NOT_PASS = ("bypass", "compass")
 KV = re.compile(r"""(?:^|[\s{,\[(])["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=](?![:=/])[ \t]*("[^"]*"|'[^']*'|[^\s,}\]#]*)""")
 # values that are not secret material: empty, YAML null/bool, block scalar markers, nested flow collections
 NON_SECRET_VALUES = re.compile(r"^(|null|~|true|false|\||>|[\[{(].*)$", re.I)
-# `credential: ha_token` (playbook auth) names an alias the runtime resolves: a lower-case alias id is allowed there
-ALIAS_KEYS = {"credential"}
+# `credential: ha_token` names an alias the runtime resolves: allowed ONLY at workflow[*].tool.auth.credential of a
+# Playbook (structural scan) and only as a plain lower-case alias id; anywhere else it is a secret-named key
 ALIAS_VALUE = re.compile(r"^[a-z][a-z0-9_]*$")
+STRUCTURED_SUFFIXES = {".yaml", ".yml", ".json"}
 
 
 def snake(key: str) -> str:
@@ -202,8 +207,13 @@ DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
 IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z_:])")
 
 
-def scan_line(line: str) -> list[str]:
-    """Problems on one text line. Messages name the key, never the value."""
+def kv_message(key: str) -> str:
+    return f"credential-like `{key}` with a non-placeholder value (use <PLACEHOLDER> or gsm://<GCP_PROJECT>/...)"
+
+
+def scan_line(line: str, alias_ok: frozenset = frozenset()) -> list[str]:
+    """Problems on one text line. Messages name the key, never the value. `alias_ok`: alias ids the structural pass
+    saw at a validated NoETL auth location of the same file (only those may follow `credential:` on a line)."""
     out: list[str] = []
     for m in KV.finditer(line):
         key, val = m.group(1), m.group(2).strip()
@@ -211,10 +221,10 @@ def scan_line(line: str) -> list[str]:
             val = val[1:-1].strip()
         if not is_secret_key(key) or NON_SECRET_VALUES.match(val) or PLACEHOLDER.match(val):
             continue
-        if snake(key) in ALIAS_KEYS and ALIAS_VALUE.match(val):
+        if snake(key) == "credential" and val in alias_ok:
             continue
         # any non-placeholder value under a secret-named key, regardless of length (PIN 1234, short tokens)
-        out.append(f"credential-like `{key}` with a non-placeholder value (use <PLACEHOLDER> or gsm://<GCP_PROJECT>/...)")
+        out.append(kv_message(key))
     if TOKEN_SHAPES.search(line):
         out.append("string looks like a real credential/token")
     if RTSP_CRED.search(line):
@@ -242,6 +252,118 @@ def scan_line(line: str) -> list[str]:
     return out
 
 
+# --- structural secret scan (review r5 P2) -----------------------------------------------------------------
+def is_placeholder_scalar(v) -> bool:
+    """A leaf under a secret-named key: null / bool / empty / <PLACEHOLDER> / {{ template }} / gsm:// / ${VAR}.
+    Numbers are NOT placeholders (PIN 1234); a multi-line block scalar is checked as one stripped string."""
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return False
+    s = str(v).strip()
+    return s == "" or bool(PLACEHOLDER.match(s))
+
+
+def secret_leaves_ok(v) -> bool:
+    if isinstance(v, dict):
+        return all(secret_leaves_ok(x) for x in v.values())
+    if isinstance(v, list):
+        return all(secret_leaves_ok(x) for x in v)
+    return is_placeholder_scalar(v)
+
+
+def is_auth_alias_location(doc, path: tuple) -> bool:
+    """`credential` is resolved as an alias by NoETL only at workflow[i].tool.auth.credential of a Playbook."""
+    return (isinstance(doc, dict) and doc.get("kind") == "Playbook" and len(path) == 5 and path[0] == "workflow"
+            and isinstance(path[1], int) and path[2:] == ("tool", "auth", "credential"))
+
+
+def dotted(path: tuple) -> str:
+    return "".join(f"[{p}]" if isinstance(p, int) else (f".{p}" if i else str(p)) for i, p in enumerate(path))
+
+
+def structural_problems(doc) -> tuple[list[str], set[str]]:
+    """Every value under a secret-named key (any depth; block scalars and collections included) must consist of
+    placeholders only. Returns (problems naming the key path, alias ids seen at validated auth locations)."""
+    problems: list[str] = []
+    aliases: set[str] = set()
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kp = path + (k,)
+                if isinstance(k, str) and is_secret_key(k):
+                    if snake(k) == "credential" and is_auth_alias_location(doc, kp) and isinstance(v, str) \
+                            and ALIAS_VALUE.match(v):
+                        aliases.add(v)
+                        continue
+                    if not secret_leaves_ok(v):
+                        problems.append(kv_message(dotted(kp)) + " (structural)")
+                    continue
+                walk(v, kp)
+        elif isinstance(node, list):
+            for i, x in enumerate(node):
+                walk(x, path + (i,))
+
+    walk(doc, ())
+    return problems, aliases
+
+
+# line mode (non-YAML text): a secret-named key whose value is a block scalar, a block collection or a flow collection
+BLOCK_KEY = re.compile(r"""^(\s*)(-\s+)?["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*:(?:\s+(.*?))?\s*$""")
+BLOCK_START = re.compile(r"^([|>][+-]?[0-9]?\s*(#.*)?|[\[{].*|#.*)?$")
+
+
+def block_problems(lines: list[str], i: int) -> list[str]:
+    m = BLOCK_KEY.match(lines[i])
+    if not m or not is_secret_key(m.group(3)):
+        return []
+    rest = m.group(4) or ""
+    if not BLOCK_START.match(rest):
+        return []  # a plain scalar: scan_line's KV rule handles it
+    base = len(m.group(1))
+    block = []
+    for nxt in lines[i + 1:]:
+        if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= base:
+            break
+        block.append(nxt[base:] if len(nxt) > base else "")
+    head = (" " * len(m.group(2) or "")) + m.group(3) + ": " + rest
+    try:
+        doc = yaml.safe_load("\n".join([head] + block))
+    except yaml.YAMLError:
+        return [kv_message(m.group(3)) + " (unparseable block value)"]
+    val = doc.get(m.group(3)) if isinstance(doc, dict) else None
+    return [] if secret_leaves_ok(val) else [kv_message(m.group(3)) + " (block/collection value)"]
+
+
+def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
+    """(line, problem) for one file; line 0 = structural finding. YAML/JSON files are parsed (structural rule) and also
+    scanned line by line (comments, embedded scripts, token shapes, IPs, MACs); other text is scanned line by line,
+    including block / collection values under secret-named keys."""
+    out: list[tuple[int, str]] = []
+    lines = text.splitlines()
+    aliases: frozenset = frozenset()
+    if structured:
+        try:
+            docs = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            structured = False
+        else:
+            seen: set[str] = set()
+            for doc in docs:
+                probs, al = structural_problems(doc)
+                out += [(0, p) for p in probs]
+                seen |= al
+            aliases = frozenset(seen)
+    for i, line in enumerate(lines):
+        for problem in scan_line(line, aliases):
+            out.append((i + 1, problem))
+        if not structured:
+            for problem in block_problems(lines, i):
+                out.append((i + 1, problem))
+    return out
+
+
 def selftest_scanner() -> int:
     """The scanner must flag the `bad` samples and pass the `good` ones. Bad samples are assembled at run time from
     harmless parts, so no secret- or address-shaped literal is committed (this file is also excluded from the scan)."""
@@ -251,9 +373,10 @@ def selftest_scanner() -> int:
         f"wifi_key: {v}", f"apiToken: ab{1}", f"token: {'x' + 'y9'}", f'"client_secret": "{v}"', f"adminpass: {v}",
         f"network_key: {v}", f"rootPass={v}", f"  - {{ device_id: d1, wpa_passphrase: {v} }}", f"credential: {v}",
         f"api-key: {v}", "host: " + ":".join(["fe80", "", "1"]), "ip: " + ":".join(["2600", "1f18", "", "7"]),
+        "credential: " + "ha_" + "token",
     ]
     good = [
-        "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", "credential: ha_token", 'token: "{{ secret.x }}"',
+        "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
         'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
         "spin_rate: 3", 'ip: "2001:db8::10"', "time: 04:15:00", 'mac: "aa:bb:cc:00:01:01"', "pin:",
         'doorPin: "<DUMMY_VALUE_5>"', "std::fs", "'[\"cloud_reachable\"]'::jsonb", "passive: true", "x = ::1",
@@ -264,7 +387,31 @@ def selftest_scanner() -> int:
     for line in good:
         if scan_line(line):
             errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
-    return len(bad) + len(good)
+    # review r5 P2: structural (YAML/JSON, True) and line-mode (False) block / collection / alias-location samples
+    alias = "ha_" + "token"
+    pb = "kind: Playbook\nworkflow:\n  - step: s\n    tool: {kind: http, auth: {type: bearer, credential: %s}}\n"
+    bad_docs = [
+        (f"api_key: |\n  {v}\n", True), (f"password: >-\n  {v}\n", True), (f"api_key:\n  - {v}\n", True),
+        (f"token:\n  inner:\n    deeper: {v}\n", True), (f"settings: {{credential: {alias}}}\n", True),
+        (pb % v, True), (f"workload:\n  credential: {alias}\n", True), (f"apiKey: [{v}]\n", True),
+        ('{"auth": {"client_secret": ["%s"]}}' % v, True), (f"pin: {40 + 2}\n", True),
+        (f"secret_block: |\n  {v}\n", False), (f"api_key:\n  - {v}\n", False), (f"token: [<A>, {v}]\n", False),
+        (f"  - lock_code: >\n      {v}\n", False), (f"psk: {{inner: {v}}}\n", False),
+    ]
+    good_docs = [
+        (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
+        ("password: null\n", True), ("credentials: {mrcool_api: 'gsm://<GCP_PROJECT>/x'}\n", True),
+        ("secret_block: |\n  <PLACEHOLDER>\n", True), ("bypass_mode: false\npin:\n", True),
+        ("secret_block: |\n  <PLACEHOLDER>\nnext: 1\n", False),
+        ("api_key:\n  - <A>\n  - gsm://<GCP_PROJECT>/k\n", False), ("token: [<A>, '{{ x }}']\npin:\nother: 1\n", False),
+    ]
+    for i, (text, structured) in enumerate(bad_docs):
+        if not scan_text(text, structured):
+            errors.append(f"tests/check_repo.py self-test: scanner missed bad document #{i}")
+    for text, structured in good_docs:
+        if scan_text(text, structured):
+            errors.append(f"tests/check_repo.py self-test: false positive on document {text!r}")
+    return len(bad) + len(good) + len(bad_docs) + len(good_docs)
 
 
 def scan_secrets() -> int:
@@ -279,9 +426,8 @@ def scan_secrets() -> int:
         except UnicodeDecodeError:
             continue
         n += 1
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for problem in scan_line(line):
-                err(path, f"line {lineno}: {problem}")
+        for lineno, problem in scan_text(text, path.suffix in STRUCTURED_SUFFIXES):
+            err(path, f"line {lineno}: {problem}" if lineno else problem)
     return n
 
 

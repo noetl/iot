@@ -5,54 +5,70 @@
 #     --set inventory=tests/fixtures/inventory/valid_minimal.yaml --set events_dir=tests/fixtures/events \
 #     --set now=2026-12-09T04:15:00Z
 #
-# Steps: `cwd`/`paths` (path checks, absolute out_dir) -> `topo` (kind: playbook -> topology_check.yaml, gives BFS
-# paths) -> `load_events` (shell: yq folds the event JSON files into one array) -> `evaluate` (rhai) -> `sql_text` +
-# `write_sql` (kind: sink, no shell: <out_dir>/health_sweep.sql).
+# Steps: `paths` (lexical path/limit checks) -> `guard` (path_guard.yaml: canonical out_dir) -> `topo` (kind: playbook
+# -> topology_check.yaml, gives the parent paths) -> `load_events` (shell: yq folds a BOUNDED set of event JSON files
+# into one array) -> `evaluate` (rhai) -> `sql_text` + `write_sql` (kind: sink, no shell: <out_dir>/health_sweep.sql).
 # Statuses: online | degraded (battery < low_battery_pct -> replace_battery task) | offline (no heartbeat within the
 # window: 15 min safety-critical, 60 min others, owner decision 2026-12-10; per-type and per-device overrides) |
-# cloud-unreachable (only devices with a cloud_dependency: MRCOOL + lock vendor) | unreachable-via-parent (an
-# upstream coordinator/IO module is offline; the parent's alert lists the affected devices) | unmonitored
-# (`monitored: false`, or a never-seen new device inside its grace period — see below; no new status value, so the
-# iot.device_health CHECK constraint is unchanged). Transitions vs `previous`, alert raise (critical when safety-critical) / auto-resolve,
-# battery tasks open/auto-close.
+# cloud-unreachable (only devices with a cloud_dependency: MRCOOL + lock vendor, owner decision D5, enforced by
+# inventory_validate) | unreachable-via-parent (an upstream coordinator/IO module is offline; the parent's alert lists
+# the affected devices) | unmonitored (`monitored: false`, or a never-seen new device inside its grace period — see
+# below; no new status value, so the iot.device_health CHECK constraint is unchanged).
 # Workload inputs (strings; JSON for the structured ones):
-#   now                ISO-8601 UTC evaluation time (required in tests; there is no clock in pure rhai)
-#   events_dir         directory of event JSON files (tests/fixtures/events format); or event_files="a.json,b.json"
+#   now                RFC 3339 evaluation time (required; there is no clock in pure rhai; the sweep passes `date -u`)
+#   events_dir         directory of event JSON files (tests/fixtures/events format), "" = none; or
+#   event_files        "a.json,b.json"
+#   max_event_files    bound on the event input (default 1000, 1..100000): from events_dir only the NEWEST (mtime)
+#                      max_event_files *.json files are read, the rest are counted (event_input.files_found) and ignored;
+#                      more event_files than that stops the run. max_events (default 10000) bounds the events folded.
+#                      The edge sweep (apply) reads no event files at all: it uses `observations` from Postgres.
+#   observations       JSON map device_id -> {last_seen_at, battery_pct, cloud_reachable}: the latest observation per
+#                      device (device_health_sweep reads it from iot.device on the edge box); events fold on top of it
 #   previous           JSON map device_id -> previous status            (default {})
-#   open_alerts        JSON list of {device_id, kind} still open        (default [])
+#   open_alerts        JSON list of {device_id, kind[, severity]} open   (default [])
 #   open_tasks         JSON list of {device_id, kind} still open        (default [])
 #   unreachable_clouds comma list of cloud service ids known to be down (default empty)
 #   safety_critical_window_minutes / default_window_minutes / low_battery_pct: override the inventory health_policy;
-#                      validated like it (review r4 P2): plain positive decimal minutes, battery in (0, 100]; anything
-#                      else (negative, text, exponent) stops the run before evaluation/output, value not echoed
-#   out_dir            relative path under .noetl/ (no absolute path, no '.'/'..' segment)
-# last_seen_at only moves forward: a later watchdog report ("missing") with an older last_seen_at never rolls back a
-# newer heartbeat. An open device_offline alert is resolved on recovery and SUPERSEDED (resolved, resolution
-# "superseded: <status> ...") when the device becomes unreachable-via-parent / cloud-unreachable / unmonitored.
-# Alerts are keyed (device_id, kind, alert_key='') and alert_raised / alert_resolved events are written only for rows
-# the INSERT / UPDATE touched (RETURNING).
-#   new_device_grace_minutes  override of health_policy.new_device_grace_minutes (non-negative number, 0 disables;
-#                             anything else stops the run without echoing the value)
-#   registered_at      JSON map device_id -> ISO-8601 registration time, for devices without an install_date (later fed
-#                      from the `device_added` event in iot.event)                      (default {})
-# New-device grace period (T043, owner decision 2026-12-11: tunable): a monitored device that has NEVER been seen (no
-# heartbeat recorded) is classified `unmonitored` (reason "new device: no heartbeat yet ...", in_grace: true; no
-# offline alert) while now < registered + new_device_grace_minutes. Default 1440 min (24 h) — a PROPOSED default, the
-# owner did not pick a number. Registration time: the device's install_date at 00:00 UTC, else `registered_at[id]`;
-# unknown, unparseable or in the future => no grace (offline as before). Never applied once the device has been seen:
-# a heartbeat in the events, or a previous status online/degraded/offline, or an open device_offline alert.
+#                      validated like it: plain positive decimal minutes, battery in (0, 100]; anything else stops the
+#                      run before evaluation/output, value not echoed
+#   window_minutes_by_type  JSON map device_type -> positive minutes, merged over the policy's map (review r5 P3)
+#   new_device_grace_minutes  override of health_policy.new_device_grace_minutes (non-negative, 0 disables)
+#   registered_at      JSON map device_id -> RFC 3339 registration time, for devices without an install_date
+#   out_dir            relative path under .noetl/, resolving (symlinks followed) beneath the real .noetl/
+# Timestamps (review r5 P2): `now`, event `ts`, observation / watchdog `last_seen_at` and `registered_at` must be strict
+# RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar dates). Events are ordered by their parsed epoch (not
+# the string), so offsets cannot reorder state. An event, observation or watchdog `last_seen_at` more than 300 s
+# (MAX_FUTURE_SKEW) after `now` is IGNORED (counted in event_input.ignored), so a far-future heartbeat can never pin a
+# device online; an unparseable one is ignored too. `last_seen_at` only moves forward and is reported in UTC (`...Z`).
+# Alerts (review r5 P2): every currently offline device gets an UPSERT of its device_offline alert (alert_key ''): a new
+# row raises `alert_raised`; an open row gets the current message/details and its severity only ever goes UP
+# (warning -> critical when safety-critical children become affected), which writes `alert_escalated` and re-opens an
+# acknowledged alert. Every device that is NOT offline has its open device_offline alert resolved (recovery) or
+# superseded (unreachable-via-parent / cloud-unreachable / unmonitored). health_transition events are written only
+# where the stored iot.device_health status differs, task_opened / task_closed only for rows the INSERT / UPDATE
+# touched. The SQL is therefore correct against the database state even when `previous` / `open_alerts` are stale;
+# those inputs drive the reported lists (transitions, alerts_raise, alerts_escalate, alerts_resolve, tasks_*) and the
+# new-device grace rule.
+# New-device grace period (T043, owner decision 2026-12-11: tunable): a monitored device that has NEVER been seen is
+# `unmonitored` (in_grace: true; no offline alert) while now < registered + new_device_grace_minutes (default 1440 min,
+# a PROPOSED default). Registration time: install_date at 00:00 UTC, else `registered_at[id]`; unknown, unparseable or
+# in the future => no grace. Never applied once the device has been seen (heartbeat / observation, previous status
+# online/degraded/offline, or an open device_offline alert).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: health_evaluate
   path: iot/inventory/health_evaluate
-  description: Classify device health from heartbeat events, derive transitions, alerts and battery tasks.
+  description: Classify device health from observations and heartbeat events, derive transitions, alerts and battery tasks.
 workload:
   inventory: config/devices.example.yaml
   mode: git
   events_dir: tests/fixtures/events
   event_files: ""
+  max_event_files: "1000"
+  max_events: "10000"
   now: "2026-12-09T04:15:00Z"
+  observations: "{}"
   previous: "{}"
   open_alerts: "[]"
   open_tasks: "[]"
@@ -60,6 +76,7 @@ workload:
   safety_critical_window_minutes: ""
   default_window_minutes: ""
   low_battery_pct: ""
+  window_minutes_by_type: ""       # JSON map device_type -> minutes; empty: inventory health_policy
   new_device_grace_minutes: ""     # empty: inventory health_policy, else 1440 (proposed default, owner decision 2026-12-11)
   registered_at: "{}"
   correlation_id: ""
@@ -68,16 +85,11 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
-    next: { arcs: [ { step: cwd } ] }
-
-  - step: cwd
-    tool: { kind: shell, command: pwd }
     next: { arcs: [ { step: paths } ] }
 
   - step: paths
-    # Paths that reach the `load_events` shell (events_dir, event_files) are limited to [A-Za-z0-9_./-]. The sink target
-    # out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment; review r4 P2) and is made
-    # absolute (kind: sink resolves relative paths against the playbook directory).
+    # Paths that reach the `load_events` shell (events_dir, event_files) are limited to [A-Za-z0-9_./-]; the bounds are
+    # plain positive integers. out_dir is checked lexically AND canonically by `guard` (path_guard.yaml).
     tool:
       kind: rhai
       code: |
@@ -86,26 +98,45 @@ workflow:
           for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
           true
         }
-        fn safe_out_dir(d) {
-          if !safe_path(d) || !d.starts_with(".noetl/") { return false; }
-          let segs = d.split("/");
-          for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
-          segs.len() >= 2 && segs[1] != ""
+        fn bound(v, name) {
+          let s = if type_of(v) == "string" { v } else { "" + v };
+          let ok = s.len() > 0 && s.len() <= 6;
+          for c in s.chars() { if c < '0' || c > '9' { ok = false; } }
+          if !ok || parse_int(s) < 1 || parse_int(s) > 100000 { throw "health_evaluate: " + name + " must be an integer 1..100000"; }
+          parse_int(s)
         }
-        let d = workload.out_dir;
-        if !safe_out_dir(d) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
+        let max_files = bound(workload.max_event_files, "max_event_files");
+        let max_events = bound(workload.max_events, "max_events");
         let files = [];
         if type_of(workload.event_files) == "string" && workload.event_files != "" {
           for f in workload.event_files.split(",") {
             if !safe_path(f) { throw "event_files entries must match [A-Za-z0-9_./-]{1,512}"; }
             files.push(f);
           }
+          if files.len() > max_files { throw "health_evaluate: more event_files than max_event_files"; }
         }
-        let dir = workload.events_dir;
-        if files.len() == 0 && !safe_path(dir) { throw "events_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        let dir = if type_of(workload.events_dir) == "string" { workload.events_dir } else { "" };
+        if files.len() == 0 && dir != "" && !safe_path(dir) { throw "events_dir must match [A-Za-z0-9_./-]{1,512}"; }
         let list = ""; for (f, i) in files { if i > 0 { list += " "; } list += f; }
-        #{ out_dir: cwd.result + "/" + d, event_files: list,
-           events_dir: if files.len() == 0 { dir } else { "" } }
+        #{ event_files: list, events_dir: if files.len() == 0 { dir } else { "" }, max_event_files: max_files, max_events: max_events }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    tool:
+      kind: playbook
+      path: path_guard.yaml
+      args: { out_dir: "{{ workload.out_dir }}", out_files: "health_sweep.sql", write: "{{ workload.write_files }}" }
+      return_result: true
+      result_step: result
+    next: { arcs: [ { step: outp } ] }
+
+  - step: outp
+    tool:
+      kind: rhai
+      args: { g: "{{ guard.data }}" }
+      code: |
+        let r = parse_json(g);
+        #{ out_dir: r.out_dir }
     next: { arcs: [ { step: topo } ] }
 
   - step: topo
@@ -118,18 +149,31 @@ workflow:
     next: { arcs: [ { step: load_events } ] }
 
   - step: load_events
+    # Bounded input (review r5 P2): from a directory only the newest max_event_files *.json files (by mtime, `ls -t`)
+    # are read; the total is counted. Output: {"found": n, "used": m, "events": [..]} (or "events": "__invalid__").
     tool:
       kind: shell
       command: |
-        # paths were checked in `paths` (only [A-Za-z0-9_./-], space-separated list)
-        files=()
+        # paths and bounds were checked in `paths` (only [A-Za-z0-9_./-], space-separated list, integers)
+        max={{ paths.max_event_files }}
+        files=(); found=0
         if [ -n "{{ paths.event_files }}" ]; then
-          read -r -a files <<< "{{ paths.event_files }}"
-        else
-          for f in "{{ paths.events_dir }}"/*.json; do [ -r "$f" ] && files+=("$f"); done
+          read -r -a files <<< "{{ paths.event_files }}"; found=${#files[@]}
+        elif [ -n "{{ paths.events_dir }}" ] && [ -d "{{ paths.events_dir }}" ]; then
+          d="{{ paths.events_dir }}"
+          while IFS= read -r f; do
+            case "$f" in *.json) ;; *) continue ;; esac
+            if [ -f "$d/$f" ] && [ -r "$d/$f" ]; then
+              found=$((found + 1))
+              if [ ${#files[@]} -lt "$max" ]; then files+=("$d/$f"); fi
+            fi
+          done < <(ls -1t -- "$d")
         fi
-        if [ ${#files[@]} -eq 0 ]; then echo '[]'; exit 0; fi
-        yq ea -p=json -o=json -I=0 '[.]' "${files[@]}"
+        printf '{"found":%d,"used":%d,"events":' "$found" "${#files[@]}"
+        if [ ${#files[@]} -eq 0 ]; then printf '[]'
+        elif ev=$(yq ea -p=json -o=json -I=0 '[.]' "${files[@]}" 2>/dev/null); then printf '%s' "$ev"
+        else printf '"__invalid__"'; fi
+        printf '}\n'
     next: { arcs: [ { step: evaluate } ] }
 
   - step: evaluate
@@ -139,33 +183,40 @@ workflow:
         topo_json: "{{ topo.data }}"
       code: |
         fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
-        fn sort_str(a) {
-          let b = a; let n = b.len();
-          for i in 1..n { let j = i; while j > 0 && b[j - 1] > b[j] { let t = b[j - 1]; b[j - 1] = b[j]; b[j] = t; j -= 1; } }
-          b
-        }
+        fn sort_str(a) { let b = a; b.sort(); b }
         fn digits(s) { if s.len() == 0 { return false; } for c in s.chars() { if c < '0' || c > '9' { return false; } } true }
-        // ISO-8601 (YYYY-MM-DDTHH:MM[:SS][.fff](Z|+HH:MM|-HH:MM)) -> epoch seconds, () if unparseable
-        fn epoch(ts) {
-          if type_of(ts) != "string" || ts.len() < 16 { return (); }
-          let d = ts.sub_string(0, 10); let t = ts.sub_string(11);
-          let dp = d.split("-");
-          if dp.len() != 3 || !digits(dp[0]) || !digits(dp[1]) || !digits(dp[2]) { return (); }
-          let off = 0;
-          if t.ends_with("Z") { t = t.sub_string(0, t.len() - 1); }
-          else if t.len() >= 6 && (t.sub_string(t.len() - 6, 1) == "+" || t.sub_string(t.len() - 6, 1) == "-") {
-            let o = t.sub_string(t.len() - 5);
-            let sign = if t.sub_string(t.len() - 6, 1) == "-" { -1 } else { 1 };
-            let op = o.split(":");
-            if op.len() != 2 || !digits(op[0]) || !digits(op[1]) { return (); }
-            off = sign * (parse_int(op[0]) * 3600 + parse_int(op[1]) * 60);
-            t = t.sub_string(0, t.len() - 6);
+        fn leap(y) { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+        fn mdays(y, m) { if m == 2 { if leap(y) { 29 } else { 28 } } else if [4, 6, 9, 11].contains(m) { 30 } else { 31 } }
+        // strict RFC 3339 date-time -> epoch MILLISECONDS, () if not RFC 3339 (review r5 P2):
+        // YYYY-MM-DD(T|t)HH:MM:SS[.1-9 digits](Z|z|+HH:MM|-HH:MM), month 1-12, real day of month (leap years), hour
+        // 00-23, minute 00-59, second 00-60, offset hour 00-23 / minute 00-59
+        fn ts_ms(ts) {
+          if type_of(ts) != "string" || ts.len() < 20 || ts.len() > 40 { return (); }
+          let sep = ts.sub_string(10, 1);
+          if sep != "T" && sep != "t" { return (); }
+          if ts.sub_string(4, 1) != "-" || ts.sub_string(7, 1) != "-" || ts.sub_string(13, 1) != ":" || ts.sub_string(16, 1) != ":" { return (); }
+          let ys = ts.sub_string(0, 4); let mos = ts.sub_string(5, 2); let ds = ts.sub_string(8, 2);
+          let hs = ts.sub_string(11, 2); let mis = ts.sub_string(14, 2); let ss = ts.sub_string(17, 2);
+          for p in [ys, mos, ds, hs, mis, ss] { if !digits(p) { return (); } }
+          let rest = ts.sub_string(19);
+          let ms = 0;
+          if rest.starts_with(".") {
+            let i = 1; let frac = "";
+            while i < rest.len() && digits(rest.sub_string(i, 1)) { frac += rest.sub_string(i, 1); i += 1; }
+            if frac.len() == 0 || frac.len() > 9 { return (); }
+            ms = parse_int((frac + "00").sub_string(0, 3));
+            rest = rest.sub_string(i);
           }
-          let dot = t.index_of("."); if dot >= 0 { t = t.sub_string(0, dot); }
-          let tp = t.split(":");
-          if tp.len() < 2 { return (); }
-          for x in tp { if !digits(x) { return (); } }
-          let y = parse_int(dp[0]); let m = parse_int(dp[1]); let dd = parse_int(dp[2]);
+          let off = 0;
+          if rest == "Z" || rest == "z" { off = 0; }
+          else if rest.len() == 6 && (rest.starts_with("+") || rest.starts_with("-")) && rest.sub_string(3, 1) == ":" {
+            let oh = rest.sub_string(1, 2); let om = rest.sub_string(4, 2);
+            if !digits(oh) || !digits(om) || parse_int(oh) > 23 || parse_int(om) > 59 { return (); }
+            off = (if rest.starts_with("-") { -1 } else { 1 }) * (parse_int(oh) * 3600 + parse_int(om) * 60);
+          } else { return (); }
+          let y = parse_int(ys); let m = parse_int(mos); let dd = parse_int(ds);
+          let h = parse_int(hs); let mi = parse_int(mis); let s = parse_int(ss);
+          if m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
           // days from civil (Howard Hinnant)
           let yy = if m <= 2 { y - 1 } else { y };
           let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
@@ -174,9 +225,9 @@ workflow:
           let doy = (153 * mp + 2) / 5 + dd - 1;
           let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
           let days = era * 146097 + doe - 719468;
-          let secs = parse_int(tp[0]) * 3600 + parse_int(tp[1]) * 60 + (if tp.len() > 2 { parse_int(tp[2]) } else { 0 });
-          days * 86400 + secs - off
+          (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms
         }
+        fn epoch(ts) { let v = ts_ms(ts); if type_of(v) == "()" { () } else if v >= 0 { v / 1000 } else { (v - 999) / 1000 } }
         fn p2(n) { if n < 10 { "0" + n } else { "" + n } }
         // epoch seconds -> YYYY-MM-DDTHH:MM:SSZ (civil from days, Howard Hinnant)
         fn iso(ep) {
@@ -202,19 +253,23 @@ workflow:
           for c in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') { return false; } }
           true
         }
-        fn pairs(list) { let s = []; if type_of(list) == "array" { for it in list { s.push(it.device_id + "|" + it.kind); } } s }
+        fn jparse(v, dflt) {
+          if type_of(v) != "string" { return if type_of(v) == "()" { dflt } else { v }; }
+          if v == "" { return dflt; }
+          parse_json(v)
+        }
 
         let topo = parse_json(topo_json);
         if type_of(topo) != "map" || !topo.valid {
           return #{ ok: false, valid: false, errors: if type_of(topo) == "map" { topo.errors } else { ["topology missing"] } };
         }
+        let MAX_FUTURE_SKEW_MS = 300 * 1000;
+        let now_ms = ts_ms(workload.now);
+        if type_of(now_ms) == "()" { throw "health_evaluate: workload.now must be an RFC 3339 timestamp (e.g. 2026-12-09T04:15:00Z)"; }
         let now = epoch(workload.now);
-        if type_of(now) == "()" { throw "health_evaluate: workload.now must be an ISO-8601 timestamp"; }
+        let now_iso = iso(now);
         let cid = if safe_corr(workload.correlation_id) { workload.correlation_id } else { "sweep-" + sha256_hex(workload.now + workload.inventory).sub_string(0, 16) };
         // policy: defaults (owner decision 2026-12-10) < inventory health_policy < workload overrides
-        // a shell step whose stdout is a JSON array exposes it as `.result` only (objects also as `.data`)
-        let ev_raw = if type_of(load_events.result) == "string" { load_events.result } else { load_events.data };
-        let inv_events = if type_of(ev_raw) == "string" { parse_json(ev_raw) } else { [] };
         // new_device_grace_minutes: 1440 (24 h) is a PROPOSED default (owner decision 2026-12-11: tunable, no number given)
         let pol = #{ default_window_minutes: 60, safety_critical_window_minutes: 15, low_battery_pct: 20,
                      window_minutes_by_type: #{ water_leak: 15, propane_detector: 15 }, new_device_grace_minutes: 1440 };
@@ -235,9 +290,8 @@ workflow:
           parse_float(s)
         }
         fn finite_pos(v) { (type_of(v) == "i64" && v > 0) || (type_of(v) == "f64" && v > 0.0 && v - v == 0.0) }
-        // workload overrides of the windows / battery threshold (review r4 P2): validated like the inventory
-        // health_policy — positive finite minutes, battery threshold in (0, 100]; anything else stops the run before
-        // evaluation or output, and the value is never echoed
+        // workload overrides of the windows / battery threshold: validated like the inventory health_policy; anything
+        // else stops the run before evaluation or output, and the value is never echoed
         for k in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] {
           let w = workload[k];
           let x = ();
@@ -251,6 +305,14 @@ workflow:
           }
           pol[k] = x;
         }
+        // window_minutes_by_type workload override (review r5 P3): JSON map device_type -> positive minutes, merged
+        let wbt = workload.window_minutes_by_type;
+        if type_of(wbt) == "string" && wbt != "" {
+          let m = ();
+          try { m = parse_json(wbt); } catch { m = (); }
+          if type_of(m) != "map" { throw "health_evaluate: window_minutes_by_type must be a JSON object device_type -> positive minutes"; }
+          for t in m.keys() { pol.window_minutes_by_type[t] = m[t]; }
+        } else if type_of(wbt) == "map" { for t in wbt.keys() { pol.window_minutes_by_type[t] = wbt[t]; } }
         for t in pol.window_minutes_by_type.keys() {
           if !finite_pos(pol.window_minutes_by_type[t]) { throw "health_evaluate: window_minutes_by_type values must be positive numbers of minutes"; }
         }
@@ -267,49 +329,86 @@ workflow:
           throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)";
         }
         let grace_s = pol.new_device_grace_minutes * 60;
-        let reg_in = workload.registered_at;
-        if type_of(reg_in) == "string" { reg_in = if reg_in == "" { #{} } else { parse_json(reg_in) }; }
-        if type_of(reg_in) == "()" { reg_in = #{}; }
-        if type_of(reg_in) != "map" { throw "health_evaluate: registered_at must be a JSON object device_id -> ISO-8601 timestamp"; }
-        let prev = parse_json(workload.previous); if type_of(prev) != "map" { prev = #{}; }
-        let alerts_open = pairs(parse_json(workload.open_alerts));
-        let tasks_open = pairs(parse_json(workload.open_tasks));
+        let reg_in = jparse(workload.registered_at, #{});
+        if type_of(reg_in) != "map" { throw "health_evaluate: registered_at must be a JSON object device_id -> RFC 3339 timestamp"; }
+        let prev = jparse(workload.previous, #{}); if type_of(prev) != "map" { prev = #{}; }
+        // open alerts: "id|kind" -> severity ("" when the input does not carry it)
+        let open_sev = #{};
+        let oa = jparse(workload.open_alerts, []);
+        if type_of(oa) == "array" { for it in oa { if type_of(it) == "map" { open_sev[it.device_id + "|" + it.kind] = if type_of(it.severity) == "string" { it.severity } else { "" }; } } }
+        let tasks_open = [];
+        let ot = jparse(workload.open_tasks, []);
+        if type_of(ot) == "array" { for it in ot { if type_of(it) == "map" { tasks_open.push(it.device_id + "|" + it.kind); } } }
         let clouds_down = if workload.unreachable_clouds == "" { [] } else { workload.unreachable_clouds.split(",") };
-        // fold events -> observations (a heartbeat with status "missing" is a watchdog report: not a sign of life)
-        let evs = if type_of(inv_events) == "array" { inv_events } else { [] };
-        let tss = []; for e in evs { tss.push(if type_of(e.ts) == "string" { e.ts } else { "" }); }
-        let idx = []; for i in 0..evs.len() { idx.push(i); }
-        for i in 1..idx.len() { let j = i; while j > 0 && tss[idx[j - 1]] > tss[idx[j]] { let t = idx[j - 1]; idx[j - 1] = idx[j]; idx[j] = t; j -= 1; } }
+        let ignored = #{ bad_ts: 0, future: 0, no_device: 0, over_limit: 0, future_observation: 0, bad_observation: 0 };
+
+        // ---- observations (latest per device, from Postgres on the edge box) ----
         let obs = #{};
-        for i in idx {
-          let ev = evs[i];
+        let obs_in = jparse(workload.observations, #{});
+        if type_of(obs_in) != "map" { throw "health_evaluate: observations must be a JSON object device_id -> {last_seen_at, battery_pct, cloud_reachable}"; }
+        for id in obs_in.keys() {
+          let o = obs_in[id];
+          if type_of(o) != "map" { ignored.bad_observation += 1; continue; }
+          let cur = #{};
+          if type_of(o.last_seen_at) != "()" {
+            let le = ts_ms(o.last_seen_at);
+            if type_of(le) == "()" { ignored.bad_observation += 1; }
+            else if le > now_ms + MAX_FUTURE_SKEW_MS { ignored.future_observation += 1; }
+            else { cur.ls_ms = le; }
+          }
+          let b = if type_of(num(o.battery_pct)) != "()" { o.battery_pct } else { num(o.battery) };
+          if type_of(b) != "()" { cur.battery_pct = b; }
+          if type_of(o.cloud_reachable) == "bool" { cur.cloud_reachable = o.cloud_reachable; }
+          obs[id] = cur;
+        }
+
+        // ---- events: bounded, strict timestamps, ordered by parsed epoch (O(n log n) sort, then a linear fold) ----
+        let ev_raw = if type_of(load_events.result) == "string" { parse_json(load_events.result) } else { load_events.data };
+        if type_of(ev_raw) != "map" { throw "health_evaluate: event input missing"; }
+        if type_of(ev_raw.events) == "string" { throw "health_evaluate: an event file is not valid JSON"; }
+        let flat = [];
+        if type_of(ev_raw.events) == "array" {
+          for e in ev_raw.events { if type_of(e) == "array" { for x in e { flat.push(x); } } else { flat.push(e); } }
+        }
+        // step-result scalars reach later steps as strings: parse the bound (validated as 1..100000 in `paths`)
+        let max_events = parse_int("" + paths.max_events);
+        let max_event_files = parse_int("" + paths.max_event_files);
+        let evs = [];
+        for e in flat {
+          if evs.len() >= max_events { ignored.over_limit += 1; continue; }
+          if type_of(e) != "map" || type_of(e.device_id) != "string" || e.device_id == "" { ignored.no_device += 1; continue; }
+          let t = ts_ms(e.ts);
+          if type_of(t) == "()" { ignored.bad_ts += 1; continue; }
+          if t > now_ms + MAX_FUTURE_SKEW_MS { ignored.future += 1; continue; }
+          evs.push(#{ i: evs.len(), t: t, e: e });
+        }
+        evs.sort(|a, b| if a.t != b.t { a.t - b.t } else { a.i - b.i });
+        for x in evs {
+          let ev = x.e;
           let dev = ev.device_id;
-          if type_of(dev) != "string" || dev == "" { continue; }
           let p = if type_of(ev.payload) == "map" { ev.payload } else { #{} };
           let cur = if dev in obs { obs[dev] } else { #{} };
           let st = if type_of(p.status) == "string" { p.status.to_lower() } else { "" };
           let missing = ev.kind == "heartbeat" && st == "missing";
-          // last_seen_at only moves forward (review r4 P2): a sign of life contributes its own ts, a watchdog report
-          // its last_seen_at; the newest valid time wins, so a later watchdog report carrying an older last_seen_at
-          // never rolls back a newer real heartbeat
-          let cand = if missing { p.last_seen_at } else { ev.ts };
-          let pe = epoch(cur.last_seen_at); let ne = epoch(cand);
-          if type_of(ne) != "()" && (type_of(pe) == "()" || ne >= pe) { cur.last_seen_at = cand; }
+          // last_seen_at only moves forward: a sign of life contributes its own ts, a watchdog report ("missing") its
+          // last_seen_at; the newest valid, non-future time wins
+          let cand = if missing { ts_ms(p.last_seen_at) } else { x.t };
+          if missing && type_of(cand) != "()" && cand > now_ms + MAX_FUTURE_SKEW_MS { ignored.future += 1; cand = (); }
+          if type_of(cand) != "()" && (!("ls_ms" in cur) || cand >= cur.ls_ms) { cur.ls_ms = cand; }
           let b = if type_of(num(p.battery_pct)) != "()" { p.battery_pct } else { num(p.battery) };
           if type_of(b) != "()" { cur.battery_pct = b; }
           if "cloud_reachable" in p { cur.cloud_reachable = p.cloud_reachable; }
           else if !missing && "cloud_reachable" in cur { cur.remove("cloud_reachable"); }
           obs[dev] = cur;
         }
-        // classify, BFS order (ancestors first)
+
+        // ---- classify in topology order (ancestors first) ----
         let states = #{}; let order = [];
-        let devmap = #{};
-        for n in topo.nodes { if n.kind == "device" { devmap[n.id] = n; } }
         for n in topo.nodes {
           if n.kind != "device" { continue; }
           let id = n.id;
           let o = if id in obs { obs[id] } else { #{} };
-          let last = epoch(o.last_seen_at);
+          let last = if "ls_ms" in o { if o.ls_ms >= 0 { o.ls_ms / 1000 } else { (o.ls_ms - 999) / 1000 } } else { () };
           let battery = num(o.battery_pct);
           let dt = n.device_type;
           let window = if dt in pol.window_minutes_by_type { pol.window_minutes_by_type[dt] } else if n.safety_critical { pol.safety_critical_window_minutes } else { pol.default_window_minutes };
@@ -318,7 +417,6 @@ workflow:
           let dep = n.cloud_dependency;
           let via = ();
           let status = ""; let reasons = [];
-          // registration time (new-device grace period): install_date 00:00 UTC, else registered_at[id]
           let reg = (); let reg_from = (); let in_grace = false; let grace_until = ();
           let inst = n.install_date;
           if type_of(inst) == "string" && inst.len() == 10 { let e = epoch(inst + "T00:00:00Z"); if type_of(e) != "()" { reg = e; reg_from = "install_date"; } }
@@ -337,11 +435,12 @@ workflow:
               status = "offline"; reasons = ["never seen (no heartbeat recorded)"];
               if pol.new_device_grace_minutes > 0 && type_of(reg) != "()" {
                 let old = if id in prev { prev[id] } else { "unknown" };
-                let seen_before = ["online", "degraded", "offline"].contains(old) || alerts_open.contains(id + "|device_offline");
+                let alert_open = (id + "|device_offline") in open_sev;
+                let seen_before = ["online", "degraded", "offline"].contains(old) || alert_open;
                 let g_end = reg + grace_s;
                 if reg > now { reasons.push("registration time is in the future: new-device grace not applied"); }
                 else if now >= g_end { reasons.push("new-device grace period ended " + iso(g_end)); }
-                else if seen_before { reasons.push("new-device grace not applied (previous status " + old + (if alerts_open.contains(id + "|device_offline") { ", offline alert open" } else { "" }) + ")"); }
+                else if seen_before { reasons.push("new-device grace not applied (previous status " + old + (if alert_open { ", offline alert open" } else { "" }) + ")"); }
                 else {
                   status = "unmonitored"; in_grace = true; grace_until = iso(g_end);
                   reasons = ["new device: no heartbeat yet (grace period until " + grace_until + ", registered " + iso(reg) + " from " + reg_from + ")"];
@@ -354,63 +453,80 @@ workflow:
           }
           states[id] = #{ status: status, reasons: reasons, via: via, device_type: dt, room_id: n.room_id,
                           safety_critical: n.safety_critical, window_minutes: window,
-                          last_seen_at: if type_of(last) == "()" { () } else { o.last_seen_at },
+                          last_seen_at: if type_of(last) == "()" { () } else { iso(last) },
                           battery_pct: battery, correlation_id: cid + ":" + id,
                           in_grace: in_grace, grace_until: grace_until, registered_from: reg_from,
                           registered_at: if type_of(reg) == "()" { () } else { iso(reg) } };
           order.push(id);
         }
+        fn status_sev(nst, sc) {
+          if nst == "offline" { return if sc { "critical" } else { "warning" }; }
+          if ["unreachable-via-parent", "cloud-unreachable", "degraded"].contains(nst) { return "warning"; }
+          "info"
+        }
         let affected = #{};
         for id in order { let v = states[id].via; if type_of(v) == "string" { if !(v in affected) { affected[v] = []; } affected[v].push(id); } }
-        let transitions = []; let raise = []; let resolve = []; let t_open = []; let t_resolve = [];
+        let transitions = []; let upsert = []; let raise = []; let escalate = []; let resolve = []; let resolve_all = [];
+        let t_open = []; let t_open_all = []; let t_resolve = []; let t_close_all = [];
         for id in order {
           let st = states[id];
           let old = if id in prev { prev[id] } else { "unknown" };
           let nst = st.status;
           let corr = st.correlation_id;
           if old != nst {
-            let sev = "info";
-            if nst == "offline" { sev = if st.safety_critical { "critical" } else { "warning" }; }
-            else if ["unreachable-via-parent", "cloud-unreachable", "degraded"].contains(nst) { sev = "warning"; }
-            transitions.push(#{ device_id: id, from: old, to: nst, severity: sev, reasons: st.reasons, correlation_id: corr });
+            transitions.push(#{ device_id: id, from: old, to: nst, severity: status_sev(nst, st.safety_critical), reasons: st.reasons, correlation_id: corr });
           }
           let key = id + "|device_offline";
-          if nst == "offline" && !alerts_open.contains(key) {
+          if nst == "offline" {
             let kids = if id in affected { sort_str(affected[id]) } else { [] };
             let kids_sc = []; for k in kids { if states[k].safety_critical { kids_sc.push(k); } }
             let sev = if st.safety_critical || kids_sc.len() > 0 { "critical" } else { "warning" };
             let msg = id + " (" + st.device_type + ", room " + st.room_id + ") is offline: " + join(st.reasons, "; ");
             if kids.len() > 0 { msg += "; " + kids.len() + " device(s) unreachable behind it"; }
-            raise.push(#{ device_id: id, kind: "device_offline", severity: sev, message: msg, correlation_id: corr,
-                          details: #{ room_id: st.room_id, reasons: st.reasons, window_minutes: st.window_minutes,
-                                      affected: kids, affected_safety_critical: kids_sc } });
-          } else if nst != "offline" && alerts_open.contains(key) {
-            // an open device_offline alert never outlives the offline status (review r4 P2, TC-001-09/16): recovery
-            // resolves it; a move to unreachable-via-parent / cloud-unreachable / unmonitored supersedes it (the parent's
-            // alert or the cloud status now explains the outage), with the transition in the resolution text
+            let a = #{ device_id: id, kind: "device_offline", severity: sev, message: msg, correlation_id: corr,
+                       details: #{ room_id: st.room_id, reasons: st.reasons, window_minutes: st.window_minutes,
+                                   affected: kids, affected_safety_critical: kids_sc } };
+            upsert.push(a);
+            if !(key in open_sev) { raise.push(a); }
+            else if open_sev[key] != "critical" && sev == "critical" {
+              escalate.push(#{ device_id: id, kind: "device_offline", from_severity: if open_sev[key] == "" { "unknown" } else { open_sev[key] },
+                               to_severity: sev, correlation_id: corr, affected_safety_critical: kids_sc });
+            }
+          } else {
+            // an open device_offline alert never outlives the offline status: recovery resolves it; a move to
+            // unreachable-via-parent / cloud-unreachable / unmonitored supersedes it (the parent's alert or the cloud
+            // status now explains the outage). The SQL covers EVERY non-offline device (DB truth); `alerts_resolve`
+            // lists the ones known from `open_alerts`.
             let res = if nst == "online" || nst == "degraded" { "auto: heartbeat received" }
               else if nst == "unreachable-via-parent" { "superseded: unreachable-via-parent (upstream " + st.via + " is offline; its alert lists this device)" }
               else if nst == "cloud-unreachable" { "superseded: cloud-unreachable (" + join(st.reasons, "; ") + ")" }
               else { "superseded: " + nst + " (" + join(st.reasons, "; ") + ")" };
-            resolve.push(#{ device_id: id, kind: "device_offline", correlation_id: corr, resolution: res, from: old, to: nst });
+            let r = #{ device_id: id, kind: "device_offline", correlation_id: corr, resolution: res, from: old, to: nst };
+            resolve_all.push(r);
+            if key in open_sev { resolve.push(r); }
           }
           let tkey = id + "|replace_battery";
           let b = st.battery_pct;
-          if nst == "degraded" && !tasks_open.contains(tkey) {
-            t_open.push(#{ device_id: id, kind: "replace_battery", correlation_id: corr,
-                           details: #{ room_id: st.room_id, battery_pct: b, threshold_pct: pol.low_battery_pct } });
-          } else if tasks_open.contains(tkey) && type_of(b) != "()" && b >= pol.low_battery_pct && (nst == "online" || nst == "degraded") {
-            t_resolve.push(#{ device_id: id, kind: "replace_battery", correlation_id: corr, resolution: "auto: battery level restored" });
+          if nst == "degraded" {
+            let t = #{ device_id: id, kind: "replace_battery", correlation_id: corr,
+                       details: #{ room_id: st.room_id, battery_pct: b, threshold_pct: pol.low_battery_pct } };
+            t_open_all.push(t);
+            if !tasks_open.contains(tkey) { t_open.push(t); }
+          } else if type_of(b) != "()" && b >= pol.low_battery_pct && nst == "online" {
+            let t = #{ device_id: id, kind: "replace_battery", correlation_id: corr, resolution: "auto: battery level restored" };
+            t_close_all.push(t);
+            if tasks_open.contains(tkey) { t_resolve.push(t); }
           }
         }
         let counts = #{ "online": 0, "degraded": 0, "offline": 0, "cloud-unreachable": 0, "unreachable-via-parent": 0, "unmonitored": 0 };
         for id in order { counts[states[id].status] += 1; }
         let critical = [];
         for id in order { let s = states[id]; if s.safety_critical && (s.status == "offline" || s.status == "unreachable-via-parent") { critical.push(id); } }
-        let any_crit = false; for a in raise { if a.severity == "critical" { any_crit = true; } }
+        let any_crit = escalate.len() > 0; for a in raise { if a.severity == "critical" { any_crit = true; } }
         let severity = if critical.len() > 0 || any_crit { "critical" }
           else if counts["offline"] + counts["unreachable-via-parent"] + counts["cloud-unreachable"] + counts["degraded"] > 0 { "warning" } else { "ok" };
-        // SQL (FR-008): one transaction, idempotent on re-run (partial unique indexes on open alerts/tasks)
+
+        // ---- SQL (FR-008): one transaction; every statement is idempotent against the DATABASE state ----
         fn lit(v) {
           let t = type_of(v);
           if t == "()" { return "NULL"; }
@@ -419,11 +535,21 @@ workflow:
           let s = "" + v; s.replace("'", "''"); "'" + s + "'"
         }
         fn jlit(v) { lit(to_json(v)) + "::jsonb" }
-        fn ev(dev, kind, sev, corr, payload) {
-          "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nVALUES (" + lit(dev) + ", " + lit(kind) + ", " + lit(sev) + ", " + lit(corr) + ", now(), " + jlit(payload) + ");"
-        }
-        let at = lit(workload.now) + "::timestamptz";
+        let EV = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)";
+        let at = lit(now_iso) + "::timestamptz";
         let sql = ["-- generated by playbooks/inventory/health_evaluate.yaml (spec 001 health sweep); correlation_id=" + cid, "BEGIN;"];
+        if order.len() > 0 {
+          // 1. health_transition only where the STORED status differs (a stale/empty `previous` cannot repeat events)
+          let tv = [];
+          for id in order { let s = states[id]; tv.push("(" + lit(id) + ", " + lit(s.status) + ", " + lit(status_sev(s.status, s.safety_critical)) + ", " + lit(s.correlation_id) + ", " + jlit(s.reasons) + ")"); }
+          sql.push("-- health transitions vs iot.device_health (DB truth)\n" + EV + "\nSELECT v.device_id, 'health_transition', v.severity, v.correlation_id, now(), jsonb_build_object('from', COALESCE(h.status, 'unknown'), 'to', v.status, 'reasons', v.reasons)\nFROM (VALUES\n  " + join(tv, ",\n  ") + "\n) AS v(device_id, status, severity, correlation_id, reasons)\nLEFT JOIN iot.device_health h ON h.device_id = v.device_id\nWHERE h.status IS DISTINCT FROM v.status;");
+        }
+        if resolve_all.len() > 0 {
+          // 2. every non-offline device: its open device_offline alert is resolved / superseded (event per resolved row)
+          let rv = [];
+          for r in resolve_all { rv.push("(" + lit(r.device_id) + ", " + lit(r.resolution) + ", " + lit(r.to) + ", " + lit(r.correlation_id) + ")"); }
+          sql.push("-- open device_offline alerts of devices that are no longer offline: resolved (recovery) or superseded\nWITH v(device_id, resolution, to_status, correlation_id) AS (VALUES\n  " + join(rv, ",\n  ") + "\n), upd AS (\nUPDATE iot.alert a SET status = 'resolved', resolved_at = " + at + ", resolution = v.resolution\nFROM v WHERE a.device_id = v.device_id AND a.kind = 'device_offline' AND a.alert_key = '' AND a.status <> 'resolved'\nRETURNING a.device_id, a.kind, v.resolution, v.to_status, v.correlation_id)\n" + EV + "\nSELECT upd.device_id, 'alert_resolved', 'info', upd.correlation_id, now(), jsonb_build_object('kind', upd.kind, 'resolution', upd.resolution, 'from', COALESCE(h.status, 'unknown'), 'to', upd.to_status)\nFROM upd LEFT JOIN iot.device_health h ON h.device_id = upd.device_id;");
+        }
         let rows = [];
         for id in order {
           let s = states[id];
@@ -433,27 +559,28 @@ workflow:
           sql.push("INSERT INTO iot.device_health AS h (device_id, status, since, reasons, via_device_id, battery_pct, last_seen_at, evaluated_at, correlation_id) VALUES\n  " + join(rows, ",\n  ") +
             "\nON CONFLICT (device_id) DO UPDATE SET\n  since = CASE WHEN h.status IS DISTINCT FROM EXCLUDED.status THEN EXCLUDED.since ELSE h.since END,\n  status = EXCLUDED.status, reasons = EXCLUDED.reasons, via_device_id = EXCLUDED.via_device_id,\n  battery_pct = EXCLUDED.battery_pct, last_seen_at = EXCLUDED.last_seen_at,\n  evaluated_at = EXCLUDED.evaluated_at, correlation_id = EXCLUDED.correlation_id;");
         }
-        for t in transitions { sql.push(ev(t.device_id, "health_transition", t.severity, t.correlation_id, #{ from: t.from, to: t.to, reasons: t.reasons })); }
-        // alert identity (device_id, kind, alert_key) with alert_key '' for device_offline; alert_raised / alert_resolved
-        // events only for rows the INSERT / UPDATE actually touched (RETURNING), so re-runs stay idempotent
-        for a in raise {
-          sql.push("WITH ins AS (\nINSERT INTO iot.alert (device_id, kind, alert_key, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + lit(a.device_id) + ", " + lit(a.kind) + ", '', " + lit(a.severity) + ", 'open', " + lit(a.correlation_id) + ", " + at + ", " + lit(a.message) + ", " + jlit(a.details) + ")\nON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING\nRETURNING device_id, kind, alert_key, severity, message)\nINSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_raised', severity, " + lit(a.correlation_id) + ", now(), jsonb_build_object('kind', kind, 'message', message)\nFROM ins;");
+        // 3. UPSERT of every current device_offline alert (identity device_id, kind, alert_key ''): insert -> alert_raised;
+        //    an open row gets the current message/details, severity only goes up (warning -> critical re-opens an
+        //    acknowledged alert) -> alert_escalated. `old` reads the row as it was before this statement.
+        for a in upsert {
+          let k = lit(a.device_id);
+          sql.push("WITH old AS (\nSELECT severity FROM iot.alert WHERE device_id = " + k + " AND kind = 'device_offline' AND alert_key = '' AND status <> 'resolved'\n), up AS (\nINSERT INTO iot.alert AS a (device_id, kind, alert_key, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + k + ", 'device_offline', '', " + lit(a.severity) + ", 'open', " + lit(a.correlation_id) + ", " + at + ", " + lit(a.message) + ", " + jlit(a.details) + ")\nON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET\n  status = CASE WHEN EXCLUDED.severity = 'critical' AND a.severity <> 'critical' THEN 'open' ELSE a.status END,\n  severity = CASE WHEN a.severity = 'critical' OR EXCLUDED.severity = 'critical' THEN 'critical' ELSE EXCLUDED.severity END,\n  message = EXCLUDED.message, details = EXCLUDED.details\nWHERE a.message IS DISTINCT FROM EXCLUDED.message OR a.details IS DISTINCT FROM EXCLUDED.details\n   OR (EXCLUDED.severity = 'critical' AND a.severity <> 'critical')\nRETURNING a.device_id, a.kind, a.severity, a.message, (a.xmax = 0) AS inserted)\n" + EV + "\nSELECT up.device_id, CASE WHEN up.inserted THEN 'alert_raised' ELSE 'alert_escalated' END, up.severity, " + lit(a.correlation_id) + ", now(),\n       jsonb_build_object('kind', up.kind, 'message', up.message, 'from_severity', old.severity)\nFROM up LEFT JOIN old ON TRUE\nWHERE up.inserted OR (up.severity = 'critical' AND old.severity IS DISTINCT FROM 'critical');");
         }
-        for a in resolve {
-          sql.push("WITH upd AS (\nUPDATE iot.alert SET status = 'resolved', resolved_at = " + at + ", resolution = " + lit(a.resolution) + "\nWHERE device_id = " + lit(a.device_id) + " AND kind = " + lit(a.kind) + " AND alert_key = '' AND status <> 'resolved'\nRETURNING device_id, kind)\nINSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_resolved', 'info', " + lit(a.correlation_id) + ", now(), " + jlit(#{ kind: a.kind, resolution: a.resolution, from: a.from, to: a.to }) + "\nFROM upd;");
+        // 4. battery tasks: task_opened / task_closed only for rows the INSERT / UPDATE touched
+        for t in t_open_all {
+          sql.push("WITH ins AS (\nINSERT INTO iot.maintenance_task (device_id, kind, status, correlation_id, opened_at, details)\nVALUES (" + lit(t.device_id) + ", " + lit(t.kind) + ", 'open', " + lit(t.correlation_id) + ", " + at + ", " + jlit(t.details) + ")\nON CONFLICT (device_id, kind) WHERE status = 'open' DO NOTHING\nRETURNING device_id, kind)\n" + EV + "\nSELECT device_id, 'task_opened', 'warning', " + lit(t.correlation_id) + ", now(), jsonb_build_object('kind', kind)\nFROM ins;");
         }
-        for t in t_open {
-          sql.push("INSERT INTO iot.maintenance_task (device_id, kind, status, correlation_id, opened_at, details)\nVALUES (" + lit(t.device_id) + ", " + lit(t.kind) + ", 'open', " + lit(t.correlation_id) + ", " + at + ", " + jlit(t.details) + ")\nON CONFLICT (device_id, kind) WHERE status = 'open' DO NOTHING;");
-          sql.push(ev(t.device_id, "task_opened", "warning", t.correlation_id, #{ kind: t.kind }));
-        }
-        for t in t_resolve {
-          sql.push("UPDATE iot.maintenance_task SET status = 'auto_closed', closed_at = " + at + ", resolution = " + lit(t.resolution) + "\nWHERE device_id = " + lit(t.device_id) + " AND kind = " + lit(t.kind) + " AND status = 'open';");
-          sql.push(ev(t.device_id, "task_closed", "info", t.correlation_id, #{ kind: t.kind }));
+        if t_close_all.len() > 0 {
+          let cv = []; for t in t_close_all { cv.push("(" + lit(t.device_id) + ", " + lit(t.correlation_id) + ")"); }
+          sql.push("WITH v(device_id, correlation_id) AS (VALUES\n  " + join(cv, ",\n  ") + "\n), upd AS (\nUPDATE iot.maintenance_task t SET status = 'auto_closed', closed_at = " + at + ", resolution = 'auto: battery level restored'\nFROM v WHERE t.device_id = v.device_id AND t.kind = 'replace_battery' AND t.status = 'open'\nRETURNING t.device_id, t.kind, v.correlation_id)\n" + EV + "\nSELECT device_id, 'task_closed', 'info', correlation_id, now(), jsonb_build_object('kind', kind)\nFROM upd;");
         }
         sql.push("COMMIT;");
         let status_of = #{}; for id in order { status_of[id] = states[id].status; }
-        #{ ok: true, valid: true, correlation_id: cid, evaluated_at: workload.now, policy: pol, states: states, status: status_of,
-           transitions: transitions, alerts_raise: raise, alerts_resolve: resolve, tasks_open: t_open, tasks_resolve: t_resolve,
+        #{ ok: true, valid: true, correlation_id: cid, evaluated_at: now_iso, policy: pol, states: states, status: status_of,
+           transitions: transitions, alerts_upsert: upsert, alerts_raise: raise, alerts_escalate: escalate, alerts_resolve: resolve,
+           tasks_open: t_open, tasks_resolve: t_resolve,
+           event_input: #{ files_found: ev_raw.found, files_used: ev_raw.used, events_used: evs.len(), ignored: ignored,
+                           max_event_files: max_event_files, max_events: max_events },
            summary: #{ counts: counts, critical: critical, severity: severity }, sql: join(sql, "\n") + "\n" }
     next:
       arcs:
@@ -466,7 +593,7 @@ workflow:
     next: { arcs: [ { step: write_sql } ] }
 
   - step: write_sql
-    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/health_sweep.sql" } }
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ outp.out_dir }}/health_sweep.sql" } }
     next: { arcs: [ { step: end } ] }
 
   - step: end

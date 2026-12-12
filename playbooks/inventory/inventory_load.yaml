@@ -21,13 +21,15 @@
 #   apply       kind: postgres (auth pg_iot) — ONLY when apply == "true" AND the apply gate is open; never run in tests
 #   notify      kind: http to Home Assistant — ONLY when apply == "true" and there are critical segmentation alerts
 # No device or network calls in the default (apply: false) path.
-# Apply gate (review r4 P1), checked in `load_paths` BEFORE anything else runs: apply == "true" is refused (non-zero
-# exit, nothing written) unless mode == edge, the inventory is not config/devices.example.yaml / any *example* file /
-# under tests/ or fixtures/, and confirm_apply == "apply-to-edge-db". The run would otherwise deactivate every DB device
-# missing from the file. Edge box:
+# Apply gate (review r4 P1, r5 P2), steps `load_paths` + `guard` (path_guard.yaml) + `gate`, BEFORE anything else runs:
+# apply == "true" is refused (non-zero exit, nothing written) unless mode == edge, confirm_apply == "apply-to-edge-db"
+# and the inventory, after resolving symlinks, is a regular file directly in the real <cwd>/config/ (config/ itself not a
+# symlink), not *example*, and not a byte copy of config/devices.example.yaml or a tests/fixtures/inventory file. The
+# run would otherwise deactivate every DB device missing from the file. Edge box (run from the repository root):
 #   noetl run playbooks/inventory/inventory_load.yaml --runtime local --set mode=edge --set inventory=config/devices.yaml \
 #     --set apply=true --set confirm_apply=apply-to-edge-db
-# out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment). Segmentation alerts are keyed
+# out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment) that RESOLVES beneath the real
+# .noetl/ (no symlinked .noetl, no symlink leaving it, no symlink at an output file). Segmentation alerts are keyed
 # (device_id, kind, alert_key = code[:vlan]); `alert_raised` is written only for rows the INSERT created (RETURNING).
 apiVersion: noetl.io/v2
 kind: Playbook
@@ -50,19 +52,13 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
-    next: { arcs: [ { step: cwd } ] }
-
-  - step: cwd
-    tool: { kind: shell, command: pwd }
     next: { arcs: [ { step: load_paths } ] }
 
   - step: load_paths
-    # (nested values of a step result reach rhai as JSON strings: `plan` parses load_paths.apply_gate)
-    # 1. out_dir (review r4 P2): a relative path under .noetl/ (git-ignored), no absolute path, no '.'/'..' segment,
-    #    only [A-Za-z0-9_./-]; made absolute for kind: sink (which resolves relative paths against the playbook dir).
-    # 2. Apply gate (review r4 P1), checked before anything runs: apply == "true" needs mode == edge, an inventory that is
-    #    not config/devices.example.yaml / any *example* file / under tests/ or fixtures/, and confirm_apply ==
-    #    "apply-to-edge-db"; otherwise the run stops (non-zero exit, nothing written). Always computed (plan.apply_gate).
+    # (nested values of a step result reach rhai as JSON strings: `plan` parses gate.apply_gate)
+    # 1. out_dir: lexical check here (relative, under .noetl/, no '.'/'..', only [A-Za-z0-9_./-]); the canonical check
+    #    (symlinks resolved, beneath the real .noetl/) is `guard` (path_guard.yaml).
+    # 2. Apply gate part 1: mode == edge and confirm_apply == "apply-to-edge-db".
     tool:
       kind: rhai
       code: |
@@ -73,26 +69,45 @@ workflow:
           for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
           segs.len() >= 2 && segs[1] != ""
         }
-        fn test_data(p) {
-          if type_of(p) != "string" { return false; }
-          let segs = p.split("/");
-          for s in segs { if s == "tests" || s == "fixtures" { return true; } }
-          segs[segs.len() - 1].contains("example")
-        }
-        let d = workload.out_dir;
-        if !safe_out_dir(d) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
+        if !safe_out_dir(workload.out_dir) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
         let b = [];
         if workload.mode != "edge" { b.push("mode must be 'edge' (the edge box inventory, real network data)"); }
-        if type_of(workload.inventory) != "string" || workload.inventory == "" || test_data(workload.inventory) {
-          b.push("inventory must be the edge box inventory (not config/devices.example.yaml or a test fixture)");
-        }
         if workload.confirm_apply != "apply-to-edge-db" { b.push("confirm_apply must be 'apply-to-edge-db'"); }
+        #{ blockers: b }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    # canonical out_dir (stops the run when files would be written outside the real .noetl/) + apply-source check of
+    # the inventory: a regular file directly in the real <cwd>/config/ after resolving symlinks, not *example*, not a
+    # byte copy of a test fixture (review r5 P2)
+    tool:
+      kind: playbook
+      path: path_guard.yaml
+      args: { out_dir: "{{ workload.out_dir }}", out_files: "inventory_load.sql,topology.json,topology.mmd", write: "{{ workload.write_files }}", inventory: "{{ workload.inventory }}" }
+      return_result: true
+      result_step: result
+    next: { arcs: [ { step: gate } ] }
+
+  - step: gate
+    # Apply gate (review r4 P1 / r5 P2), checked BEFORE validation or any output: apply == "true" is refused (non-zero
+    # exit, nothing written) unless mode == edge, confirm_apply == "apply-to-edge-db" and the inventory passes the
+    # canonical apply-source check. Always computed, so tests can read gate.apply_gate with apply == "false".
+    tool:
+      kind: rhai
+      args: { g: "{{ guard.data }}" }
+      code: |
+        let r = parse_json(g);
+        let b = load_paths.blockers;
+        if type_of(b) == "string" { b = parse_json(b); }
+        if r.inventory_ok != true {
+          b.push("inventory must be the edge box inventory: a regular file directly in config/ after resolving symlinks (not config/devices.example.yaml or a test fixture, not a copy of one)");
+        }
         if workload.apply == "true" && b.len() > 0 {
           let msg = "inventory_load: apply refused:";
           for x in b { msg += "\n  - " + x; }
           throw msg;
         }
-        #{ out_dir: cwd.result + "/" + d, apply_ok: b.len() == 0, apply_gate: #{ ok: b.len() == 0, blockers: b } }
+        #{ out_dir: r.out_dir, apply_ok: b.len() == 0, apply_gate: #{ ok: b.len() == 0, blockers: b } }
     next: { arcs: [ { step: topo } ] }
 
   - step: topo
@@ -154,7 +169,7 @@ workflow:
         if type_of(topo) != "map" || !topo.valid {
           let errs = if type_of(topo) == "map" { topo.errors } else { ["topology/validation result missing"] };
           return #{ ok: false, errors: errs, error_text: join(errs, "\n"), sql: "", correlation_id: (), violations: [], alerts: [], counts: #{},
-                    apply_gate: parse_json(load_paths.apply_gate) };
+                    apply_gate: parse_json(gate.apply_gate) };
         }
         let inv = topo.inventory;
         let cid = if safe_corr(workload.correlation_id) { workload.correlation_id } else { "load-" + sha256_hex(to_json(inv)).sub_string(0, 16) };
@@ -250,7 +265,7 @@ workflow:
         let summary = []; for a in topo.alerts { summary.push(a.message); }
         #{ ok: true, errors: [], error_text: "", correlation_id: cid, counts: counts, violations: topo.violations,
            alerts: topo.alerts, critical_violations: topo.alerts.len(), violation_summary: join(summary, "; "),
-           warnings: topo.warnings, apply_gate: parse_json(load_paths.apply_gate), sql: join(out, "\n") + "\n" }
+           warnings: topo.warnings, apply_gate: parse_json(gate.apply_gate), sql: join(out, "\n") + "\n" }
     next:
       arcs:
         - { step: sql_text, when: "{{ plan.ok and workload.write_files == 'true' }}" }
@@ -263,7 +278,7 @@ workflow:
     next: { arcs: [ { step: write_sql } ] }
 
   - step: write_sql
-    tool: { kind: sink, format: json, target: { type: file, path: "{{ load_paths.out_dir }}/inventory_load.sql" } }
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ gate.out_dir }}/inventory_load.sql" } }
     next: { arcs: [ { step: route } ] }
 
   - step: route
@@ -271,8 +286,8 @@ workflow:
     next:
       arcs:
         - { step: reject, when: "{{ not plan.ok and workload.fail_on_invalid == 'true' }}" }
-        - { step: apply, when: "{{ plan.ok and workload.apply == 'true' and load_paths.apply_ok }}" }
-        - { step: end, when: "{{ (plan.ok and not (workload.apply == 'true' and load_paths.apply_ok)) or (not plan.ok and workload.fail_on_invalid != 'true') }}" }
+        - { step: apply, when: "{{ plan.ok and workload.apply == 'true' and gate.apply_ok }}" }
+        - { step: end, when: "{{ (plan.ok and not (workload.apply == 'true' and gate.apply_ok)) or (not plan.ok and workload.fail_on_invalid != 'true') }}" }
 
   - step: reject
     # All-or-nothing: no SQL was generated or written. Fails the run with the (value-free) error list.

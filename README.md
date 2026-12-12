@@ -65,10 +65,17 @@ noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payloa
 
 Implemented directly as NoETL playbooks (`kind: rhai` logic, `kind: shell`/`yq` to read YAML/JSON, `kind: sink` to
 write output files) that run with the local runtime; no Python package. Requires the **noetl CLI >= 9.19** and
-mikefarah `yq` v4. Output goes to `.noetl/out/` (git-ignored; `out_dir` must be a relative path under `.noetl/`);
-nothing touches a database unless `--set apply=true` is passed on the edge box, and an apply is refused before
-anything runs unless it also has `--set mode=edge`, a real inventory (not `config/devices.example.yaml` or a test
-fixture), `--set confirm_apply=apply-to-edge-db` and, for the sweep, non-fixture events and the system clock (no `now`). Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+mikefarah `yq` v4. Output goes to `.noetl/out/` (git-ignored; `out_dir` must be a relative path under `.noetl/` and
+must still be under the working directory's real `.noetl/` after symlinks are resolved — a symlinked `.noetl`, a
+symlink in `out_dir` or a symlinked output file is refused); nothing touches a database unless `--set apply=true` is
+passed on the edge box, and an apply is refused before anything runs unless it also has `--set mode=edge`, a real
+inventory (a regular file directly in the real `config/` after resolving symlinks, not `config/devices.example.yaml`,
+not a test fixture and not a byte copy of one), `--set confirm_apply=apply-to-edge-db` and, for the sweep, no event
+files (`events_dir`/`event_files` empty: an apply reads the previous health, open alerts/tasks and the latest
+observation per device from Postgres — DRAFT, not yet run against a database) and the system clock (no `now`).
+Event subscriptions dispatch `playbooks/ingest/device_event_ingest_subscribe.yaml` (DRAFT), which hard-codes
+`apply: "true"` after binding the message fields, so no message field can switch persistence on or off; a plain
+`noetl run` of `device_event_ingest.yaml` stays normalize-only. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
 per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
 `[A-Za-z0-9_./-]`.
 
@@ -90,11 +97,18 @@ the edge box and is validated with `--set mode=edge`. Format:
 [data-model.md](specs/001-device-inventory-topology/data-model.md).
 
 Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
-`default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes),
+`default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes;
+override with a JSON map, e.g. `--set window_minutes_by_type='{"water_leak": 10}'`, merged over the inventory map),
 `low_battery_pct` (20, in (0, 100]), `new_device_grace_minutes` (1440 — proposed default; owner decision 2026-12-11: tunable, 0 disables). Within
 the grace period a never-seen device is reported `unmonitored` instead of `offline` (no alert); its registration time
 is its `install_date` (00:00 UTC) or, for devices without one, the sweep input `--set registered_at='{"<device_id>":
 "<ISO-8601>"}'`.
+
+Timestamps (`ts`, `now`, `last_seen_at`) must be RFC 3339 (`2026-12-09T04:10:00Z`, offsets and fractions allowed);
+events are folded in parsed-time order, and an event or observation more than 5 minutes after `now` (or an
+unparseable one) is ignored by the sweep and rejected by ingest. Local event input is bounded: the newest
+`max_event_files` (1000) files and at most `max_events` (10000) events are used; the counts are reported in
+`event_input`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 

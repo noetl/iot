@@ -3,7 +3,7 @@
 #
 #   noetl run playbooks/inventory/topology_check.yaml --runtime local --set inventory=config/devices.example.yaml
 #
-# Steps: `cwd`/`paths` (absolute out_dir) -> `validate_inv` (kind: playbook -> inventory_validate.yaml) -> `topology`
+# Steps: `guard` (path_guard.yaml: canonical out_dir) -> `validate_inv` (kind: playbook -> inventory_validate.yaml) -> `topology`
 # (rhai) -> `write_json` / `write_mmd` (kind: sink, no shell: <out_dir>/topology.json and <out_dir>/topology.mmd;
 # out_dir defaults to .noetl/out, git-ignored).
 # Result of `topology`: { ok, valid, edge_box, nodes, links, violations, warnings, alerts, blocking, mermaid, errors }
@@ -14,7 +14,7 @@
 #   - capture devices (camera / doorbell_camera / microphone types, or captures_video / captures_audio: true) on the
 #     guest VLAN => CAMERA_ON_GUEST_VLAN
 #   - alerts carry alert_key = code, plus ":<vlan>" for network-wide violations (one alert per violation)
-#   - out_dir must be a relative path under .noetl/
+#   - out_dir must be a relative path under .noetl/ and resolve (symlinks followed) beneath the real .noetl/
 #   - SAFETY_CRITICAL_ON_GUEST_VLAN / CAMERA_ON_GUEST_VLAN / GUEST_BRIDGED / GUEST_NOT_ISOLATED / GUEST_REACHES_VLAN
 #     are critical violations. Owner decision 2026-12-10: they RAISE AN ALERT (entries in `alerts`, persisted by
 #     inventory_load as iot.alert + segmentation_violation events) but do NOT block the load (`blocking: false`).
@@ -34,29 +34,27 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
-    next: { arcs: [ { step: cwd } ] }
+    next: { arcs: [ { step: guard } ] }
 
-  - step: cwd
-    tool: { kind: shell, command: pwd }
-    next: { arcs: [ { step: paths } ] }
+  - step: guard
+    # out_dir confinement (review r4/r5 P2): lexical check + canonical resolution in path_guard.yaml. kind: sink resolves
+    # relative paths against the playbook directory, so the sinks below use the canonical absolute `outp.out_dir`.
+    # An unsafe out_dir stops the run before anything is validated or written (only when files are written).
+    tool:
+      kind: playbook
+      path: path_guard.yaml
+      args: { out_dir: "{{ workload.out_dir }}", out_files: "topology.json,topology.mmd", write: "{{ workload.write_files }}" }
+      return_result: true
+      result_step: result
+    next: { arcs: [ { step: outp } ] }
 
-  - step: paths
-    # kind: sink resolves relative paths against the playbook's directory, so out_dir (relative to where `noetl run`
-    # was started) is made absolute here. out_dir never reaches a shell; it must be a relative path under .noetl/
-    # (git-ignored), with no absolute path, no '.'/'..' segment, only [A-Za-z0-9_./-] (review r4 P2).
+  - step: outp
     tool:
       kind: rhai
+      args: { g: "{{ guard.data }}" }
       code: |
-        fn safe_out_dir(d) {
-          if type_of(d) != "string" || d.len() == 0 || d.len() > 512 || !d.starts_with(".noetl/") { return false; }
-          for c in d.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
-          let segs = d.split("/");
-          for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
-          segs.len() >= 2 && segs[1] != ""
-        }
-        let d = workload.out_dir;
-        if !safe_out_dir(d) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
-        #{ out_dir: cwd.result + "/" + d }
+        let r = parse_json(g);
+        #{ out_dir: r.out_dir }
     next: { arcs: [ { step: validate_inv } ] }
 
   - step: validate_inv
@@ -306,7 +304,7 @@ workflow:
   # parent directories): the JSON / Mermaid text never goes through a shell command line (Linux caps a single
   # argument at 128 KiB; a large inventory's topology exceeds it).
   - step: write_json
-    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/topology.json" } }
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ outp.out_dir }}/topology.json" } }
     next: { arcs: [ { step: mermaid_text } ] }
 
   - step: mermaid_text
@@ -314,7 +312,7 @@ workflow:
     next: { arcs: [ { step: write_mmd } ] }
 
   - step: write_mmd
-    tool: { kind: sink, format: json, target: { type: file, path: "{{ paths.out_dir }}/topology.mmd" } }
+    tool: { kind: sink, format: json, target: { type: file, path: "{{ outp.out_dir }}/topology.mmd" } }
     next: { arcs: [ { step: end } ] }
 
   - step: end

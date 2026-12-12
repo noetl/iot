@@ -153,6 +153,9 @@ CREATE TABLE IF NOT EXISTS iot.event (
   payload        jsonb NOT NULL DEFAULT '{}'::jsonb
 );
 CREATE INDEX IF NOT EXISTS event_corr_idx ON iot.event (correlation_id);
+-- Spec 001 health sweep (read_state, review r5): first `device_added` time per device = registration time for the
+-- new-device grace period, without scanning the whole event log.
+CREATE INDEX IF NOT EXISTS event_device_added_idx ON iot.event (device_id, occurred_at) WHERE kind = 'device_added';
 
 CREATE TABLE IF NOT EXISTS iot.safety_incident (
   incident_id       bigserial PRIMARY KEY,

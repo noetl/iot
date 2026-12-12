@@ -26,7 +26,9 @@ playbooks=(
   playbooks/inventory/health_evaluate.yaml
   playbooks/inventory/inventory_load.yaml
   playbooks/inventory/device_health_sweep.yaml
+  playbooks/inventory/path_guard.yaml
   playbooks/ingest/device_event_ingest.yaml
+  playbooks/ingest/device_event_ingest_subscribe.yaml
   tests/playbooks/spec001_suite.yaml
 )
 for pb in "${playbooks[@]}"; do

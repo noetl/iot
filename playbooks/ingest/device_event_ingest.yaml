@@ -1,7 +1,12 @@
 # DRAFT — not yet executed against real devices or a real database.
-# Normalizes a raw device event (from NATS IOT_EVENTS via subscriptions/iot_events.yaml), upserts current device
-# state in Postgres and appends the event to the event log. `normalize` is a pure rhai step (runs with
-# `noetl run --runtime local`); the postgres/playbook steps run only when apply == "true" (edge box / distributed).
+# Normalizes a raw device event, upserts current device state in Postgres and appends the event to the event log.
+# `clock` + `normalize` are pure (shell `date -u` + rhai) and run with `noetl run --runtime local`; the postgres /
+# playbook steps run ONLY when apply == "true".
+#
+# Production entry point (review r5 P1): NATS IOT_EVENTS -> subscriptions/iot_events.yaml ->
+# device_event_ingest_subscribe.yaml, which binds the message fields and calls THIS playbook with apply hard-coded to
+# "true" (and pg_auth fixed). A message can never choose apply / pg_auth / now. Calling this playbook directly keeps the
+# default apply == "false": normalize only (local tests / replays):
 #
 #   noetl run playbooks/ingest/device_event_ingest.yaml --runtime local \
 #     --payload "$(cat tests/fixtures/events/sensor_heartbeat_missing.json)"
@@ -9,6 +14,11 @@
 # Spec 001 rule (kept from the review fix): a watchdog "heartbeat missing" report is NOT a sign of life — it must
 # not refresh last_seen_at; only its cloud_reachable flag is merged so the sweep can report cloud-unreachable. Any
 # other event clears a stale cloud_reachable flag unless it reports one itself.
+# Timestamps (review r5 P2): `ts` must be strict RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar date)
+# and at most 300 s after the ingest clock; otherwise the event is NOT applied to iot.device (valid: false,
+# reject_reason, logged as a `rejected` event). Accepted timestamps are normalized to UTC (`...Z`), and last_seen_at is
+# stored as GREATEST(last_seen_at, LEAST(ts, now())), so even a clock-skewed event can never pin a device online in the
+# future. `now` (workload) exists only for local tests; with apply == "true" the system clock is always used.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -18,7 +28,8 @@ metadata:
 workload:
   pg_auth: pg_iot
   apply: "false"
-  # Fields below are overwritten by the subscription payload (message.json merged into workload).
+  now: ""                 # tests only: fixed RFC 3339 "now"; ignored when apply == "true" (system clock)
+  # Fields below come from the event (device_event_ingest_subscribe.yaml passes them from the NATS message).
   device_id: "<DEVICE_ID>"
   kind: heartbeat
   ts: "1970-01-01T00:00:00Z"
@@ -27,6 +38,10 @@ workload:
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: clock } ] }
+
+  - step: clock
+    tool: { kind: shell, command: "date -u +%Y-%m-%dT%H:%M:%SZ" }
     next: { arcs: [ { step: normalize } ] }
 
   - step: normalize
@@ -38,13 +53,64 @@ workflow:
           for (c, i) in v.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '_' || c == '-'))) { return false; } }
           true
         }
-        fn ok_ts(v) {
-          if type_of(v) != "string" || v.len() < 10 || v.len() > 40 { return false; }
-          for (c, i) in v.chars() {
-            if i < 10 { if (i == 4 || i == 7) { if c != '-' { return false; } } else if c < '0' || c > '9' { return false; } }
-            else if !((c >= '0' && c <= '9') || c == 'T' || c == ':' || c == '.' || c == '+' || c == ' ' || c == 'Z' || c == '-') { return false; }
+        fn digits(s) { if s.len() == 0 { return false; } for c in s.chars() { if c < '0' || c > '9' { return false; } } true }
+        fn leap(y) { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+        fn mdays(y, m) { if m == 2 { if leap(y) { 29 } else { 28 } } else if [4, 6, 9, 11].contains(m) { 30 } else { 31 } }
+        // strict RFC 3339 -> epoch milliseconds, () if invalid (same parser as health_evaluate.yaml `ts_ms`)
+        fn ts_ms(ts) {
+          if type_of(ts) != "string" || ts.len() < 20 || ts.len() > 40 { return (); }
+          let sep = ts.sub_string(10, 1);
+          if sep != "T" && sep != "t" { return (); }
+          if ts.sub_string(4, 1) != "-" || ts.sub_string(7, 1) != "-" || ts.sub_string(13, 1) != ":" || ts.sub_string(16, 1) != ":" { return (); }
+          let ys = ts.sub_string(0, 4); let mos = ts.sub_string(5, 2); let ds = ts.sub_string(8, 2);
+          let hs = ts.sub_string(11, 2); let mis = ts.sub_string(14, 2); let ss = ts.sub_string(17, 2);
+          for p in [ys, mos, ds, hs, mis, ss] { if !digits(p) { return (); } }
+          let rest = ts.sub_string(19);
+          let ms = 0;
+          if rest.starts_with(".") {
+            let i = 1; let frac = "";
+            while i < rest.len() && digits(rest.sub_string(i, 1)) { frac += rest.sub_string(i, 1); i += 1; }
+            if frac.len() == 0 || frac.len() > 9 { return (); }
+            ms = parse_int((frac + "00").sub_string(0, 3));
+            rest = rest.sub_string(i);
           }
-          true
+          let off = 0;
+          if rest == "Z" || rest == "z" { off = 0; }
+          else if rest.len() == 6 && (rest.starts_with("+") || rest.starts_with("-")) && rest.sub_string(3, 1) == ":" {
+            let oh = rest.sub_string(1, 2); let om = rest.sub_string(4, 2);
+            if !digits(oh) || !digits(om) || parse_int(oh) > 23 || parse_int(om) > 59 { return (); }
+            off = (if rest.starts_with("-") { -1 } else { 1 }) * (parse_int(oh) * 3600 + parse_int(om) * 60);
+          } else { return (); }
+          let y = parse_int(ys); let m = parse_int(mos); let dd = parse_int(ds);
+          let h = parse_int(hs); let mi = parse_int(mis); let s = parse_int(ss);
+          if m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
+          let yy = if m <= 2 { y - 1 } else { y };
+          let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
+          let yoe = yy - era * 400;
+          let mp = if m > 2 { m - 3 } else { m + 9 };
+          let doy = (153 * mp + 2) / 5 + dd - 1;
+          let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+          let days = era * 146097 + doe - 719468;
+          (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms
+        }
+        fn p2(n) { if n < 10 { "0" + n } else { "" + n } }
+        fn iso_ms(v) {
+          let e = if v >= 0 { v / 1000 } else { (v - 999) / 1000 };
+          let frac = v - e * 1000;
+          let days = if e >= 0 { e / 86400 } else { (e - 86399) / 86400 };
+          let s = e - days * 86400;
+          let z = days + 719468;
+          let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+          let doe = z - era * 146097;
+          let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+          let y = yoe + era * 400;
+          let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+          let mp = (5 * doy + 2) / 153;
+          let d = doy - (153 * mp + 2) / 5 + 1;
+          let m = if mp < 10 { mp + 3 } else { mp - 9 };
+          if m <= 2 { y += 1; }
+          let f = if frac == 0 { "" } else if frac < 10 { ".00" + frac } else if frac < 100 { ".0" + frac } else { "." + frac };
+          "" + y + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + f + "Z"
         }
         fn ok_corr(v) {
           if type_of(v) != "string" || v.len() == 0 || v.len() > 128 { return false; }
@@ -54,10 +120,16 @@ workflow:
         // SQL literals are built here (single quotes doubled), not with `'{{ x | tojson }}'` in the SQL template
         fn lit(v) { if type_of(v) == "()" { return "NULL"; } let s = "" + v; s.replace("'", "''"); "'" + s + "'" }
         fn jlit(v) { lit(to_json(v)) + "::jsonb" }
+        let MAX_FUTURE_SKEW_MS = 300 * 1000;
+        // the clock: system time (`date -u`); a fixed workload.now only for local tests, never on the apply path
+        let clk = clock.result; clk.trim();
+        let wn = if type_of(workload.now) == "string" { workload.now } else { "" };
+        let now_ms = if workload.apply != "true" && wn != "" { ts_ms(wn) } else { ts_ms(clk) };
+        if type_of(now_ms) == "()" { throw "device_event_ingest: now must be an RFC 3339 timestamp"; }
         let allowed =["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
         let kind = if type_of(workload.kind) == "string" { workload.kind.to_lower() } else { "" };
         let payload = workload.payload;
-        if type_of(payload) == "string" { payload = parse_json(payload); }
+        if type_of(payload) == "string" { try { payload = parse_json(payload); } catch { payload = #{}; } }
         if type_of(payload) != "map" { payload = #{}; }
         let severity = "info";
         if kind == "leak" && payload.water_leak == true { severity = "critical"; }
@@ -67,9 +139,17 @@ workflow:
           if ppm >= alarm { severity = "critical"; }
         }
         let id_ok = ok_id(workload.device_id);
-        let ts_ok = ok_ts(workload.ts);
+        let t_ms = ts_ms(workload.ts);
+        let ts_ok = type_of(t_ms) != "()";
+        let future = ts_ok && t_ms > now_ms + MAX_FUTURE_SKEW_MS;
+        let reasons = [];
+        if !allowed.contains(kind) { reasons.push("kind is not a known event kind"); }
+        if !id_ok { reasons.push("device_id must match [a-z0-9][a-z0-9_-]{0,127}"); }
+        if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date)"); }
+        if future { reasons.push("ts is more than 300 s in the future (clock skew): not applied to device state"); }
         // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
-        let corr = if ok_corr(workload.correlation_id) { workload.correlation_id } else { "ingest-" + sha256_hex(to_json(workload.payload) + workload.ts).sub_string(0, 16) };
+        let ts_raw = if type_of(workload.ts) == "string" { workload.ts } else { "" };
+        let corr = if ok_corr(workload.correlation_id) { workload.correlation_id } else { "ingest-" + sha256_hex(to_json(workload.payload) + ts_raw).sub_string(0, 16) };
         let st = if type_of(payload.status) == "string" { payload.status.to_lower() } else { "" };
         let missing = kind == "heartbeat" && st == "missing";
         let patch = #{}; let remove = [];
@@ -77,14 +157,14 @@ workflow:
         else { patch = payload; if !("cloud_reachable" in payload) { remove = ["cloud_reachable"]; } }
         let dev = if id_ok { workload.device_id } else { "invalid-device-id" };
         let knd = if allowed.contains(kind) { kind } else { "unknown" };
-        let ts = if ts_ok { workload.ts } else { () };
+        let ts = if ts_ok && !future { iso_ms(t_ms) } else { () };
         let raw = workload.payload;
-        #{ seen: !missing, valid: allowed.contains(kind) && id_ok && ts_ok,
-           device_id: dev, kind: knd, ts: ts,
+        #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons,
+           device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
            severity: severity, correlation_id: corr, payload: payload, state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
                    ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
-                   raw_payload: jlit(#{ raw: if type_of(raw) == "string" { raw } else { to_json(raw) } }) } }
+                   raw_payload: jlit(#{ raw: if type_of(raw) == "string" { raw } else { to_json(raw) }, reject_reasons: reasons }) } }
     next:
       arcs:
         - { step: upsert_state, when: "{{ workload.apply == 'true' and normalize.valid }}" }
@@ -101,8 +181,9 @@ workflow:
                 {{ normalize.sql.correlation_id }}, {{ normalize.sql.ts }}, {{ normalize.sql.payload }});
         -- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is
         -- removed (state_remove) and the payload merged (state_patch). All literals were escaped in `normalize`.
+        -- last_seen_at never moves into the future: LEAST(ts, now()) (ts itself is at most 300 s ahead, see normalize).
         UPDATE iot.device
-           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, {{ normalize.sql.ts }}){% else %}last_seen_at{% endif %},
+           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, LEAST({{ normalize.sql.ts }}, now())){% else %}last_seen_at{% endif %},
                last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text({{ normalize.sql.state_remove }})))
                               || {{ normalize.sql.state_patch }}
          WHERE device_id = {{ normalize.sql.device_id }};
@@ -123,6 +204,7 @@ workflow:
     next: { arcs: [ { step: end } ] }
 
   - step: reject
+    # invalid kind / device id / timestamp, or ts too far in the future: logged, NOT applied to iot.device
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"

@@ -1,4 +1,5 @@
-# DRAFT — local path tested against fixtures (tests/run_local.sh); the apply/notify path has never run (no DB here).
+# DRAFT — local path tested against fixtures (tests/run_local.sh); the apply/read_state/notify path has never run (no DB
+# here; tasks.md T033/T044).
 # Periodic device health sweep (spec 001 US3, FR-006/FR-007/FR-008; 010). Playbook-native wrapper around
 # health_evaluate.yaml. Read/notify only: it never actuates valves, locks or HVAC.
 #
@@ -6,33 +7,43 @@
 #   noetl run playbooks/inventory/device_health_sweep.yaml --runtime local \
 #     --set inventory=tests/fixtures/inventory/health_small.yaml --set events_dir=tests/fixtures/events \
 #     --set now=2026-12-09T04:15:00Z
-#   -> classification + <out_dir>/health_sweep.sql (one transaction; idempotent via the partial unique indexes)
+#   -> classification + <out_dir>/health_sweep.sql (one transaction; idempotent against the database state)
+#   previous / open_alerts / open_tasks / observations / registered_at are JSON workload values here.
 #
-# Edge box (apply: "true", never in tests): the same SQL is executed with `kind: postgres` (auth pg_iot) and staff are
-# notified through Home Assistant when the sweep severity is critical.
+# Edge box (apply: "true", never in tests), run from the repository root:
 #   noetl run playbooks/inventory/device_health_sweep.yaml --runtime local --set mode=edge \
-#     --set inventory=config/devices.yaml --set events_dir=<edge event dir> --set apply=true --set confirm_apply=apply-to-edge-db
-# Apply gate (review r4 P1): the `gate` step runs FIRST and stops the run (non-zero exit, nothing evaluated or
-# written) when apply == "true" and any of these holds: mode != edge; inventory is config/devices.example.yaml, any
-# *example* file or under tests/ or fixtures/; events_dir / event_files under tests/ or fixtures/; `now` is set (an
-# apply always uses the system clock, `date -u`); confirm_apply != "apply-to-edge-db". `now` defaults to empty = the
-# system clock; pass a fixed `now` only for local replays of fixtures.
-# OPEN (tasks.md T034/T041): the DB-backed inputs — previous statuses, open alerts/tasks and last_seen/battery from
-# iot.device — are not read from Postgres yet; pass them as JSON workload values (previous / open_alerts /
-# open_tasks) or events. The 5-minute schedule (SC-002) and the WAN/cloud probe feeding `unreachable_clouds` (010)
-# are also open.
+#     --set inventory=config/devices.yaml --set apply=true --set confirm_apply=apply-to-edge-db
+# Apply path (review r5 P2, T044): `read_state` (kind: postgres, auth pg_iot) loads, BEFORE evaluation, the stored
+# iot.device_health status per active device (previous), the open device_offline alerts WITH their severity, the open
+# maintenance tasks, the LATEST observation per active device (iot.device.last_seen_at + last_state battery /
+# cloud_reachable — one indexed row per device, no event-file scan) and the first `device_added` time per device
+# (registered_at, new-device grace). `state` maps that row to the health_evaluate inputs; the generated SQL is then
+# applied (`apply`) and staff are notified through Home Assistant when the sweep severity is critical. The SQL itself is
+# idempotent against the DB (health_transition only where the stored status differs, alert upsert with escalation,
+# resolve/supersede for every non-offline device, task events only for touched rows).
+# Apply gate (review r4 P1, r5 P2), steps `gate_pre` + `guard` + `gate`, BEFORE anything is read or evaluated: apply ==
+# "true" is refused (non-zero exit) unless mode == edge; the inventory, after resolving symlinks, is a regular file
+# directly in the real <cwd>/config/, not *example*, not a byte copy of a test fixture; events_dir and event_files are
+# EMPTY (the edge sweep reads observations from Postgres, never event files); `now` is empty (system clock, `date -u`);
+# confirm_apply == "apply-to-edge-db".
+# OPEN: the 5-minute schedule (T034, SC-002), the WAN/cloud probe feeding `unreachable_clouds` (T036, spec 010), and
+# confirming the shape of the kind: postgres result in the target runtime (T044: `state` accepts a `state` column in
+# any nesting and stops the sweep if it cannot find it).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: device_health_sweep
   path: iot/inventory/device_health_sweep
-  description: Classify device health, write/apply the health SQL, notify staff on critical findings.
+  description: Classify device health (DB state on the edge box), write/apply the health SQL, notify staff on critical findings.
 workload:
   inventory: config/devices.example.yaml
   mode: git
-  events_dir: tests/fixtures/events
+  events_dir: ""                         # local replays only; must stay empty for an apply
   event_files: ""
-  now: ""                                # empty: system clock (required for apply); fixed ISO time for fixture replays
+  max_event_files: "1000"
+  max_events: "10000"
+  now: ""                                # empty: system clock (required for apply); fixed RFC 3339 time for fixture replays
+  observations: "{}"                     # local only; the apply path reads them from Postgres
   previous: "{}"
   open_alerts: "[]"
   open_tasks: "[]"
@@ -40,8 +51,9 @@ workload:
   safety_critical_window_minutes: ""     # empty: inventory health_policy, else 15 (owner decision 2026-12-10)
   default_window_minutes: ""             # empty: inventory health_policy, else 60
   low_battery_pct: ""
+  window_minutes_by_type: ""             # JSON map device_type -> minutes, merged over the inventory health_policy
   new_device_grace_minutes: ""           # empty: inventory health_policy, else 1440 (proposed; owner decision 2026-12-11)
-  registered_at: "{}"                    # JSON device_id -> ISO time for devices without install_date (device_added)
+  registered_at: "{}"                    # JSON device_id -> RFC 3339 time for devices without install_date (local only)
   correlation_id: ""
   out_dir: .noetl/out
   apply: "false"
@@ -56,40 +68,124 @@ workflow:
 
   - step: clock
     tool: { kind: shell, command: "date -u +%Y-%m-%dT%H:%M:%SZ" }
-    next: { arcs: [ { step: gate } ] }
+    next: { arcs: [ { step: gate_pre } ] }
 
-  - step: gate
-    # Apply gate (review r4 P1). Always computed (so tests can check it with apply == "false"); throws only when an
-    # apply is requested and a blocker is present. Messages never echo the inputs.
+  - step: gate_pre
+    # Apply gate, part 1 (no paths resolved yet). Messages never echo the inputs.
     tool:
       kind: rhai
       code: |
-        fn test_data(p) {
-          if type_of(p) != "string" { return false; }
-          let segs = p.split("/");
-          for s in segs { if s == "tests" || s == "fixtures" { return true; } }
-          segs[segs.len() - 1].contains("example")
-        }
         let b = [];
         if workload.mode != "edge" { b.push("mode must be 'edge' (the edge box inventory, real network data)"); }
-        if type_of(workload.inventory) != "string" || workload.inventory == "" || test_data(workload.inventory) {
-          b.push("inventory must be the edge box inventory (not config/devices.example.yaml or a test fixture)");
-        }
-        let ef = if type_of(workload.event_files) == "string" { workload.event_files } else { "" };
-        let fixture_events = false;
-        if ef != "" { for f in ef.split(",") { if test_data(f) { fixture_events = true; } } }
-        else if test_data(workload.events_dir) { fixture_events = true; }
-        if fixture_events { b.push("events must not come from test fixtures (events_dir / event_files)"); }
+        let ef = if type_of(workload.event_files) == "string" { workload.event_files } else { "set" };
+        let ed = if type_of(workload.events_dir) == "string" { workload.events_dir } else { "set" };
+        if ef != "" || ed != "" { b.push("events must not come from event files for an apply: events_dir and event_files must be empty (the edge sweep reads the latest observation per device from Postgres; no test fixtures)"); }
         let wn = if type_of(workload.now) == "string" { workload.now } else { "set" };
         if wn != "" { b.push("now must be empty for an apply (the sweep uses the system clock)"); }
         if workload.confirm_apply != "apply-to-edge-db" { b.push("confirm_apply must be 'apply-to-edge-db'"); }
+        let clk = clock.result; clk.trim();
+        #{ blockers: b, now: if wn == "" { clk } else { wn } }
+    next: { arcs: [ { step: guard } ] }
+
+  - step: guard
+    # canonical apply-source check of the inventory (path_guard.yaml); the sweep writes no file itself (write: false)
+    tool:
+      kind: playbook
+      path: path_guard.yaml
+      args: { out_dir: "{{ workload.out_dir }}", write: "false", inventory: "{{ workload.inventory }}" }
+      return_result: true
+      result_step: result
+    next: { arcs: [ { step: gate } ] }
+
+  - step: gate
+    # Always computed (tests read it with apply == "false"); throws only when an apply is requested and a blocker is
+    # present — before anything is read from the database, evaluated or written.
+    tool:
+      kind: rhai
+      args: { g: "{{ guard.data }}" }
+      code: |
+        let r = parse_json(g);
+        let b = gate_pre.blockers;
+        if type_of(b) == "string" { b = parse_json(b); }
+        if r.inventory_ok != true {
+          b.push("inventory must be the edge box inventory: a regular file directly in config/ after resolving symlinks (not config/devices.example.yaml or a test fixture, not a copy of one)");
+        }
         if workload.apply == "true" && b.len() > 0 {
           let msg = "device_health_sweep: apply refused:";
           for x in b { msg += "\n  - " + x; }
           throw msg;
         }
-        let clk = clock.result; clk.trim();
-        #{ ok: b.len() == 0, blockers: b, now: if wn == "" { clk } else { wn } }
+        #{ ok: b.len() == 0, blockers: b, now: gate_pre.now }
+    next:
+      arcs:
+        - { step: read_state, when: "{{ workload.apply == 'true' and gate.ok }}" }
+        - { step: state, when: "{{ not (workload.apply == 'true' and gate.ok) }}" }
+
+  - step: read_state
+    # Edge box only (apply == "true" and the gate open); never runs in tests. One row, one json column `state`.
+    # Latest observation per device = the iot.device row itself (last_seen_at / last_state are maintained by
+    # device_event_ingest), so the sweep never scans the event log for heartbeats; registered_at uses the partial index
+    # event_device_added_idx. Timestamps are rendered as RFC 3339 UTC for health_evaluate's strict parser.
+    tool:
+      kind: postgres
+      auth: "{{ workload.pg_auth }}"
+      command: |
+        SELECT json_build_object(
+          'previous', COALESCE((SELECT json_object_agg(h.device_id, h.status)
+                                FROM iot.device_health h JOIN iot.device d ON d.device_id = h.device_id WHERE d.active), '{}'::json),
+          'open_alerts', COALESCE((SELECT json_agg(json_build_object('device_id', a.device_id, 'kind', a.kind, 'severity', a.severity))
+                                   FROM iot.alert a WHERE a.status <> 'resolved' AND a.kind = 'device_offline' AND a.alert_key = ''), '[]'::json),
+          'open_tasks', COALESCE((SELECT json_agg(json_build_object('device_id', t.device_id, 'kind', t.kind))
+                                  FROM iot.maintenance_task t WHERE t.status = 'open'), '[]'::json),
+          'observations', COALESCE((SELECT json_object_agg(d.device_id, json_build_object(
+                                      'last_seen_at', to_char(d.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                                      'battery_pct', COALESCE(d.last_state -> 'battery_pct', d.last_state -> 'battery'),
+                                      'cloud_reachable', d.last_state -> 'cloud_reachable'))
+                                    FROM iot.device d WHERE d.active), '{}'::json),
+          'registered_at', COALESCE((SELECT json_object_agg(e.device_id, to_char(e.first_added AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+                                     FROM (SELECT ev.device_id, min(ev.occurred_at) AS first_added
+                                           FROM iot.event ev JOIN iot.device d ON d.device_id = ev.device_id AND d.active
+                                           WHERE ev.kind = 'device_added' GROUP BY ev.device_id) e), '{}'::json)
+        )::text AS state;
+    next: { arcs: [ { step: state } ] }
+
+  - step: state
+    # Health inputs as JSON strings: from `read_state` on the apply path, from the workload otherwise. DRAFT (T044): the
+    # exact shape of a kind: postgres result in the target runtime is unconfirmed, so the `state` column is searched in
+    # any nesting (rows / data / result, string or object); if it is not found the sweep STOPS instead of evaluating
+    # against empty state.
+    tool:
+      kind: rhai
+      code: |
+        fn find_state(v, depth) {
+          if depth > 8 { return (); }
+          let t = type_of(v);
+          if t == "string" {
+            let x = ();
+            try { x = parse_json(v); } catch { return (); }
+            return if type_of(x) == "map" || type_of(x) == "array" { find_state(x, depth + 1) } else { () };
+          }
+          if t == "map" {
+            if "state" in v {
+              let s = v.state;
+              if type_of(s) == "map" && "observations" in s { return s; }
+              if type_of(s) == "string" { let x = (); try { x = parse_json(s); } catch { x = (); } if type_of(x) == "map" && "observations" in x { return x; } }
+            }
+            if "observations" in v && "previous" in v { return v; }
+            for k in v.keys() { let r = find_state(v[k], depth + 1); if type_of(r) == "map" { return r; } }
+          }
+          if t == "array" { for x in v { let r = find_state(x, depth + 1); if type_of(r) == "map" { return r; } } }
+          ()
+        }
+        fn js(v, dflt) { if type_of(v) == "()" { dflt } else { to_json(v) } }
+        if is_def_var("read_state") {
+          let s = find_state(read_state, 0);
+          if type_of(s) != "map" { throw "device_health_sweep: the health state read from Postgres has an unexpected shape (DRAFT, tasks.md T044); nothing evaluated or applied"; }
+          return #{ source: "postgres", previous: js(s.previous, "{}"), open_alerts: js(s.open_alerts, "[]"), open_tasks: js(s.open_tasks, "[]"),
+                    observations: js(s.observations, "{}"), registered_at: js(s.registered_at, "{}") };
+        }
+        #{ source: "workload", previous: workload.previous, open_alerts: workload.open_alerts, open_tasks: workload.open_tasks,
+           observations: workload.observations, registered_at: workload.registered_at }
     next: { arcs: [ { step: sweep } ] }
 
   - step: sweep
@@ -103,16 +199,20 @@ workflow:
         mode: "{{ workload.mode }}"
         events_dir: "{{ workload.events_dir }}"
         event_files: "{{ workload.event_files }}"
+        max_event_files: "{{ workload.max_event_files }}"
+        max_events: "{{ workload.max_events }}"
         now: "{{ gate.now }}"
-        previous: "{{ workload.previous }}"
-        open_alerts: "{{ workload.open_alerts }}"
-        open_tasks: "{{ workload.open_tasks }}"
+        observations: "{{ state.observations }}"
+        previous: "{{ state.previous }}"
+        open_alerts: "{{ state.open_alerts }}"
+        open_tasks: "{{ state.open_tasks }}"
+        registered_at: "{{ state.registered_at }}"
         unreachable_clouds: "{{ workload.unreachable_clouds }}"
         safety_critical_window_minutes: "{{ workload.safety_critical_window_minutes }}"
         default_window_minutes: "{{ workload.default_window_minutes }}"
         low_battery_pct: "{{ workload.low_battery_pct }}"
+        window_minutes_by_type: "{{ workload.window_minutes_by_type }}"
         new_device_grace_minutes: "{{ workload.new_device_grace_minutes }}"
-        registered_at: "{{ workload.registered_at }}"
         correlation_id: "{{ workload.correlation_id }}"
         out_dir: "{{ workload.out_dir }}"
     next:
