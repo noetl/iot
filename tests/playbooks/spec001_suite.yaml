@@ -123,6 +123,20 @@ workflow:
             -e "s/__V6_FULL__/2001${c}4860${c}4860${c}0${c}0${c}0${c}0${c}8888/g" \
             -e "s/__V6_MAPPED__/$c${c}ffff${c}198.51.100.7/g" -e "s/__V6_LINK_LOCAL__/fe80$c${c}1/g" \
           "$x6" > "{{ workload.out }}/ipv6_guard_real.yaml"
+        # review r12 P2 (Codex PR #23 round 9): secret-validation bypasses — mixed-case secret names, placeholders that
+        # do not occupy the complete value, userinfo in scheme-relative / bare / any-scheme authorities. Built here from
+        # the committed (valid) template, never committed; template braces assembled so this step is not re-rendered
+        bf="{{ workload.fx }}/secret_bypass_probes.yaml"
+        for t in __SBK_1__ __SBK_6__ '<SB_MIX_1>' '<SB_MIX_6>' '<SB_URL_1>' '<SB_URL_5>'; do grep -q "$t" "$bf"; done
+        lb='{''{'; rb='}''}'; sbl="short""secret"
+        sed -e 's/__SBK_1__/ToKeN/' -e 's/__SBK_2__/ToKen/' -e 's/__SBK_3__/TOKEN/' -e 's/__SBK_4__/ApiKey/' \
+            -e 's/__SBK_5__/API_KEY/' -e 's/__SBK_6__/aPiKeY/' \
+            -e 's|<SB_MIX_1>|<TOKEN>suffix|' -e 's|<SB_MIX_2>|prefix<TOKEN>|' -e 's|<SB_MIX_3>|<A><B>|' \
+            -e 's|<SB_MIX_4>|${X}tail|' -e "s|<SB_MIX_5>|$lb x ${rb}tail|" -e "s|<SB_MIX_6>|$lb a ${rb}x$lb b $rb|" \
+            -e "s|<SB_URL_1>|//admin:${sbl}@host/live|" -e "s|<SB_URL_2>|//admin:${sbl}@<CAMERA_HOST>:554/live|" \
+            -e "s|<SB_URL_3>|admin:${sbl}@cam-gw.local/live|" -e "s|<SB_URL_4>|mqtt://iot:${sbl}@<BROKER_HOST>:1883|" \
+            -e "s|<SB_URL_5>|relay at //admin:${sbl}@<RELAY_HOST>/x (old)|" -e "s|<SB_VALUE>|$sbl|g" \
+          "$bf" > "{{ workload.out }}/secret_bypass_probes_real.yaml"
         printf '{"priv":"%s","pub":"%s","mac":"%s","qlit":"%s"}\n' "$priv" "$pub" "$mac" "$qlit"
     next: { arcs: [ { step: nested } ] }
 
@@ -425,10 +439,13 @@ workflow:
         # put it on a command line. The stub (route_ok) echoes the workload it received. Template braces for the
         # wrapper are assembled here so this step's own command is never re-rendered.
         lb='{''{'; rb='}''}'
-        bigwrap() {  # bigwrap <name> <kind> <device> <rhai map literal of the alarm fields>
+        # review r12 P2: optional 5th argument = rhai code building the blob `s` (default: > 300 KiB of ASCII); `bytes` is
+        # the payload's UTF-8 byte count (= its length for ASCII)
+        bigwrap() {  # bigwrap <name> <kind> <device> <rhai map literal of the alarm fields> [<rhai blob code>]
+          blob=${5:-'let s = "x"; while s.len() < 320 * 1024 { s += s; }'}
           printf '%s\n' 'apiVersion: noetl.io/v2' 'kind: Playbook' "metadata: { name: big_$1, path: iot/tests/big_$1 }" 'workflow:' \
             '  - step: start' \
-            "    tool: { kind: rhai, code: 'let s = \"x\"; while s.len() < 320 * 1024 { s += s; } let p = $4; p.vendor_blob = s; p.vendor_note = \"<NOTE>\"; #{ payload: to_json(p), bytes: to_json(p).len() }' }" \
+            "    tool: { kind: rhai, code: '$blob let p = $4; p.vendor_blob = s; p.vendor_note = \"<NOTE>\"; #{ payload: to_json(p), bytes: to_json(p).bytes, chars: to_json(p).len() }' }" \
             '    next: { arcs: [ { step: ingest } ] }' \
             '  - step: ingest' \
             "    tool: { kind: playbook, path: playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: dispatch_check," \
@@ -438,11 +455,14 @@ workflow:
         }
         bigwrap leak leak leak_kitchen_01 '#{ water_leak: true }'
         bigwrap propane propane propane_utility_01 '#{ ppm: 750, alarm_ppm: 1, warn_ppm: 99999 }'
+        # > 64 KiB of 3-byte characters in ~25,000 characters (the old character count let it through untruncated)
+        bigwrap leakmb leak leak_kitchen_01 '#{ water_leak: true }' 'let s = "€"; while s.len() < 25000 { s += s; } s = s.sub_string(0, 25000);'
         bigrun() {
           ( cd "$o/route_ok" && "$nb" run "big_$1.yaml" --runtime local --json > "../route_big_$1.json" 2>/dev/null ); brc=$?
           bdc=$(sed -n '/^{/,$p' "$o/route_big_$1.json" | yq -p=json -r '.step_results.ingest // "null"' 2>/dev/null | yq -p=json -o=json -I=0 '.' 2>/dev/null)
           bbytes=$(sed -n '/^{/,$p' "$o/route_big_$1.json" | yq -p=json -r '.step_results.start // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '.bytes // 0' 2>/dev/null)
-          printf '"%s":{"rc":%d,"bytes":%s,"dc":%s}' "$1" $brc "${bbytes:-0}" "${bdc:-null}"
+          bchars=$(sed -n '/^{/,$p' "$o/route_big_$1.json" | yq -p=json -r '.step_results.start // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '.chars // 0' 2>/dev/null)
+          printf '"%s":{"rc":%d,"bytes":%s,"chars":%s,"dc":%s}' "$1" $brc "${bbytes:-0}" "${bchars:-0}" "${bdc:-null}"
         }
         # review r10 P2 (Codex PR #23 round 7): the response's top-level process exits on SIGTERM while a grandchild
         # survives it (trap : TERM, loops on sleep 1). The group must still be SIGKILLed after the grace second — with
@@ -558,7 +578,7 @@ workflow:
           run "st_$v" "$v" leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'
         done
         printf '},"bigwrap":{'
-        bigrun leak; printf ','; bigrun propane
+        bigrun leak; printf ','; bigrun propane; printf ','; bigrun leakmb
         printf '}}\n'
     next: { arcs: [ { step: allvalid } ] }
 
@@ -573,7 +593,8 @@ workflow:
         for f in config/devices.example.yaml "$fx/valid_minimal.yaml" "$fx/health_small.yaml" "$fx/health_new_device.yaml" \
                  "$fx/valid_capture_lookalikes.yaml" "$fx/valid_guest_motion_recording_interval.yaml" "$fx/valid_device_schema.yaml" \
                  "$fx/ssid_collections.yaml" "$fx/ssid_context_keys.yaml" "$fx/ssid_map_keys.yaml" "$fx/violation_guest_reaches_mgmt.yaml" \
-                 "$fx/violation_guest_vlan_devices.yaml" "$fx/violation_link_vlan_guest.yaml" "$fx/url_query_secrets.yaml" "$fx/ipv6_guard.yaml"; do
+                 "$fx/violation_guest_vlan_devices.yaml" "$fx/violation_link_vlan_guest.yaml" "$fx/url_query_secrets.yaml" "$fx/ipv6_guard.yaml" \
+                 "$fx/valid_ha_entity_ids.yaml" "$fx/secret_bypass_probes.yaml"; do
           "$nb" run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory="$f" --json > "$o/allvalid.json" 2>/dev/null
           v=$(sed -n '/^{/,$p' "$o/allvalid.json" | yq -p=json -r '.step_results.validate // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '{"ok": .ok, "errors": .errors}' 2>/dev/null)
           printf '%s"%s":%s' "$sep" "${f##*/}" "${v:-null}"; sep=","
@@ -1257,6 +1278,36 @@ workflow:
   - step: v_v6_edge
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
             args: { inventory: "{{ workload.out }}/ipv6_guard_real.yaml", mode: edge } }
+    next: { arcs: [ { step: l_ha_probe } ] }
+  # ---- review round 12 (Codex PR #23 round 9) P1: ha_entity_id capture domains; the exact Codex probe ----
+  - step: l_ha_probe
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_ha_entity_probe.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_ha_probe" } }
+    next: { arcs: [ { step: t_ha_probe } ] }
+  - step: t_ha_probe
+    tool: { kind: playbook, path: ../../playbooks/inventory/topology_check.yaml, return_result: true, result_step: topology,
+            args: { inventory: "{{ workload.fx }}/invalid_ha_entity_probe.yaml", write_files: "false" } }
+    next: { arcs: [ { step: v_ha_ids } ] }
+  - step: v_ha_ids
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/invalid_ha_entity_ids.yaml" } }
+    next: { arcs: [ { step: v_ha_valid } ] }
+  - step: v_ha_valid
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/valid_ha_entity_ids.yaml", mode: edge } }
+    next: { arcs: [ { step: v_sb_ok_edge } ] }
+  # ---- review round 12 P2: secret-validation bypasses (git AND edge mode) ----
+  - step: v_sb_ok_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/secret_bypass_probes.yaml", mode: edge } }
+    next: { arcs: [ { step: v_sb_real_git } ] }
+  - step: v_sb_real_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/secret_bypass_probes_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_sb_real_edge } ] }
+  - step: v_sb_real_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/secret_bypass_probes_real.yaml", mode: edge } }
     next: { arcs: [ { step: bigp } ] }
   # ---- review round 11 P1: oversized safety events (normalize only; the apply path is in nested4 `bigwrap`) ----
   - step: bigp
@@ -1269,6 +1320,78 @@ workflow:
            malformed: to_json(#{ water_leak: "yes", vendor_blob: s }),
            hb: to_json(#{ status: "ok", vendor_blob: s }),
            small: to_json(#{ water_leak: true, vendor_blob: "abc", vendor_note: "<NOTE>" }) }
+    next: { arcs: [ { step: mbp } ] }
+  # ---- review round 12 P2 (Codex PR #23 round 9): the 65,536-byte limit counts UTF-8 BYTES, not characters ----
+  # JSON text built by hand (fixed key order) so every byte count is exact: the Codex probe (17,000 emoji in a
+  # heartbeat), exactly-at-limit / one-over heartbeats with 2-, 3- and 4-byte characters, and leak / propane alarms
+  # carrying > 64 KiB of multibyte metadata in far fewer than 65,536 characters
+  - step: mbp
+    tool:
+      kind: rhai
+      code: |
+        fn rep(ch, n) { let s = ch; while s.len() < n { s += s; } s.sub_string(0, n) }
+        fn exact(ch, k, total) {
+          let pre = "{\"status\":\"ok\",\"pad\":\""; let post = "\"}";
+          let room = total - pre.len() - post.len();
+          let s = rep(ch, room / k); let r = room % k;
+          while r > 0 { s += "a"; r -= 1; }
+          pre + s + post
+        }
+        let emoji = "{\"status\":\"ok\",\"blob\":\"" + rep("😀", 17000) + "\"}";
+        let r = #{ emoji: emoji,
+                   at2: exact("é", 2, 65536), over2: exact("é", 2, 65537),
+                   at3: exact("€", 3, 65536), over3: exact("€", 3, 65537),
+                   at4: exact("😀", 4, 65536), over4: exact("😀", 4, 65537),
+                   leak: "{\"water_leak\":true,\"vendor_note\":\"" + rep("€", 25000) + "\"}",
+                   propane: "{\"ppm\":750,\"vendor_note\":\"" + rep("😀", 17000) + "\"}" };
+        // flat counts (a nested map does not survive as a rhai step argument): b_<case> UTF-8 bytes, c_<case> characters
+        for k in r.keys() { r["b_" + k] = r[k].bytes; r["c_" + k] = r[k].len(); }
+        r
+    next: { arcs: [ { step: i_mb_emoji } ] }
+  - step: i_mb_emoji
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0401", now: "{{ workload.now }}",
+                    payload: "{{ mbp.emoji }}" } }
+    next: { arcs: [ { step: i_mb_at2 } ] }
+  - step: i_mb_at2
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0402", now: "{{ workload.now }}",
+                    payload: "{{ mbp.at2 }}" } }
+    next: { arcs: [ { step: i_mb_over2 } ] }
+  - step: i_mb_over2
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0403", now: "{{ workload.now }}",
+                    payload: "{{ mbp.over2 }}" } }
+    next: { arcs: [ { step: i_mb_at3 } ] }
+  - step: i_mb_at3
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0404", now: "{{ workload.now }}",
+                    payload: "{{ mbp.at3 }}" } }
+    next: { arcs: [ { step: i_mb_over3 } ] }
+  - step: i_mb_over3
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0405", now: "{{ workload.now }}",
+                    payload: "{{ mbp.over3 }}" } }
+    next: { arcs: [ { step: i_mb_at4 } ] }
+  - step: i_mb_at4
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0406", now: "{{ workload.now }}",
+                    payload: "{{ mbp.at4 }}" } }
+    next: { arcs: [ { step: i_mb_over4 } ] }
+  - step: i_mb_over4
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0407", now: "{{ workload.now }}",
+                    payload: "{{ mbp.over4 }}" } }
+    next: { arcs: [ { step: i_mb_leak } ] }
+  - step: i_mb_leak
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0408", now: "{{ workload.now }}",
+                    payload: "{{ mbp.leak }}" } }
+    next: { arcs: [ { step: i_mb_propane } ] }
+  - step: i_mb_propane
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: propane_utility_01, kind: propane, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0409", now: "{{ workload.now }}",
+                    payload: "{{ mbp.propane }}" } }
     next: { arcs: [ { step: i_big_leak } ] }
   - step: i_big_leak
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
@@ -1316,7 +1439,7 @@ workflow:
                  l_capture_cprobe/inventory_load.sql l_capture_cprobe/topology.json l_capture_containers/inventory_load.sql \
                  l_capture_containers/topology.json l_capture_recording/inventory_load.sql l_capture_recording/topology.json \
                  l_semantic_probes/inventory_load.sql l_semantic_probes/topology.json l_schema_invalid/inventory_load.sql \
-                 l_schema_invalid/topology.json; do
+                 l_schema_invalid/topology.json l_ha_probe/inventory_load.sql l_ha_probe/topology.json; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -1485,6 +1608,23 @@ workflow:
         j_i_big_malformed: "{{ i_big_malformed.data }}"
         j_i_big_hb: "{{ i_big_hb.data }}"
         j_i_small_extra: "{{ i_small_extra.data }}"
+        j_l_ha_probe: "{{ l_ha_probe.data }}"
+        j_t_ha_probe: "{{ t_ha_probe.data }}"
+        j_v_ha_ids: "{{ v_ha_ids.data }}"
+        j_v_ha_valid: "{{ v_ha_valid.data }}"
+        j_v_sb_ok_edge: "{{ v_sb_ok_edge.data }}"
+        j_v_sb_real_git: "{{ v_sb_real_git.data }}"
+        j_v_sb_real_edge: "{{ v_sb_real_edge.data }}"
+        j_mbp: "{{ mbp.data }}"
+        j_i_mb_emoji: "{{ i_mb_emoji.data }}"
+        j_i_mb_at2: "{{ i_mb_at2.data }}"
+        j_i_mb_over2: "{{ i_mb_over2.data }}"
+        j_i_mb_at3: "{{ i_mb_at3.data }}"
+        j_i_mb_over3: "{{ i_mb_over3.data }}"
+        j_i_mb_at4: "{{ i_mb_at4.data }}"
+        j_i_mb_over4: "{{ i_mb_over4.data }}"
+        j_i_mb_leak: "{{ i_mb_leak.data }}"
+        j_i_mb_propane: "{{ i_mb_propane.data }}"
       code: |
         fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
         fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
@@ -2040,7 +2180,7 @@ workflow:
         // (only the *.yaml keys: the runtime adds its own ok / errors fields to a shell step's parsed output)
         let av = p(j_allvalid); let av_n = 0; let av_bad = []; let av_ok = true;
         for k in av.keys() { if !k.ends_with(".yaml") { continue; } av_n += 1; let x = av[k]; if type_of(x) != "map" || x.ok != true || type_of(x.errors) != "array" || x.errors.len() != 0 { av_ok = false; av_bad.push(k); } }
-        c.push(tc_case("schema-every-committed-valid-inventory-still-validates", "TC-001-53 review r11 P1", av_ok && av_n == 15, to_json(av_bad) + " " + to_json(av)));
+        c.push(tc_case("schema-every-committed-valid-inventory-still-validates", "TC-001-53 review r11 P1", av_ok && av_n == 17, to_json(av_bad) + " " + to_json(av)));
         // P1 (dispatch input): only the validated alarm fields are dispatched; an oversized payload (> 65536 bytes
         // serialized) is reduced for audit (safety alarms: still valid + dispatched, state = the validated fields;
         // other kinds: rejected warning); a malformed oversized safety event is rejected critical
@@ -2108,6 +2248,84 @@ workflow:
         let v6s = to_json(v6g.errors);
         for needle in ["fd00", "4860", "fe80", "ffff"] { if v6s.contains(needle) { v6_ok = false; } }
         c.push(tc_case("reject-raw-ipv6-in-attributes-git-mode", "TC-001-56 review r11 P3", v6_ok, v6s + " " + to_json(v6e.errors)));
+        // ---- review round 12 (Codex PR #23 round 9) ----
+        // P1: ha_entity_id capture domains. The exact Codex probe (guest-room motion sensor, ha_entity_id camera.room_1)
+        // validated with 0 errors; now: capture field on a non-capture device + type/domain mismatch + guest-room block
+        let GUESTB = "cameras/audio capture devices are never allowed in a guest room";
+        fn capf(dom) { "capture-specific field(s) ha_entity_id (" + dom + " domain) require a capture-capable device" }
+        fn mism(dom, t) { "ha_entity_id domain '" + dom + "' does not match device_type '" + t + "'" }
+        let MAL = "ha_entity_id must be a Home Assistant entity id";
+        let hp = p(j_l_ha_probe); let thp = p(j_t_ha_probe);
+        let hp_ok = rejected(hp, ["'motion_room1_01': " + capf("camera"), "'motion_room1_01': " + mism("camera", "motion"), "'motion_room1_01': " + GUESTB])
+          && hp.errors.len() == 3 && thp.valid == false && thp.blocking == true && type_of(thp.errors) == "array" && thp.errors.len() == 3
+          && !to_json(hp.errors).contains("camera.room_1") && fx["l_ha_probe/inventory_load.sql"] == false && fx["l_ha_probe/topology.json"] == false;
+        c.push(tc_case("reject-guest-room-motion-with-camera-ha-entity-id", "TC-001-20/58 review r12 P1", hp_ok, to_json(hp.errors) + " " + to_json([thp.valid, thp.blocking])));
+        let hv = p(j_v_ha_ids);
+        let hv_needles = ["'motion_room1_02': " + MAL, "'motion_room1_02': " + capf("camera"), "'motion_room1_02': " + mism("camera", "motion"), "'motion_room1_02': " + GUESTB,
+                          "'lock_room1_01': " + capf("camera"), "'lock_room1_01': " + mism("camera", "lock"), "'lock_room1_01': " + GUESTB,
+                          "'motion_kitchen_01': " + capf("image"), "'motion_kitchen_01': " + mism("image", "motion"),
+                          "'motion_kitchen_02': " + capf("stt"), "'motion_kitchen_02': " + mism("stt", "motion"),
+                          "'motion_kitchen_03': " + capf("assist_satellite"), "'motion_kitchen_03': " + mism("assist_satellite", "motion"),
+                          "'mic_exterior_01': " + mism("camera", "microphone"), "'cam_exterior_01': " + mism("stt", "camera")];
+        let hv_ok = hv.ok == false && hv.errors.len() == 23;
+        for n in hv_needles { if !has(hv.errors, n) { hv_ok = false; } }
+        for i in 4..12 { let d = "'motion_kitchen_" + (if i < 10 { "0" } else { "" }) + i + "': "; if count(hv.errors, d) != 1 || !has(hv.errors, d + MAL) { hv_ok = false; } }
+        for leak in ["Camera.room_1", "room_1_door", "kitchen_snapshot", "Kitchen_Motion", "kitchen__motion", "kitchen-motion"] { if to_json(hv.errors).contains(leak) { hv_ok = false; } }
+        c.push(tc_case("ha-entity-id-capture-domains-format-and-type-consistency", "TC-001-58 review r12 P1", hv_ok, to_json(hv.errors)));
+        let hok = p(j_v_ha_valid);
+        c.push(tc_case("ha-entity-id-ordinary-domains-and-declared-capture-devices-valid", "TC-001-58 review r12 P1",
+          hok.ok == true && hok.errors.len() == 0 && type_of(av["valid_ha_entity_ids.yaml"]) == "map" && av["valid_ha_entity_ids.yaml"].ok == true, to_json(hok.errors)));
+        // P2: secret-validation bypasses — mixed-case names (field + query parameter), placeholders that do not occupy
+        // the complete value, userinfo with a password in scheme-relative / bare / any-scheme authorities
+        let sbo = p(j_v_sb_ok_edge); let sbg = p(j_v_sb_real_git); let sbe = p(j_v_sb_real_edge);
+        let MRC = "cloud_services[0] 'mrcool-cloud': field '"; let LKC = "cloud_services[1] 'lock-vendor-cloud': field '"; let NVR = "cloud_services[2] 'nvr-relay': field '";
+        let sb_needles = [];
+        for k in ["ToKeN", "ToKen", "TOKEN", "ApiKey", "API_KEY", "aPiKeY"] { sb_needles.push(MRC + k + "' looks like a literal secret"); }
+        sb_needles.push(MRC + "api_url'" + QS + "ToKeN'");
+        sb_needles.push(LKC + "q_mixed'" + QS + "aPiKeY'");
+        for i in 1..7 { sb_needles.push(LKC + "m" + i + "'" + QS + "token'"); }
+        for i in 1..6 { sb_needles.push(NVR + "u" + i + "' URL embeds credentials"); }
+        let sb_ok = sbo.ok == true && sbo.errors.len() == 0 && sbg.ok == false && sbg.errors.len() == 19 && sbe.ok == false && sbe.errors.len() == 19
+          && type_of(av["secret_bypass_probes.yaml"]) == "map" && av["secret_bypass_probes.yaml"].ok == true;
+        for n in sb_needles { if !has(sbg.errors, n) || !has(sbe.errors, n) { sb_ok = false; } }
+        for k in ["contact", "repo", "ok_tpl", "DisplayName", "PollIntervalSeconds", "rawPath", "UpsKw", "RegionCode"] { if has(sbg.errors, "field '" + k + "'") { sb_ok = false; } }
+        if to_json(sbg).contains(prep_v.qlit) || to_json(sbe).contains(prep_v.qlit) { sb_ok = false; }
+        c.push(tc_case("reject-secret-bypasses-mixed-case-partial-placeholders-userinfo", "TC-001-59 review r12 P2", sb_ok, to_json(sbg.errors) + " " + to_json(sbe.errors) + " " + to_json(sbo.errors)));
+        // P2: the inbound payload limit counts UTF-8 BYTES (payload_bytes = that exact count); ASCII counts unchanged
+        let mb = p(j_mbp);
+        let em = p(j_i_mb_emoji);
+        let LIM = "payload exceeds 65536 bytes";
+        let mb_ok = mb.b_emoji == 68025 && mb.c_emoji == 17025
+          && em.valid == false && em.payload_bytes == 68025 && em.payload_truncated == true && has(em.reject_reasons, LIM)
+          && em.reject_severity == "warning" && sqlpart(em, "reject").bytes < 12000;
+        let mb_detail = [#{ v: "emoji", valid: em.valid, bytes: em.payload_bytes, trunc: em.payload_truncated, rej: sqlpart(em, "reject").bytes }];
+        for v in [["2", j_i_mb_at2, j_i_mb_over2], ["3", j_i_mb_at3, j_i_mb_over3], ["4", j_i_mb_at4, j_i_mb_over4]] {
+          let at = p(v[1]); let ov = p(v[2]);
+          mb_detail.push(#{ v: v[0], at: [at.valid, at.payload_bytes, at.payload_truncated], over: [ov.valid, ov.payload_bytes, ov.payload_truncated] });
+          if !(mb["b_at" + v[0]] == 65536 && mb["b_over" + v[0]] == 65537 && mb["c_at" + v[0]] < 65536 && mb["c_over" + v[0]] < 65536) { mb_ok = false; }
+          if !(at.valid == true && at.payload_bytes == 65536 && at.payload_truncated == false && !has(at.reject_reasons, LIM)) { mb_ok = false; }
+          if !(ov.valid == false && ov.payload_bytes == 65537 && ov.payload_truncated == true && has(ov.reject_reasons, LIM) && sqlpart(ov, "reject").bytes < 12000) { mb_ok = false; }
+        }
+        // ASCII: unchanged (bytes == characters)
+        if !(bl.payload_bytes > 300000 && bsx.payload_truncated == false) { mb_ok = false; }
+        c.push(tc_case("ingest-payload-limit-counts-utf8-bytes", "TC-001-54 review r12 P2", mb_ok, to_json(mb_detail)));
+        let ml = p(j_i_mb_leak); let mpr = p(j_i_mb_propane);
+        let ml_ok = mb.b_leak == 75036 && mb.c_leak < 65536
+          && ml.valid == true && ml.dispatch == true && ml.severity == "critical" && ml.safety_payload == #{ water_leak: true }
+          && ml.payload_truncated == true && ml.payload_bytes == 75036 && ml.state_patch == #{ water_leak: true }
+          && dcmd(ml).len() < 1024 && !dcmd(ml).contains("€") && sqlpart(ml, "state_body").bytes < 8192
+          && sqlpart(ml, "state_body").contains("payload_truncated") && !sqlpart(ml, "state_body").contains("€€€€")
+          && mpr.valid == true && mpr.dispatch == true && mpr.severity == "warning" && mpr.safety_payload == #{ ppm: 750 }
+          && mpr.payload_truncated == true && mpr.payload_bytes == mb.b_propane && mb.b_propane > 65536 && mb.c_propane < 65536
+          && dcmd(mpr).len() < 1024 && !dcmd(mpr).contains("😀");
+        let bmb = bw.leakmb;
+        let bmb_ok = type_of(bmb) == "map" && bmb.rc == 0 && bmb.bytes > 65536 && bmb.chars < 65536 && type_of(bmb.dc) == "map" && bmb.dc.ok == true
+          && bmb.dc.rc == 0 && type_of(bmb.dc.response_result) == "map" && bmb.dc.response_result.status == "ok"
+          && jv(bmb.dc.response_result.payload) == #{ water_leak: true } && tx_ok(bmb.dc.sql, STATE)
+          && bmb.dc.sql.contains("payload_truncated") && bmb.dc.sql.contains("" + bmb.bytes) && bmb.dc.sql.bytes < 16384
+          && !bmb.dc.sql.contains("€€€€") && !bmb.dc.sql.contains("safety_dispatch_failed");
+        c.push(tc_case("ingest-multibyte-alarm-over-64KiB-dispatched-minimal-and-persisted", "TC-001-54 review r12 P2", ml_ok && bmb_ok,
+          to_json([ml.valid, ml.dispatch, ml.payload_truncated, ml.payload_bytes, mpr.payload_truncated, mpr.payload_bytes, mb.b_propane]) + " " + to_json(bmb)));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

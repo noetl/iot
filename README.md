@@ -114,7 +114,11 @@ r11): a key that is not a documented device field is rejected (`unknown field '<
 `attributes` (scalar values only; in guest rooms only the documented guest-room keys), capture fields
 (`stream_url`, `fov_tags`, `privacy_masks`, `retention_days`, ...) only on capture devices, SSID fields only on access
 points / routers. Literal credentials in URL query parameters / fragments (`?token=` with a value other than a `<TOKEN>` placeholder) are rejected in both modes,
-raw IPv6 addresses in git mode (2001:db8::/32 allowed).
+raw IPv6 addresses in git mode (2001:db8::/32 allowed). Review r12: secret names are matched in any letter case
+(`ToKeN`, `aPiKeY`), a placeholder must be the whole value (`<TOKEN>suffix` is a literal), a `user:password@` in any
+URL authority (also scheme-relative `//…`) is rejected, and `ha_entity_id` must be a valid Home Assistant entity id —
+a `camera.*` / `image.*` / `stt.*` / `assist_satellite.*` id makes the device a capture device (blocked in guest
+rooms). Inbound event payloads are limited to 65,536 UTF-8 bytes.
 
 Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
 `default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes;

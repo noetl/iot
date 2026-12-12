@@ -162,7 +162,10 @@ def check_subscriptions() -> int:
 
 
 # --- secret / real-data scan -------------------------------------------------
-PLACEHOLDER = re.compile(r"^(<[^<>]+>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
+# review r12 P2 (Codex PR #23 round 9): a placeholder must occupy the COMPLETE value — one <...> (no `<A><B>`, no
+# prefix / suffix), one {{ ... }} template (no `{{ a }}x{{ b }}`), one ${VAR} / $VAR
+PLACEHOLDER = re.compile(r"^(<[^<>]+>|\{\{(?:(?!\}\}).)*\}\}|gsm://\S+|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*"
+                         r"|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
 # Secret-key vocabulary: the SAME rule as `is_secret_key` in playbooks/inventory/inventory_validate.yaml (keep the two
 # in sync; selftest_scanner() pins it). The key is snake-cased first (wifiPassword -> wifi_password, api-key -> api_key).
 SECRET_FRAGMENTS = (
@@ -196,14 +199,36 @@ def snake(key: str) -> str:
     return "".join(out).lower().replace("-", "_")
 
 
-def is_secret_key(key: str) -> bool:
-    s = snake(key)
-    if s == "credential_alias":
-        return False
-    if any(f in s for f in SECRET_FRAGMENTS):
-        return True
+SEPARATORS = re.compile(r"[-_. ]+")
+# fragments too short to match ACROSS a camelCase word boundary in the lower-case form (rawPath -> rawpath holds `wpa`):
+# there they only count at the start or end of a separator-delimited part
+SHORT_FRAGMENTS = frozenset({"psk", "wpa", "pwd"})
+
+
+def key_forms(key: str) -> tuple[str, str]:
+    """Review r12 P2 (Codex PR #23 round 9): BOTH forms of a name are compared — the camel-to-snake form
+    (wifiPassword -> wifi_password) and the plain lower-case form with separators (- _ . space) normalised to `_`
+    (ToKeN -> token, aPiKeY -> apikey; the snake form of those is to_ke_n / a_pi_ke_y and matched nothing)."""
+    return SEPARATORS.sub("_", snake(key)), SEPARATORS.sub("_", key.lower())
+
+
+def _secret_form(s: str, lower: bool) -> bool:
+    parts = s.split("_")
+    for f in SECRET_FRAGMENTS:
+        if lower and f in SHORT_FRAGMENTS:
+            if any(p.startswith(f) or p.endswith(f) for p in parts):
+                return True
+        elif f in s:
+            return True
     # run-together `*pass` tokens (adminpass, wifipass, rootPass) but not bypass / compass; pw / pin / passwd parts
-    return any(p in SECRET_PARTS or (p.endswith("pass") and p not in NOT_PASS) for p in s.split("_"))
+    return any(p in SECRET_PARTS or (p.endswith("pass") and p not in NOT_PASS) for p in parts)
+
+
+def is_secret_key(key: str) -> bool:
+    sn, lo = key_forms(key)
+    if sn == "credential_alias" or lo in ("credential_alias", "credentialalias"):
+        return False
+    return _secret_form(sn, False) or _secret_form(lo, True)
 
 
 def is_ssid_key(key: str) -> bool:
@@ -223,7 +248,16 @@ IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
 # `v1.0.0.1` / `V10.20.30.40`: a version token (a lone v/V right before the quad), not an address
 IPV4_VERSION_PREFIX = re.compile(r"(?:^|[^A-Za-z0-9_])[vV]$")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
-RTSP_CRED = re.compile(r"rtsps?://[^/\s:@]+:[^/\s@]+@", re.I)
+# Review r12 P2 (Codex PR #23 round 9): userinfo with a PASSWORD in any URL authority — every scheme (http, https,
+# ftp, mqtt, amqp, postgres, rtsp, ...) and scheme-relative `//authority` (start of text or after a non-word,
+# non-`/` `:` character) — and the unambiguous bare form `user:password@host` followed by a path or a port. The
+# password part may be a complete placeholder (<...>, ${...}, {{...}}, REDACTED). E-mail addresses, `user@host` and
+# ssh remotes (`git@host:org/repo`) have no password and are not reported. Same rule as userinfo_problems in
+# playbooks/inventory/inventory_validate.yaml (which, at runtime, rejects ANY userinfo in a `scheme://` or `//`
+# authority).
+URL_AUTHORITY = re.compile(r"(?:(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*:|(?<![A-Za-z0-9_/:.\-]))//([^/\s?#\"'`]*)")
+BARE_USERINFO = re.compile(r"(?<![A-Za-z0-9_.~+\-/:@])[A-Za-z][A-Za-z0-9_.~\-]*:([^\s/@:]+)@"
+                           r"(?:[A-Za-z0-9][A-Za-z0-9.\-]*|<[^<>\s]+>)(?=:\d{1,5}(?!\d)|/)")
 DOC_PREFIXES = ((192, 0, 2), (198, 51, 100), (203, 0, 113))  # RFC 5737 documentation ranges, as octets
 DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
 # IPv6 candidates: hex groups with >= 2 colons, validated with ipaddress (MACs and clock times are not valid IPv6)
@@ -233,7 +267,7 @@ IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,
 # SAME rule as query_secret_params in playbooks/inventory/inventory_validate.yaml (keep both in sync): a secret-named
 # parameter (is_secret_key vocabulary + QUERY_SECRET_NAMES + *_sig / *_signature; case-insensitive, '-' read as '_',
 # percent-decoded) whose value is not an approved placeholder is reported by NAME, never by value.
-QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%\[\]-]{1,64})=([^&#;?\s\"'`]*)")
+QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%\[\]-]{1,64})=(\{\{.*?\}\}[^&#;?\s\"'`]*|[^&#;?\s\"'`]*)")
 QUERY_SECRET_NAMES = frozenset({
     "key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd",
     "pwd", "credential", "credentials", "bearer", "secret", "password"})
@@ -242,18 +276,46 @@ FIELD_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def is_secret_param(name: str) -> bool:
-    n = snake(unquote(name)).replace("[]", "").replace(".", "_")
-    return bool(n) and (is_secret_key(n) or n in QUERY_SECRET_NAMES or n.endswith(("_sig", "_signature")))
+    raw = unquote(name).replace("[]", "")
+    if not raw:
+        return False
+    return is_secret_key(raw) or any(n in QUERY_SECRET_NAMES or n.endswith(("_sig", "_signature")) for n in key_forms(raw))
+
+
+# a COMPLETE placeholder (review r12 P2): exactly one <...>, ${...} or {{ ... }} occupying the whole value
+FULL_PLACEHOLDER = re.compile(r"^(<[^<>]+>|\$\{[^{}]+\}|\{\{(?:(?!\}\}).)*\}\}|gsm://\S+)$")
+
+
+def is_full_placeholder(s: str) -> bool:
+    return bool(FULL_PLACEHOLDER.match(s)) or s.lower() == "redacted"
 
 
 def is_query_placeholder(value: str) -> bool:
-    """Approved placeholder values: empty, <...>, ${...}, {{ ... }}, gsm://..., REDACTED, example- / placeholder- /
-    dummy- prefixes (percent-decoded first)."""
+    """Approved placeholder values: empty, <...>, ${...}, {{ ... }}, gsm://..., REDACTED — each occupying the
+    COMPLETE value (review r12 P2: `<TOKEN>suffix`, `${X}tail`, `<A><B>` are literals) — and the example- /
+    placeholder- / dummy- prefixes (percent-decoded first)."""
     s = unquote(value).strip()
-    if not s or s.startswith(("${", "{{", "gsm://")) or (s.startswith("<") and s.find(">") > 1):
+    if not s or is_full_placeholder(s):
         return True
-    low = s.lower()
-    return low == "redacted" or low.startswith(QUERY_PLACEHOLDER_PREFIXES)
+    return s.lower().startswith(QUERY_PLACEHOLDER_PREFIXES)
+
+
+def userinfo_problems(line: str) -> list[str]:
+    out = []
+    for m in URL_AUTHORITY.finditer(line):
+        auth = m.group(1)
+        at = auth.rfind("@")
+        if at < 0 or ":" not in auth[:at]:
+            continue
+        pw = auth[:at].split(":", 1)[1]
+        if pw and not is_full_placeholder(unquote(pw)):
+            out.append("URL with embedded credentials (user:password@ in the authority; use a credential alias)")
+            return out
+    for m in BARE_USERINFO.finditer(line):
+        if not is_full_placeholder(unquote(m.group(1))):
+            out.append("user:password@host with a literal password (use a credential alias)")
+            return out
+    return out
 
 
 def query_secret_params(line: str) -> list[str]:
@@ -342,8 +404,7 @@ def scan_line(line: str, alias_ok: frozenset = frozenset(), multiline: bool = Fa
             out.append(ssid_message(key))
     if TOKEN_SHAPES.search(line):
         out.append("string looks like a real credential/token")
-    if RTSP_CRED.search(line):
-        out.append("rtsp:// URL with embedded credentials")
+    out += userinfo_problems(line)
     for name in query_secret_params(line):
         out.append(f"literal credential in URL query/fragment parameter `{name}` (use <PLACEHOLDER>, ${{VAR}} or a gsm:// alias)")
     for m in IPV4.finditer(line):
@@ -751,7 +812,38 @@ def selftest_scanner() -> int:
     bad += ["notes: " + ":".join(["fd00", "", "1"]), "ip6: " + ":".join(["2001", "4860", "", "1"]),
             "m: " + ":".join(["", "", "ffff", q(198, 51, 100, 7)]), "u: http://[" + ":".join(["fd00", "", "1"]) + "]:80/live",
             "z: " + ":".join(["fe80", "", "1"]) + "%eth0", "f: " + ":".join(["2001", "4860", "4860", "0", "0", "0", "0", "8888"])]
+    # review r12 P2 (Codex PR #23 round 9): (a) mixed-case secret names — the snake form of `ToKeN` is `to_ke_n`, so
+    # names are ALSO compared lower-cased with separators normalised; (b) a placeholder must occupy the COMPLETE value;
+    # (c/d) userinfo with a password in ANY authority: every scheme, scheme-relative `//`, bare `user:pass@host/path`
+    bad += [
+        f"ToKeN: {lit}", f"  - {{ service_id: x, ToKeN: {lit} }}", f"ToKen: {lit}", f"TOKEN: {lit}", f"ApiKey: {lit}",
+        f"API_KEY: {lit}", f"aPiKeY: {lit}", f"PsK: {lit}", f"WiFiPaSsWoRd: {lit}", f"Api-KEY: {lit}",
+        f"u: https://<MRCOOL_HOST>/v1?ToKeN={lit}", f"u: {host}/x?aPiKeY={lit}", f"u: {host}/x?TOKEN={lit}",
+        f"u: {host}/x?Api.Key={lit}",
+        "u: https://<H>/a?token=<TOKEN>suffix", "u: https://<H>/a?token=prefix<TOKEN>", "u: https://<H>/a?token=<A><B>",
+        "u: https://<H>/a?token=${X}tail", "u: https://<H>/a?token={{ x }}tail", "u: https://<H>/a?token={{ a }}x{{ b }}",
+        "u: https://<H>/a?token={{x}}tail&page=1", "u: https://<H>/a#access_token=<A>x",
+        "token: '{{ a }}x{{ b }}'", "token: <TOKEN>suffix", "token: prefix<TOKEN>", "token: '<A><B>'", "token: '${X}tail'",
+        "token: '{{ x }}tail'",
+        f"u: //admin:{lit}@host/live", f"stream: http://admin:{lit}@<CAM_HOST>/live", f"u: https://viewer:{lit}@<H>/x",
+        f"u: ftp://ops:{lit}@<H>/pub", f"u: mqtt://iot:{lit}@<BROKER_HOST>:1883", f"u: amqp://svc:{lit}@<H>:5672/vh",
+        f"dsn: postgres://iot:{lit}@<DB_HOST>:5432/iot", f"u: rtsp://admin:{lit}@<CAM_HOST>:554/s1",
+        f'"url": "//admin:{lit}@<CAM_HOST>/live"', f"see (//admin:{lit}@<H>/x) here", f"u: admin:{lit}@cam-gw.local/live",
+        f"u: admin:{lit}@<CAM_HOST>:554/live", f"u: https://admin:<A>x@<H>/live",
+    ]
     good = [
+        # review r12 P2: mixed-case NON-secret names, complete placeholders, e-mail / user@host / ssh remotes without a
+        # password, placeholder passwords in an authority
+        "DisplayName: <NAME>", "PollIntervalSeconds: 60", "rawPath: /v1/units", "UpsKw: 3", "RegionCode: <REGION>",
+        "swPath: /x", "drawPanel: 1", "HopsKey: 3", "SpinRate: 2", "ByPassive: 1",
+        "u: https://<H>/a?token=<TOKEN>", "u: https://<H>/a?api_key={{ secret.k }}&x=1", "u: https://<H>/a?sig=${SIG}",
+        "u: https://<H>/a?password=REDACTED&key=example-key", "u: https://<H>/a?ToKeN=<TOKEN>", "token: '{{ secret.x }}'",
+        "token: '${TOKEN}'", "token: <TOKEN>",
+        "contact: ops@example.com", "mailto:ops@example.com", "repo: git@<GIT_HOST>:org/repo.git", "u: https://user@<H>/x",
+        "u: ssh://git@<GIT_HOST>/org/repo", "u: http://<USER>:<PASS>@<HOST>/live", "u: //cam:${CAM_PASS}@<HOST>/x",
+        "u: rtsp://<USER>:<PASSWORD>@<CAM_HOST>:554/s1", "u: https://user:REDACTED@<H>/x", "u: https://u:{{secret.p}}@<H>/x",
+        "time 12:30 at home", "image@sha256:<DIGEST>", "u: http://<HOST>//double/slash@2x.png", "user@host",
+        "admin:pw@host", "ratio 16:9@60hz",
         "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
         'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
         "spin_rate: 3", 'ip: "2001:db8::10"', "time: 04:15:00", 'mac: "aa:bb:cc:00:01:01"', "pin:",

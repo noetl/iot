@@ -55,6 +55,14 @@
 #       capture_* names, codec / path / file below `recording`); audio_alarm (a local siren) is not capture.
 #     * credentials in URL QUERY parameters / FRAGMENTS (P2): rejected in both modes, parameter named, value never shown
 #     * raw IPv6 in any value / key (P3, git mode; the check_repo.py rule): allowed 2001:db8::/32, ::1, ::
+#   - review r12 (Codex PR #23 round 9):
+#     * ha_entity_id (P1): a Home Assistant entity id <domain>.<object_id> (lower-case letters, digits, single
+#       underscores; object id may be a <PLACEHOLDER>). Capture domains camera / image / stt / assist_satellite are
+#       capture evidence whatever the device_type (capability required, blocked in guest rooms) and must fit the
+#       declared type (camera / image: video-capable, stt / assist_satellite: audio-capable; never a non-capture type)
+#     * secrets (P2): names checked camel-to-snake AND lower-cased with separators normalised (ToKeN, aPiKeY);
+#       placeholders must occupy the COMPLETE value (<TOKEN>suffix, ${X}tail, {{ x }}tail are literals); any userinfo
+#       in a scheme:// or scheme-relative // authority, and a bare <user>:<password>@<host>/path, is rejected
 # Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
 apiVersion: noetl.io/v2
 kind: Playbook
@@ -211,25 +219,43 @@ workflow:
           }
           out.to_lower()
         }
-        fn is_secret_key(k) {
-          if type_of(k) != "string" { return false; }
+        // separators - _ . space (runs) -> one '_' (key_forms / SEPARATORS in tests/check_repo.py)
+        fn norm_seps(s) {
+          let o = ""; let sep = false;
+          for c in s.chars() {
+            if c == '-' || c == '_' || c == '.' || c == ' ' { if !sep { o += "_"; } sep = true; } else { o += c; sep = false; }
+          }
+          o
+        }
+        // review r12 P2 (Codex PR #23 round 9): a name is checked in BOTH forms — camel-to-snake (wifiPassword ->
+        // wifi_password) AND plain lower case with separators normalised (ToKeN -> token, aPiKeY -> apikey; their snake
+        // form to_ke_n / a_pi_ke_y matched nothing). In the lower-case form the short fragments psk / wpa / pwd only
+        // count at the start or end of a part (rawPath -> rawpath is not `wpa`).
+        fn secret_form(s, lower) {
+          let parts = s.split("_");
           // same vocabulary as SECRET_FRAGMENTS / SECRET_PARTS in tests/check_repo.py (keep both in sync)
-          let s = snake(k); s.replace("-", "_");
-          if s == "credential_alias" { return false; }
           for frag in ["passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key",
                        "accesskey", "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code",
                        "lockcode", "credential", "otp_seed", "client_key", "bearer",
                        // Zigbee / Z-Wave / Thread / BLE key material
                        "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode",
                        "link_key", "linkkey"] {
-            if s.contains(frag) { return true; }
+            if lower && (frag == "psk" || frag == "wpa" || frag == "pwd") {
+              for p in parts { if p.starts_with(frag) || p.ends_with(frag) { return true; } }
+            } else if s.contains(frag) { return true; }
           }
-          for part in s.split("_") {
+          for part in parts {
             if ["pw", "pin", "pincode", "passwd"].contains(part) { return true; }
             // run-together `*pass` (pass, adminpass, wifipass, rootpass) but not bypass / compass
             if part.ends_with("pass") && part != "bypass" && part != "compass" { return true; }
           }
           false
+        }
+        fn is_secret_key(k) {
+          if type_of(k) != "string" { return false; }
+          let sn = norm_seps(snake(k)); let lo = norm_seps(k.to_lower());
+          if sn == "credential_alias" || lo == "credential_alias" || lo == "credentialalias" { return false; }
+          secret_form(sn, false) || secret_form(lo, true)
         }
         // review r11 P2 (Codex PR #23 round 8): credentials in URL QUERY parameters and FRAGMENTS. Every `name=value`
         // after a `?` or `#` (separators & ; ?, so form-encoded fields inside a fragment count too) is checked: a
@@ -254,22 +280,104 @@ workflow:
           }
           out
         }
+        // review r12 P2 (Codex PR #23 round 9): a placeholder must occupy the COMPLETE value — exactly one <...>, ${...}
+        // or {{ ... }} (no prefix / suffix: <TOKEN>suffix, prefix<TOKEN>, <A><B>, ${X}tail, {{ x }}tail, {{ a }}x{{ b }}
+        // are literals), a gsm:// reference or REDACTED (FULL_PLACEHOLDER in tests/check_repo.py)
+        fn is_full_placeholder(s) {
+          let lb = "{" + "{"; let rb = "}" + "}";
+          if s.len() == 0 { return false; }
+          if is_angle(s) { return true; }
+          if s.starts_with("${") && s.ends_with("}") && s.len() > 3 {
+            let inner = s.sub_string(2, s.len() - 3);
+            return !(inner.contains("{") || inner.contains("}"));
+          }
+          if s.starts_with(lb) && s.ends_with(rb) && s.len() >= 4 {
+            let inner = s.sub_string(2, s.len() - 4);
+            return !(inner.contains(rb) || inner.ends_with("}"));
+          }
+          if s.starts_with("gsm://") && s.len() > 6 && !s.contains(" ") { return true; }
+          s.to_lower() == "redacted"
+        }
         fn is_query_placeholder(v) {
           let s = v; s.trim();
-          if s.len() == 0 || s.starts_with("${") || s.starts_with("{" + "{") || s.starts_with("gsm://") { return true; }
-          if s.starts_with("<") && s.index_of(">") > 1 { return true; }
+          if s.len() == 0 || is_full_placeholder(s) { return true; }
           let l = s.to_lower();
-          if l == "redacted" { return true; }
           for pre in ["example-", "example_", "placeholder-", "placeholder_", "dummy-", "dummy_"] { if l.starts_with(pre) { return true; } }
           false
         }
         fn is_secret_param(name) {
-          let n = snake(name); n.replace("-", "_"); n.replace("[]", ""); n.replace(".", "_");
-          if n.len() == 0 { return false; }
-          if is_secret_key(n) { return true; }
-          if ["key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd", "pwd",
-              "credential", "credentials", "bearer", "secret", "password"].contains(n) { return true; }
-          n.ends_with("_sig") || n.ends_with("_signature")
+          let raw = name; raw.replace("[]", "");
+          if raw.len() == 0 { return false; }
+          if is_secret_key(raw) { return true; }
+          // both name forms (review r12 P2): ?ToKeN= / ?SID= / ?X-Amz-Signature=
+          for n in [norm_seps(snake(raw)), norm_seps(raw.to_lower())] {
+            if ["key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd", "pwd",
+                "credential", "credentials", "bearer", "secret", "password"].contains(n) { return true; }
+            if n.ends_with("_sig") || n.ends_with("_signature") { return true; }
+          }
+          false
+        }
+        // review r12 P2 (Codex PR #23 round 9): USERINFO in an authority. (1) Every `scheme://authority` AND
+        // scheme-relative `//authority` (at the start of the value or after a character that is not a word character,
+        // '/', '.', '-'): ANY '@' in the authority (up to / ? # or whitespace) is rejected, as before for scheme://.
+        // (2) The unambiguous bare form `user:password@host` followed by a path or a port (cam-gw.local/live,
+        // <CAM_HOST>:554/live): rejected unless the password is a complete placeholder. E-mail addresses, `user@host`
+        // and ssh remotes (`git@host:org/repo`) have no password and stay valid. (userinfo_problems in
+        // tests/check_repo.py: the static scanner reports a PASSWORD in any authority.)
+        fn authority_has_userinfo(v) {
+          let pos = v.index_of("//");
+          while pos >= 0 {
+            let ok = pos == 0;
+            if pos > 0 {
+              let pc = v[pos - 1];
+              ok = pc == ':' || !(is_word(pc) || pc == '/' || pc == '.' || pc == '-');
+            }
+            if ok {
+              let auth = v.sub_string(pos + 2);
+              for sep in ["/", "?", "#", " ", "\t"] { let k = auth.index_of(sep); if k >= 0 { auth = auth.sub_string(0, k); } }
+              if auth.contains("@") { return true; }
+            }
+            pos = v.index_of("//", pos + 2);
+          }
+          false
+        }
+        fn bare_userinfo(v) {
+          let cs = v.to_chars(); let n = cs.len();
+          let a = v.index_of("@");
+          while a > 0 {
+            // the password part, back to the ':' (no whitespace / '/' / '@' / ':' inside)
+            let i = a - 1;
+            while i >= 0 && !(cs[i] == ':' || cs[i] == '/' || cs[i] == '@' || cs[i] == ' ' || cs[i] == '\t') { i -= 1; }
+            if i >= 0 && cs[i] == ':' && i < a - 1 {
+              let upart = v.sub_string(i + 1, a - i - 1);
+              // user: [A-Za-z][A-Za-z0-9_.~-]*, not glued to a word / URL character on its left
+              let j = i - 1;
+              while j >= 0 && (is_word(cs[j]) || cs[j] == '.' || cs[j] == '~' || cs[j] == '-') { j -= 1; }
+              let us = j + 1;
+              let user_ok = us < i && ((cs[us] >= 'a' && cs[us] <= 'z') || (cs[us] >= 'A' && cs[us] <= 'Z'))
+                            && (j < 0 || !(is_word(cs[j]) || ['.', '~', '+', '-', '/', ':', '@'].contains(cs[j])));
+              // host: [A-Za-z0-9][A-Za-z0-9.-]* or <PLACEHOLDER>, then '/' or ':<digits>'
+              let h = a + 1; let host_ok = false;
+              if h < n && cs[h] == '<' {
+                let e = h + 1; while e < n && cs[e] != '>' && cs[e] != '<' && cs[e] != ' ' { e += 1; }
+                if e < n && cs[e] == '>' && e > h + 1 { h = e + 1; host_ok = true; }
+              } else if h < n && (is_digit(cs[h]) || (cs[h] >= 'a' && cs[h] <= 'z') || (cs[h] >= 'A' && cs[h] <= 'Z')) {
+                while h < n && (is_digit(cs[h]) || (cs[h] >= 'a' && cs[h] <= 'z') || (cs[h] >= 'A' && cs[h] <= 'Z') || cs[h] == '.' || cs[h] == '-') { h += 1; }
+                host_ok = true;
+              }
+              let tail_ok = false;
+              if host_ok && h < n {
+                if cs[h] == '/' { tail_ok = true; }
+                else if cs[h] == ':' {
+                  let d = h + 1; while d < n && is_digit(cs[d]) { d += 1; }
+                  tail_ok = d > h + 1 && d <= h + 6;
+                }
+              }
+              if user_ok && tail_ok && !is_full_placeholder(pct_decode(upart)) { return true; }
+            }
+            a = v.index_of("@", a + 1);
+          }
+          false
         }
         fn query_secret_params(v) {
           let names = [];
@@ -304,12 +412,8 @@ workflow:
             }
           }
           if v.contains("eyJ") && v.split(".").len() >= 3 && v.len() >= 40 { p.push("looks like a JWT; use a credential alias"); }
-          let at = v.index_of("://");
-          if at > 0 {
-            let auth = v.sub_string(at + 3);
-            let slash = auth.index_of("/");
-            if slash >= 0 { auth = auth.sub_string(0, slash); }
-            if auth.contains("@") { p.push("URL embeds credentials (user:password@); use a credential alias"); }
+          if v.contains("@") && (authority_has_userinfo(v) || bare_userinfo(v)) {
+            p.push("URL embeds credentials (user:password@); use a credential alias");
           }
           p
         }
@@ -543,6 +647,28 @@ workflow:
           if in_rec && (["url", "urls", "uri", "uris", "codec", "codecs", "path", "paths", "file", "files"].contains(s) || media_token(parts)) { return true; }
           false
         }
+        // review r12 P1 (Codex PR #23 round 9): Home Assistant entity ids. HA defines an entity id as
+        // `<domain>.<object_id>`, each part lower-case letters, digits and underscores, not starting or ending with '_'
+        // and without '__' (homeassistant.core.valid_entity_id); in git the object id (or the whole id) may be a
+        // <PLACEHOLDER>. ha_domain returns the TRIMMED, LOWER-CASED domain even of a malformed id, so `Camera.room_1`
+        // is still read as capture evidence (fail closed).
+        fn ha_part_ok(x) {
+          if x.len() == 0 || x.starts_with("_") || x.ends_with("_") || x.contains("__") { return false; }
+          for c in x.chars() { if !((c >= 'a' && c <= 'z') || is_digit(c) || c == '_') { return false; } }
+          true
+        }
+        fn ha_entity_ok(v) {
+          if is_angle(v) { return true; }
+          let dot = v.index_of(".");
+          if v.len() > 255 || dot <= 0 { return false; }
+          let obj = v.sub_string(dot + 1);
+          ha_part_ok(v.sub_string(0, dot)) && (ha_part_ok(obj) || is_angle(obj))
+        }
+        fn ha_domain(v) {
+          let dot = v.index_of(".");
+          if dot <= 0 { return ""; }
+          let d = v.sub_string(0, dot); d.trim(); d.to_lower()
+        }
         fn is_rtsp_value(x) {
           if type_of(x) != "string" { return false; }
           let lx = x.to_lower();
@@ -624,6 +750,15 @@ workflow:
         let LINK_MEDIA = ["ethernet", "poe", "wifi", "zigbee", "zwave", "usb", "wired", "wan", "thread", "ble"];
         let ROOM_KINDS = ["guest_room", "common", "utility", "exterior", "staff"];
         let CAPTURE_TYPES = ["camera", "doorbell_camera", "microphone"];
+        // Home Assistant CAPTURE domains (review r12 P1, Codex PR #23 round 9): an ha_entity_id in one of these domains is
+        // capture evidence WHATEVER the device_type. camera = live video, image = still images (snapshots); stt =
+        // speech-to-text, which consumes microphone audio; assist_satellite = a voice satellite with a microphone.
+        // NOT capture (output or derived data only): tts (speech output), media_player (playback), wake_word (an
+        // audio-processing service, not a device), event / binary_sensor (motion, sound-level or doorbell-press
+        // events carry no media). A new HA capture domain is added HERE and in data-model.md.
+        let HA_VIDEO_DOMAINS = ["camera", "image"];
+        let HA_AUDIO_DOMAINS = ["stt", "assist_satellite"];
+        let HA_CAPTURE_DOMAINS = HA_VIDEO_DOMAINS + HA_AUDIO_DOMAINS;
         // Controlled device-type vocabulary (review r4 P2): an unknown or misspelled type (webcam, camra, ...) is an error,
         // so the guest-room capture ban cannot be bypassed by naming. A new type is added here deliberately, together
         // with its capture class (CAPTURE_TYPES) when it records video/audio. Any device may also declare
@@ -837,6 +972,25 @@ workflow:
             // error, so the guest-room ban cannot be dodged by picking another device_type.
             let capable = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
             let cap_fields = capture_fields(d, "", false, [], VLAN_NAMES + meta.vlans);
+            // review r12 P1 (Codex PR #23 round 9): ha_entity_id format + capture domain. A capture-domain entity id is a
+            // capture field (capability required, guest room blocks) AND must fit the declared type: camera / image
+            // need video capture (camera, doorbell_camera or captures_video: true), stt / assist_satellite audio capture
+            // (microphone, doorbell_camera or captures_audio: true); a non-capture device_type never fits. Only the
+            // domain (a constant from HA_CAPTURE_DOMAINS) is named; the entity id itself is never echoed.
+            let ha = d.ha_entity_id;
+            let ha_dom = "";
+            if type_of(ha) == "string" {
+              if !ha_entity_ok(ha) { errs.push([l, "ha_entity_id must be a Home Assistant entity id <domain>.<object_id> (lower-case letters, digits and single underscores, not starting or ending with '_'; the object id may be a <PLACEHOLDER>)"]); }
+              ha_dom = ha_domain(ha);
+            }
+            if HA_CAPTURE_DOMAINS.contains(ha_dom) {
+              cap_fields.push("ha_entity_id (" + ha_dom + " domain)");
+              let t = d.device_type;
+              let fits = if !CAPTURE_TYPES.contains(t) { false }
+                         else if HA_VIDEO_DOMAINS.contains(ha_dom) { t == "camera" || t == "doorbell_camera" || d.captures_video == true }
+                         else { t == "microphone" || t == "doorbell_camera" || d.captures_audio == true };
+              if !fits { errs.push([l, "ha_entity_id domain '" + ha_dom + "' does not match device_type " + show(t) + " (camera / image entities need a camera, doorbell_camera or captures_video: true; stt / assist_satellite entities a microphone, doorbell_camera or captures_audio: true)"]); }
+            }
             // the capture-specific SCHEMA fields count as capture evidence whatever their name matching says (review r11:
             // retention_days on a motion sensor)
             for k in CAPTURE_FIELDS { if type_of(d[k]) != "()" && !cap_fields.contains(k) { cap_fields.push(k); } }

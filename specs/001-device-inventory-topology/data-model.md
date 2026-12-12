@@ -58,8 +58,9 @@ valid at all. `inventory_load` stores every non-column field in `iot.device.attr
 | `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
 | `device_type` | yes | controlled vocabulary (unknown/misspelled types are validation errors): edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera, doorbell_camera, microphone. New types are added to `DEVICE_TYPES` in inventory_validate.yaml together with their capture class |
 | `captures_video`, `captures_audio` | no | booleans; `true` makes any device a capture device |
+| `ha_entity_id` | no | (review r12 P1 = Codex PR #23 round 9) a Home Assistant entity id `<domain>.<object_id>` as HA defines it: lower-case letters, digits and underscores, no leading / trailing `_`, no `__` (the object id, or the whole id, may be a `<PLACEHOLDER>`); anything else is an error (the id is never echoed). **Capture domains** — `camera` (live video), `image` (still images / snapshots), `stt` (speech-to-text: consumes microphone audio), `assist_satellite` (voice satellite with a microphone) — are capture evidence whatever the `device_type`; the domain is read trimmed and lower-cased, so `Camera.room_1` is both malformed and capture. A capture-domain id requires a capture-capable device (else the capture-field error), blocks the load in a guest room, and must fit the declared type: `camera` / `image` → camera, doorbell_camera or `captures_video: true`; `stt` / `assist_satellite` → microphone, doorbell_camera or `captures_audio: true`; a non-capture `device_type` never fits (`ha_entity_id domain '<d>' does not match device_type '<t>'`). NOT capture domains (output or derived data only): `tts` (speech output), `media_player` (playback), `wake_word` (an audio-processing service, not a device), `event`, `binary_sensor`, `sensor` (motion / sound-level / doorbell-press events carry no media), and every other domain (`lock`, `climate`, `valve`, …). A new HA capture domain is added to `HA_VIDEO_DOMAINS` / `HA_AUDIO_DOMAINS` in inventory_validate.yaml and here |
 | capture evidence (defence in depth) | no | Besides the schema check above, the capture-evidence scan runs over the whole entry (unknown fields included). Review r11 adds the generic containers `capture(s)`, `media_capture(s)`, `media`, `recorder(s)`, the `capture_` / `media_capture_` / `recorder_` prefixes and codec / path / file keys below a bare `recording(s)` map. (review r9 P1) `stream_url`, `rtsp_url`, `rtmp_url`, `hls_url`, `mjpeg_url`, `webrtc_url`, `onvif_url`, `snapshot_url`, `video_url`, `audio_url`, `camera_url`, `fov_tags`, `privacy_masks`, `record_video/audio`, any key with a `camera_` / `video_` / `audio_` / `rtsp_` / `rtmp_` / `stream_` / `snapshot_` / `mic_` / `microphone_` / `webcam_` / `cctv_` / `nvr_` / `dvr_` / `onvif_` / `intercom_` / `doorbell_camera_` prefix or a `_stream_url` / `_rtsp_url` / `_snapshot_url` / `_video_url` / `_audio_url` / `_camera_url` suffix (whatever the value), and any `rtsp://` / `rtsps://` / `rtmp://` value. (review r10 P1) A BARE capture container — `camera(s)`, `video(s)`, `audio`, `microphone(s)`, `mic(s)`, `stream(s)`, `rtsp`, `rtmp`, `webcam(s)`, `cctv`, `nvr`, `dvr`, `snapshot(s)`, `onvif`, `intercom`, `doorbell_camera`, `ip_camera`, `livestream`, `live_view`, `hls`, `mjpeg`, `webrtc`, `footage`, or a `*_camera(s)` / `*_microphone(s)` / `*_mic` / `*_webcam` name — when it holds something (non-empty map / list / string, `true`, a number; `null` / `false` / `""` / `[]` / `{}` are not evidence), e.g. `camera: {url: <CAMERA_STREAM_URL>}`. (review r10 P2) Recording keys only when about media: `recording_*` / `*_recording(s)` with a media token (url, uri, stream, video, audio, clip, footage, camera, rtsp, snapshot, mic, microphone, media) and url / uri / media-named keys below a bare `recording(s)` map; `recording_interval_seconds`, `recording_mode`, `recording_retention_days`, `recordings: {interval_seconds}` are NOT evidence. Matching: keys normalised (camelCase → snake_case, `-` → `_`, case-insensitive), whole names / prefixes / suffixes only — never substrings (`upstream`, `micro_usb`, `event_stream_topic` are fine); at any depth in maps and lists; a VLAN name (vocabulary or declared) as a direct key of a `*vlan*` map (e.g. `ssid_by_vlan.cameras`) is a network name, its contents are still scanned. Allowed ONLY on capture-capable devices (capture type or a `captures_*: true` flag): anywhere else a validation error |
-| `room_id` | yes | declared room; zone is derived from the room. Capture devices — capture evidence = camera / doorbell_camera / microphone type, `captures_video`/`captures_audio: true`, OR any capture-specific field (review r9 P1: `device_type: motion` + `stream_url` counts) — never in a `guest_room` (Constitution III): validation error, the load is rejected. (A safety device on the guest VLAN only alerts, it never blocks.) |
+| `room_id` | yes | declared room; zone is derived from the room. Capture devices — capture evidence = camera / doorbell_camera / microphone type, `captures_video`/`captures_audio: true`, OR any capture-specific field (review r9 P1: `device_type: motion` + `stream_url` counts) OR a capture-domain `ha_entity_id` (review r12 P1: `camera.*`, `image.*`, `stt.*`, `assist_satellite.*`) — never in a `guest_room` (Constitution III): validation error, the load is rejected. (A safety device on the guest VLAN only alerts, it never blocks.) |
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
 | `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
@@ -89,6 +90,29 @@ Review r11 P2 (Codex PR #23 round 8): **credentials in URL query parameters and 
 `session`, `sessionid`, `session_id`, `sid`, `pass`, `passwd`; case-insensitive, `-` read as `_`, percent-decoded — and
 whose value is not an approved placeholder (empty, `<…>`, `${…}`, `{{ … }}`, `gsm://…`, `REDACTED`, `example-` /
 `placeholder-` / `dummy-` prefixes). The message names the parameter, never the value.
+
+Review r12 P2 (Codex PR #23 round 9), the same in the runtime validator and `tests/check_repo.py`:
+
+- **Both name forms.** A field name or query / fragment parameter name is compared against the secret vocabulary in
+  its camel-to-snake form (`wifiPassword` → `wifi_password`) AND in plain lower case with `-` `_` `.` space normalised
+  to `_` (`ToKeN` → `token`, `aPiKeY` → `apikey`, `PsK` → `psk`, `WiFiPaSsWoRd` → `wifipassword`; their snake forms
+  `to_ke_n` / `a_pi_ke_y` matched nothing). In the lower-case form the short fragments `psk`, `wpa`, `pwd` count only
+  at the start or end of a part, so camelCase words that merely run together (`rawPath`, `swPath`, `UpsKw`) are not
+  secrets. `credential_alias` / `CredentialAlias` stays the one exempt name.
+- **Complete placeholders.** An approved placeholder occupies the WHOLE value: exactly one `<…>` (no `<` / `>` inside),
+  one `${…}`, one `{{ … }}` (no `}}` inside), a `gsm://…` reference or `REDACTED`. `<TOKEN>suffix`, `prefix<TOKEN>`,
+  `<A><B>`, `${X}tail`, `{{ x }}tail`, `{{ a }}x{{ b }}` are literals. The `example-` / `placeholder-` / `dummy-`
+  prefix rule for query values is unchanged. (At runtime a secret-NAMED field is rejected with any non-empty value,
+  placeholders included, as before.)
+- **Userinfo in an authority.** Runtime: ANY userinfo (`…@`) in a `scheme://authority` or a scheme-relative
+  `//authority` (at the start of a value or after a character that is not a word character, `/`, `.`, `-`; the
+  authority ends at `/ ? #` or whitespace) is rejected — `//admin:<lit>@host/live` was missed before. The bare form
+  `user:password@host` is rejected only where unambiguous: a letter-initial user, a non-empty password, and a host
+  (`name.domain` or `<PLACEHOLDER>`) followed by a path `/` or a `:port`, unless the password is a complete
+  placeholder. E-mail addresses, `user@host` without a password and ssh remotes (`git@host:org/repo`) are not
+  credentials. `tests/check_repo.py` reports a PASSWORD in any authority — every scheme (http, https, ftp, mqtt, amqp,
+  postgres, rtsp, …), `//authority` and the bare form — with the same placeholder exemption for the password part
+  (this replaces the old RTSP-only rule; a `rtsp://<USER>:<PASSWORD>@…` placeholder URL is now allowed there).
 
 Review r11 P3: **raw IPv6** in any string / list / map value or key is rejected in git mode, the same rule as
 `tests/check_repo.py`: a run of hex digits / `:` / `.` with at least two colons, not glued to a word character, that
@@ -261,11 +285,13 @@ payload (vendor metadata of any size) is never forwarded. The serialized dispatc
 construction (asserted: if exceeded, the dispatch fails closed via a non-existent response path → `safety_dispatch_failed`,
 event still persisted). noetl 9.20 accepts a child's workload only via `--payload` / `--set` (`-i` does not reach the
 workload; there is no stdin / file form), so the bound — not a temp file — keeps the command line far below ARG_MAX.
-Inbound payloads are bounded too: a serialized payload longer than 65536 characters is never stored or forwarded as
+Inbound payloads are bounded too: a serialized payload larger than 65536 BYTES of UTF-8 is never stored or forwarded as
 received — a well-formed `leak` / `propane` event keeps only its validated field (still valid, still dispatched; the
 event row carries `payload_truncated: true`, `payload_bytes`), every other oversized event (non-safety kinds, malformed
-safety events) is rejected (`payload exceeds 65536 bytes`, the `rejected` row keeps the first 4096 characters; a
-malformed safety event stays critical).
+safety events) is rejected (`payload exceeds 65536 bytes`, the `rejected` row keeps at most the first 4096 bytes, cut on
+a character boundary; a malformed safety event stays critical). Review r12 P2 (Codex PR #23 round 9): the limit and
+`payload_bytes` count UTF-8 bytes (Rhai `.bytes`), not characters — 17,000 emoji are 68,025 bytes (rejected), not 17,025
+characters; ASCII payloads keep the same count.
 
 ## 5. Playbook inputs and results (local runtime)
 

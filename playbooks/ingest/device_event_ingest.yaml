@@ -72,9 +72,10 @@
 #       {water_leak: true}) + device id, correlation id and the trusted thresholds — never the event payload. The
 #       dispatch argument is <= 1024 characters by construction (asserted; beyond it the dispatch fails closed). noetl
 #       9.20 takes a child's workload only from --payload / --set (no stdin / file form), hence the bound.
-#     * bounded inbound payload (P1): > 65536 characters of serialized JSON is never stored or forwarded as received:
+#     * bounded inbound payload (P1): > 65536 bytes of serialized JSON is never stored or forwarded as received:
 #       a well-formed leak / propane event keeps only its validated field (valid, dispatched, event row marked
-#       payload_truncated / payload_bytes); any other oversized event is rejected (`payload exceeds ...`).
+#       payload_truncated / payload_bytes); any other oversized event is rejected (`payload exceeds ...`). The limit and
+#       payload_bytes count UTF-8 BYTES of the serialized payload (review r12 P2), not characters.
 #     * fail-closed result shape (P1): the response's final result must be an OBJECT with an explicit ok signal —
 #       `status` in the allowlist, or `ok: true` when `status` is absent. A scalar / array / number / boolean / null is
 #       `result_not_object`, a map without status and ok (`{}`, `{valve: closed}`) is `no_ok_status`.
@@ -269,16 +270,20 @@ workflow:
         // alarm from a well-formed device id is dispatched even when its timestamp is invalid or > 300 s in the future
         // (clock skew / broken metadata must never prevent the shutoff); only the iot.device state update is rejected.
         let dispatch = alarm && id_ok;
-        // review r11 P1 (Codex PR #23 round 8): BOUNDED inbound payload. A serialized payload longer than
-        // MAX_PAYLOAD_CHARS (65536 characters of JSON) is never stored or forwarded as received: a well-formed safety
+        // review r11 P1 (Codex PR #23 round 8): BOUNDED inbound payload. A serialized payload larger than
+        // MAX_PAYLOAD_BYTES (65536 bytes of UTF-8 JSON) is never stored or forwarded as received: a well-formed safety
         // event keeps ONLY its validated alarm field (leak: water_leak, propane: ppm) — still valid, still dispatched,
         // the event row marked payload_truncated / payload_bytes for audit — and any other oversized event (non-safety
-        // kinds, malformed safety events) is rejected (`payload exceeds ...`; the rejected row keeps the first 4096
-        // characters as before). The alarm decision above was taken on the validated fields only.
-        let MAX_PAYLOAD_CHARS = 65536;
+        // kinds, malformed safety events) is rejected (`payload exceeds ...`; the rejected row keeps at most the first
+        // 4096 bytes). The alarm decision above was taken on the validated fields only.
+        // review r12 P2 (Codex PR #23 round 9): the limit counts UTF-8 BYTES, not characters. Rhai `.len()` counts
+        // characters (17,000 emoji = 68,026 bytes reported as 17,035 and let through); `.bytes` is the exact UTF-8 byte
+        // length of the serialized payload (1 / 2 / 3 / 4 bytes per code point, O(1) on the string), so ASCII payloads
+        // keep the same count and a 65 KiB input costs nothing extra
+        let MAX_PAYLOAD_BYTES = 65536;
         let raw_in = workload.payload;
-        let payload_bytes = (if type_of(raw_in) == "string" { raw_in } else { to_json(raw_in) }).len();
-        let payload_truncated = payload_bytes > MAX_PAYLOAD_CHARS;
+        let payload_bytes = (if type_of(raw_in) == "string" { raw_in } else { to_json(raw_in) }).bytes;
+        let payload_truncated = payload_bytes > MAX_PAYLOAD_BYTES;
         if payload_truncated {
           if safety && !malformed_safety { payload = if kind == "leak" { #{ water_leak: payload.water_leak } } else { #{ ppm: payload.ppm } }; }
           else { payload = #{}; }
@@ -292,7 +297,7 @@ workflow:
         for m in malformed { reasons.push("malformed safety event: " + m); }
         if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date, year 0001-9999 also in UTC)"); }
         if future { reasons.push("ts is more than 300 s in the future (clock skew): not applied to device state"); }
-        if payload_truncated && !(safety && !malformed_safety) { reasons.push("payload exceeds " + MAX_PAYLOAD_CHARS + " bytes (serialized JSON): not applied"); }
+        if payload_truncated && !(safety && !malformed_safety) { reasons.push("payload exceeds " + MAX_PAYLOAD_BYTES + " bytes (serialized JSON, UTF-8): not applied"); }
         // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
         let ts_raw = if type_of(workload.ts) == "string" { workload.ts } else { "" };
         let corr = if ok_corr(workload.correlation_id) { workload.correlation_id } else { "ingest-" + sha256_hex(to_json(workload.payload) + ts_raw).sub_string(0, 16) };
@@ -306,7 +311,12 @@ workflow:
         let ts = if ts_ok && !future { iso_ms(t_ms) } else { () };
         let raw = workload.payload;
         let raw_s = if type_of(raw) == "string" { raw } else { to_json(raw) };
-        if raw_s.len() > 4096 { raw_s = raw_s.sub_string(0, 4096); }
+        // at most 4096 BYTES of the raw payload in a rejected row (review r12 P2: characters could be 4 bytes each);
+        // cut on character boundaries, at most a few passes (each removes >= a quarter of the excess)
+        if raw_s.bytes > 4096 {
+          raw_s = raw_s.sub_string(0, 4096);
+          while raw_s.bytes > 4096 { let cut = (raw_s.bytes - 4096) / 4; raw_s = raw_s.sub_string(0, raw_s.len() - (if cut < 1 { 1 } else { cut })); }
+        }
         // rejected events: a malformed safety event, or a valid safety ALARM whose state update was rejected (bad /
         // future timestamp, bad device id), is critical (event + one open alert per device and kind, counted); any
         // other rejection stays a warning event
