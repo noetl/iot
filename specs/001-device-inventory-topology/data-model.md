@@ -19,7 +19,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices. Assumed set (2026-12-10): MRCOOL and the lock vendor only, revisit with #18 |
 | `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct, new_device_grace_minutes}` | windows: positive finite numbers; `low_battery_pct` in (0, 100] (same rule for the health_evaluate workload overrides); FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise. `new_device_grace_minutes`: non-negative number, 0 disables (owner decision 2026-12-11: tunable; proposed default 1440 = 24 h); negative / non-numeric / boolean → validation error naming `health_policy.new_device_grace_minutes`, value not echoed |
 | `devices` | see below | exactly one `device_type: edge_box` |
-| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links. Device→device links must form a directed tree: the edge box has no parent link, a device has at most one parent link, only edge_box / router / switch / access_point / zigbee_coordinator / zwave_controller / io_module may be a parent (an end device as parent = reversed link), no parent cycles, and every device's parent chain must end at the edge box (disconnected components are rejected) — all validation errors |
+| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links. `vlan` = access link (one VLAN), `vlans` = trunk list: a `vlans` list is only allowed when both ends are edge_box / router / switch / access_point (an end-device link with `vlans` is a validation error), and a link may not set both. A device's own `vlan` that contradicts its uplink's access `vlan` is a validation error (load blocked). Device→device links must form a directed tree: the edge box has no parent link, a device has at most one parent link, only edge_box / router / switch / access_point / zigbee_coordinator / zwave_controller / io_module may be a parent (an end device as parent = reversed link), no parent cycles, and every device's parent chain must end at the edge box (disconnected components are rejected) — all validation errors |
 
 ### Device entry
 
@@ -39,7 +39,7 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
 | `heartbeat_window_minutes` | no | per-device override of the policy |
 | `power` | no | battery, mains, poe, usb |
-| `install_date` | no | `YYYY-MM-DD` (month 1–12, day 1–31) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
+| `install_date` | no | a real calendar date `YYYY-MM-DD` (month lengths and leap years checked, the same rules as the RFC 3339 parser in health_evaluate: `2026-02-31`, `2026-04-31`, `2025-02-29` are errors, `2028-02-29` is valid) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
 | anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
 
 Secret fields — any field named like password/secret/token/api_key/psk/lock_code/pin with a value (placeholders
@@ -55,7 +55,10 @@ the value.
   nodes are never on a LAN path. A reversed link, a second parent, a cycle or a chain that does not end at the edge
   box (including a device with no parent link at all) is a validation error (not reachability), so `NO_PATH_TO_EDGE`
   below can no longer occur for a valid inventory; it is kept as a defensive check.
-- Effective VLAN: own `vlan`, else inherited from the parent (`vlan_inherited: true`).
+- Effective VLAN (node `vlan`, `vlan_source`): the access `vlan` of the device's uplink link (`link`) first, else its own
+  `vlan` (`own`), else inherited from the parent (`parent`, `vlan_inherited: true`). The guest-VLAN safety/camera rules
+  below use this effective VLAN, so a device patched into the guest VLAN is flagged even when it inherits or declares
+  another VLAN (a contradicting own `vlan` is rejected by validation).
 - Violations (fail the topology, logged as `segmentation_violation` events on load):
 
 | Code | Severity | Condition |
@@ -138,9 +141,15 @@ ignored (`event_input.ignored.{bad_ts,future,future_observation,bad_observation}
 | `maintenance_task` | e.g. replace battery | partial unique `(device_id, kind) WHERE status = 'open'` |
 | `event` | append-only log (mirrored to EHDB) | — |
 
-Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `device_added`, `device_updated`,
-`room_change`, `device_deactivated`, `segmentation_violation`, `health_transition`, `alert_raised`,
-`alert_escalated`, `alert_resolved`, `task_opened`, `task_closed`. Inventory-level events use `device_id = 'inventory'`.
+Event kinds written by spec 001 (all only on the `apply=true` path, which has not yet run against a database — T031/T033):
+`inventory_load`, `device_added`, `device_updated`, `room_change`, `device_deactivated`, `segmentation_violation`,
+`health_transition`, `alert_raised`, `alert_escalated`, `alert_resolved`, `task_opened`, `task_closed`, and from
+`device_event_ingest.yaml` the event's own kind or `rejected` (severity `critical` for a malformed safety event,
+else `warning`). Inventory-level events use `device_id = 'inventory'`. **Planned, not yet implemented:**
+`inventory_load_rejected` (tasks.md T016a — a rejected load currently only fails the run and writes nothing).
+
+Alert kinds: `device_offline`, `segmentation_violation`, and `malformed_safety_event` (ingest: one open critical alert
+per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per malformed event).
 
 ## 5. Playbook inputs and results (local runtime)
 
@@ -151,7 +160,7 @@ Event kinds written by spec 001: `inventory_load`, `inventory_load_rejected`, `d
 | `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
 | `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply`, `confirm_apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
 | `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply`, `confirm_apply` | `sweep` → the `evaluate` result |
-| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply) | `normalize` → `{valid, reject_reasons, ts (UTC), now, sql, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied |
+| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, dispatch, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info |
 | `device_event_ingest_subscribe.yaml` (DRAFT) | event fields from the subscription message | calls `device_event_ingest.yaml` with `apply: "true"` and `pg_auth: pg_iot` hard-coded after binding |
 
 Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,

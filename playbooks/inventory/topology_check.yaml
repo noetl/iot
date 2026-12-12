@@ -9,8 +9,11 @@
 # Result of `topology`: { ok, valid, edge_box, nodes, links, violations, warnings, alerts, blocking, mermaid, errors }
 #   - links are DIRECTED: `from` = child, `to` = parent towards the edge box (review r4 P2; inventory_validate rejects a
 #     parent for the edge box, multiple parents and cycles). path = the parent chain from the device to the edge box.
-#   - every device needs a path to the edge box (NO_PATH_TO_EDGE) and exactly one VLAN, own or inherited from its
-#     parent coordinator/IO module (NO_VLAN)
+#   - every device needs a path to the edge box (NO_PATH_TO_EDGE) and exactly one effective VLAN (NO_VLAN): the access
+#     `vlan` of its uplink link first, else its own `vlan`, else inherited from its parent coordinator/IO module
+#     (node.vlan_source = link | own | parent). The guest-VLAN safety/camera rules use this effective VLAN.
+#     inventory_validate rejects (blocking) an own vlan contradicting the uplink's access vlan, and trunk `vlans` lists
+#     on links whose ends are not infrastructure (edge_box / router / switch / access_point) (review r6 P2).
 #   - capture devices (camera / doorbell_camera / microphone types, or captures_video / captures_audio: true) on the
 #     guest VLAN => CAMERA_ON_GUEST_VLAN
 #   - alerts carry alert_key = code, plus ":<vlan>" for network-wide violations (one alert per violation)
@@ -148,15 +151,36 @@ workflow:
           let maxh0 = 0; for id in ids { if id in hops && hops[id] > maxh0 { maxh0 = hops[id]; } }
           for h in 0..(maxh0 + 1) { for id in ids { if id in hops && hops[id] == h { order.push(id); } } }
         }
-        let vlan_of = #{}; let inherited = #{};
+        // effective VLAN (review r6 P2): the device's access/uplink link `vlan` first (where it is actually patched
+        // in), then its own `vlan`, then the parent's. inventory_validate rejects an own vlan that contradicts the
+        // access-link vlan and trunk `vlans` lists on end-device links, so the link and the declaration agree here.
+        fn uplink_vlan(id, up, link_of) {
+          if !(id in up) { return (); }
+          let p = up[id];
+          let k = if id < p { id + "|" + p } else { p + "|" + id };
+          if !(k in link_of) { return (); }
+          let l = link_of[k];
+          if type_of(l.vlan) == "string" { l.vlan } else { () }
+        }
+        let vlan_of = #{}; let inherited = #{}; let vsrc = #{};
         for id in order {
           let own = by_id[id].vlan;
+          let lv = uplink_vlan(id, up, link_of);
           let p = parent[id];
           let pv = if type_of(p) == "string" { vlan_of[p] } else { () };
-          vlan_of[id] = if type_of(own) == "string" { own } else { pv };
-          inherited[id] = type_of(own) != "string" && type_of(vlan_of[id]) == "string";
+          if type_of(lv) == "string" { vlan_of[id] = lv; vsrc[id] = "link"; }
+          else if type_of(own) == "string" { vlan_of[id] = own; vsrc[id] = "own"; }
+          else { vlan_of[id] = pv; vsrc[id] = if type_of(pv) == "string" { "parent" } else { () }; }
+          inherited[id] = vsrc[id] == "parent";
         }
-        for id in ids { if !(id in vlan_of) { vlan_of[id] = by_id[id].vlan; inherited[id] = false; } }
+        for id in ids {
+          if !(id in vlan_of) {
+            let lv = uplink_vlan(id, up, link_of);
+            vlan_of[id] = if type_of(lv) == "string" { lv } else { by_id[id].vlan };
+            vsrc[id] = if type_of(lv) == "string" { "link" } else if type_of(by_id[id].vlan) == "string" { "own" } else { () };
+            inherited[id] = false;
+          }
+        }
         let nodes = [];
         // order: by hops then id; unreachable last
         let ordered = [];
@@ -169,7 +193,7 @@ workflow:
           if id in hops { let cur = id; path.push(cur); while type_of(parent[cur]) == "string" { cur = parent[cur]; path.push(cur); } }
           let room = if d.room_id in rooms { rooms[d.room_id] } else { #{} };
           nodes.push(#{ id: id, kind: "device", device_type: d.device_type, room_id: d.room_id, zone_id: room.zone_id,
-                        protocol: d.protocol, vlan: vlan_of[id], vlan_inherited: inherited[id],
+                        protocol: d.protocol, vlan: vlan_of[id], vlan_inherited: inherited[id], vlan_source: vsrc[id],
                         trunk_vlans: if type_of(d.trunk_vlans) == "array" { d.trunk_vlans } else { [] },
                         safety_critical: d.safety_critical == true, monitored: d.monitored != false,
                         cloud_dependency: d.cloud_dependency, heartbeat_window_minutes: d.heartbeat_window_minutes,

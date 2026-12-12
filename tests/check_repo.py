@@ -15,6 +15,11 @@
   key is checked — block scalars (`|`, `>`), lists and nested mappings included (review r5 P2). A generic
   `credential:` alias is allowed only where NoETL resolves it: `workflow[*].tool.auth.credential` in a Playbook, with a
   plain alias id. Other text files are scanned line by line, with the same rule for block scalars / flow collections.
+  A collection embedded anywhere on a line (`{"api_key": ["..."]}` in markdown, comments, fixtures) is extracted
+  (balanced brackets, quotes respected) and parsed; every leaf must be a placeholder, and an unparseable or unclosed
+  embedded collection under a secret-named key fails closed (review r6 P2).
+- SSIDs (SC-004): any value under an SSID-named key (ssid, wifi_ssid, ssid_guest, wifiSsid, ...) must be a
+  placeholder: <...>, ${...}, {{ ... }}, example-/placeholder-/dummy- prefixed names or REDACTED (structural + line).
   A built-in self-test pins the scanner on bad/good samples built at run time.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
@@ -166,12 +171,14 @@ SECRET_FRAGMENTS = (
 SECRET_PARTS = {"pw", "pin", "pincode", "passwd"}
 NOT_PASS = ("bypass", "compass")
 # `key: value` / `key = value` / `"key": "value"` pairs anywhere on a line (YAML block + flow, JSON, env/shell)
-KV = re.compile(r"""(?:^|[\s{,\[(])["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=](?![:=/])[ \t]*("[^"]*"|'[^']*'|[^\s,}\]#]*)""")
+KV = re.compile(r"""(?:^|[\s{,\[(`])["'`]?([A-Za-z][A-Za-z0-9_-]*)["'`]?\s*[:=](?![:=/])[ \t]*("[^"]*"|'[^']*'|[^\s,}\]#`]*)""")
 # values that are not secret material: empty, YAML null/bool, block scalar markers, nested flow collections
 NON_SECRET_VALUES = re.compile(r"^(|null|~|true|false|\||>|[\[{(].*)$", re.I)
 # `credential: ha_token` names an alias the runtime resolves: allowed ONLY at workflow[*].tool.auth.credential of a
 # Playbook (structural scan) and only as a plain lower-case alias id; anywhere else it is a secret-named key
 ALIAS_VALUE = re.compile(r"^[a-z][a-z0-9_]*$")
+# SSID values (SC-004): the generic placeholders plus example-/placeholder-/dummy- names and REDACTED
+SSID_PLACEHOLDER = re.compile(r"^(?:(?:example|placeholder|dummy)[-_][A-Za-z0-9_-]*|redacted)$", re.I)
 STRUCTURED_SUFFIXES = {".yaml", ".yml", ".json"}
 
 
@@ -195,6 +202,14 @@ def is_secret_key(key: str) -> bool:
     return any(p in SECRET_PARTS or (p.endswith("pass") and p not in NOT_PASS) for p in s.split("_"))
 
 
+def is_ssid_key(key: str) -> bool:
+    return "ssid" in snake(key)
+
+
+def ssid_message(key: str) -> str:
+    return f"SSID-like `{key}` with a real-looking value (use <SSID>, example-..., placeholder-... or REDACTED)"
+
+
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
@@ -211,20 +226,52 @@ def kv_message(key: str) -> str:
     return f"credential-like `{key}` with a non-placeholder value (use <PLACEHOLDER> or gsm://<GCP_PROJECT>/...)"
 
 
+def kv_matches(line: str):
+    """Every `key: value` pair, overlapping ones included: the search resumes at the START of each value, so the keys
+    inside an embedded collection (`example: {"token": ...}`) are matched too (review r6 P2)."""
+    pos = 0
+    while True:
+        m = KV.search(line, pos)
+        if not m:
+            return
+        yield m
+        pos = max(m.start(2), m.start() + 1)
+
+
 def scan_line(line: str, alias_ok: frozenset = frozenset()) -> list[str]:
     """Problems on one text line. Messages name the key, never the value. `alias_ok`: alias ids the structural pass
     saw at a validated NoETL auth location of the same file (only those may follow `credential:` on a line)."""
     out: list[str] = []
-    for m in KV.finditer(line):
-        key, val = m.group(1), m.group(2).strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1].strip()
-        if not is_secret_key(key) or NON_SECRET_VALUES.match(val) or PLACEHOLDER.match(val):
+    for m in kv_matches(line):
+        key, raw = m.group(1), m.group(2).strip()
+        secret, ssid = is_secret_key(key), is_ssid_key(key)
+        if not (secret or ssid):
             continue
-        if snake(key) == "credential" and val in alias_ok:
+        quoted = len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'"
+        val = raw[1:-1].strip() if quoted else raw
+        if not quoted and raw[:1] in "[{" and not raw.startswith("{{"):
+            # an embedded flow collection (review r6 P2): extract it (balanced, quotes respected) and check every leaf
+            verdict = embedded_collection_ok(line, m.start(2), ssid_leaves_ok if ssid and not secret else secret_leaves_ok)
+            if verdict is None:
+                # unclosed on this line: a whole-line `key: [` / `key: {` is checked as a block by block_problems
+                bm = BLOCK_KEY.match(line)
+                if bm and bm.group(3) == key:
+                    continue
+                out.append((kv_message(key) if secret else ssid_message(key)) + " (unparseable embedded collection)")
+            elif not verdict:
+                out.append((kv_message(key) if secret else ssid_message(key)) + " (embedded collection)")
             continue
-        # any non-placeholder value under a secret-named key, regardless of length (PIN 1234, short tokens)
-        out.append(kv_message(key))
+        if not quoted and NON_SECRET_VALUES.match(val):
+            continue
+        if quoted and val == "":
+            continue
+        if secret:
+            if PLACEHOLDER.match(val) or (snake(key) == "credential" and val in alias_ok):
+                continue
+            # any non-placeholder value under a secret-named key, regardless of length (PIN 1234, short tokens)
+            out.append(kv_message(key))
+        elif not is_ssid_placeholder(val):
+            out.append(ssid_message(key))
     if TOKEN_SHAPES.search(line):
         out.append("string looks like a real credential/token")
     if RTSP_CRED.search(line):
@@ -264,6 +311,60 @@ def is_placeholder_scalar(v) -> bool:
     return s == "" or bool(PLACEHOLDER.match(s))
 
 
+def is_ssid_placeholder(v) -> bool:
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return False
+    s = str(v).strip()
+    return s == "" or bool(PLACEHOLDER.match(s)) or bool(SSID_PLACEHOLDER.match(s))
+
+
+def ssid_leaves_ok(v) -> bool:
+    if isinstance(v, dict):
+        return all(ssid_leaves_ok(x) for x in v.values())
+    if isinstance(v, list):
+        return all(ssid_leaves_ok(x) for x in v)
+    return is_ssid_placeholder(v)
+
+
+def balanced_collection(line: str, start: int):
+    """The flow collection starting at line[start] ('[' or '{'), up to its matching close bracket, quotes respected;
+    None when it is not closed on this line."""
+    depth, quote, i = 0, "", start
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return line[start:i + 1]
+        i += 1
+    return None
+
+
+def embedded_collection_ok(line: str, start: int, leaves_ok):
+    """True / False for a parsed embedded collection, None when it is unclosed on the line. Unparseable => False
+    (fail closed)."""
+    sub = balanced_collection(line, start)
+    if sub is None:
+        return None
+    try:
+        val = yaml.safe_load(sub)
+    except yaml.YAMLError:
+        return False
+    return leaves_ok(val)
+
+
 def secret_leaves_ok(v) -> bool:
     if isinstance(v, dict):
         return all(secret_leaves_ok(x) for x in v.values())
@@ -292,6 +393,10 @@ def structural_problems(doc) -> tuple[list[str], set[str]]:
         if isinstance(node, dict):
             for k, v in node.items():
                 kp = path + (k,)
+                if isinstance(k, str) and is_ssid_key(k) and not is_secret_key(k):
+                    if not ssid_leaves_ok(v):
+                        problems.append(ssid_message(dotted(kp)) + " (structural)")
+                    continue
                 if isinstance(k, str) and is_secret_key(k):
                     if snake(k) == "credential" and is_auth_alias_location(doc, kp) and isinstance(v, str) \
                             and ALIAS_VALUE.match(v):
@@ -316,8 +421,11 @@ BLOCK_START = re.compile(r"^([|>][+-]?[0-9]?\s*(#.*)?|[\[{].*|#.*)?$")
 
 def block_problems(lines: list[str], i: int) -> list[str]:
     m = BLOCK_KEY.match(lines[i])
-    if not m or not is_secret_key(m.group(3)):
+    if not m or not (is_secret_key(m.group(3)) or is_ssid_key(m.group(3))):
         return []
+    secret = is_secret_key(m.group(3))
+    msg = kv_message if secret else ssid_message
+    leaves_ok = secret_leaves_ok if secret else ssid_leaves_ok
     rest = m.group(4) or ""
     if not BLOCK_START.match(rest):
         return []  # a plain scalar: scan_line's KV rule handles it
@@ -331,9 +439,9 @@ def block_problems(lines: list[str], i: int) -> list[str]:
     try:
         doc = yaml.safe_load("\n".join([head] + block))
     except yaml.YAMLError:
-        return [kv_message(m.group(3)) + " (unparseable block value)"]
+        return [msg(m.group(3)) + " (unparseable block value)"]
     val = doc.get(m.group(3)) if isinstance(doc, dict) else None
-    return [] if secret_leaves_ok(val) else [kv_message(m.group(3)) + " (block/collection value)"]
+    return [] if leaves_ok(val) else [msg(m.group(3)) + " (block/collection value)"]
 
 
 def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
@@ -397,6 +505,17 @@ def selftest_scanner() -> int:
         ('{"auth": {"client_secret": ["%s"]}}' % v, True), (f"pin: {40 + 2}\n", True),
         (f"secret_block: |\n  {v}\n", False), (f"api_key:\n  - {v}\n", False), (f"token: [<A>, {v}]\n", False),
         (f"  - lock_code: >\n      {v}\n", False), (f"psk: {{inner: {v}}}\n", False),
+        # review r6 P2: collections embedded in non-YAML text (JSON in markdown, comments, fixtures) — exact probes
+        ('{"api_key": ["not-a-placeholder"]}\n', False), ('{"token": {"inner": "not-a-placeholder"}}\n', False),
+        ('See `{"api_key": ["not-a-placeholder"]}` in the log.\n', False),
+        ('# example: {"token": {"inner": "not-a-placeholder"}}\n', False),
+        ('    payload = {"client_secret": [1, {"x": "%s"}]}\n' % v, False), ('{"api_key": "[%s]"}\n' % v, False),
+        ('{"token": {"inner": "not-a-placeholder"\n', False), ('{"token": [unclosed: "x"}\n', False),
+        ('{"api_key": ["not-a-placeholder"]}\n', True),
+        # SC-004 SSIDs: structured and text
+        ("ssid: Ranch" + "Wifi\n", True), ("ssid: Ranch" + "Wifi\n", False), ('{"wifi_ssid": "Ranch' + 'Wifi"}\n', True),
+        ('Join `wifiSsid = Ranch' + 'Guest` first.\n', False), ("network:\n  ssid_guest: Ranch" + "Guest\n", True),
+        ('{"ssid": ["<SSID>", "Ranch' + 'Wifi"]}\n', False), ("ssid: 12345\n", True),
     ]
     good_docs = [
         (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
@@ -404,6 +523,11 @@ def selftest_scanner() -> int:
         ("secret_block: |\n  <PLACEHOLDER>\n", True), ("bypass_mode: false\npin:\n", True),
         ("secret_block: |\n  <PLACEHOLDER>\nnext: 1\n", False),
         ("api_key:\n  - <A>\n  - gsm://<GCP_PROJECT>/k\n", False), ("token: [<A>, '{{ x }}']\npin:\nother: 1\n", False),
+        ('{"api_key": ["<API_KEY>"]}\n', False), ('{"token": {"inner": "{{ secret.x }}"}}\n', False),
+        ('See `{"api_key": ["<A>", "gsm://<GCP_PROJECT>/k"]}` here.\n', False), ('token: "{{ workload.t }}"\n', False),
+        ("ssid: <GUEST_SSID>\n", True), ("ssid: <GUEST_SSID>\n", False), ("wifi_ssid: example-guest\n", False),
+        ('{"ssid": "placeholder-iot"}\n', True), ("ssid_iot: REDACTED\n", True), ('ssid: "${WIFI_SSID}"\n', False),
+        ('{"ssid": ["<A>", "example-b"]}\n', False), ("ssid:\n", True),
     ]
     for i, (text, structured) in enumerate(bad_docs):
         if not scan_text(text, structured):

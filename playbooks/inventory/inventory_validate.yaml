@@ -81,6 +81,10 @@ workflow:
         // ---------- helpers (no regex in rhai: hand-written matchers) ----------
         fn join(a, sep) { let s = ""; for (x, i) in a { if i > 0 { s += sep; } s += x; } s }
         fn is_digit(c) { c >= '0' && c <= '9' }
+        // calendar (review r6 P3): the same leap-year / month-length rules as the RFC 3339 parser in
+        // health_evaluate.yaml and device_event_ingest.yaml, so a date accepted here is a date health_evaluate can parse
+        fn leap(y) { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+        fn mdays(y, m) { if m == 2 { if leap(y) { 29 } else { 28 } } else if [4, 6, 9, 11].contains(m) { 30 } else { 31 } }
         fn is_hex(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
         fn is_id(v) {
           if type_of(v) != "string" || v.len() == 0 || v.len() > 64 { return false; }
@@ -358,6 +362,9 @@ workflow:
                             "motion", "window_contact", "energy_monitor", "camera", "doorbell_camera", "microphone"];
         // device types that may be the `to` (parent) end of a device link (review r5 P2)
         let PARENT_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller", "io_module"];
+        // network infrastructure (switch / AP / router-firewall / edge box): the only link ends that may carry a trunk
+        // `vlans` list (review r6 P2); every other link is an access link with at most one `vlan`
+        let INFRA_TYPES = ["edge_box", "router", "switch", "access_point"];
         let POWER = ["battery", "mains", "poe", "usb"];
         let SECTIONS = ["version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services", "devices",
                         "network_links", "health_policy"];
@@ -537,16 +544,20 @@ workflow:
             if type_of(inst) != "()" && !is_angle(inst) {
               let okd = type_of(inst) == "string" && inst.len() == 10;
               if okd { for (ch, i) in inst.chars() { if i == 4 || i == 7 { if ch != '-' { okd = false; } } else if !is_digit(ch) { okd = false; } } }
-              // month/day range too: a real install_date starts the new-device grace period in health_evaluate
-              if okd { let mo = parse_int(inst.sub_string(5, 2)); let dy = parse_int(inst.sub_string(8, 2)); if mo < 1 || mo > 12 || dy < 1 || dy > 31 { okd = false; } }
-              if !okd { errs.push([l, "install_date must be YYYY-MM-DD or a <PLACEHOLDER>"]); }
+              // a REAL calendar date (month lengths, leap years): install_date starts the new-device grace period in
+              // health_evaluate, whose RFC 3339 parser rejects impossible dates such as 2026-02-31 (grace silently lost)
+              if okd {
+                let yr = parse_int(inst.sub_string(0, 4)); let mo = parse_int(inst.sub_string(5, 2)); let dy = parse_int(inst.sub_string(8, 2));
+                if mo < 1 || mo > 12 || dy < 1 || dy > mdays(yr, mo) { okd = false; }
+              }
+              if !okd { errs.push([l, "install_date must be a real calendar date YYYY-MM-DD (month length and leap years checked) or a <PLACEHOLDER>"]); }
             }
             errs += scan(l, d, "", strict, ["ip", "mac", "credential_alias"]);
           }
           if dents.len() > 0 && edge_count != 1 { errs.push(["devices", "exactly one device_type: edge_box is required (found " + edge_count + ")"]); }
           // links
           let seen_pairs = #{};
-          let up = #{}; let up_idx = #{}; let multi = #{};
+          let up = #{}; let up_idx = #{}; let multi = #{}; let up_vlan = #{};
           r = entries(inv, "network_links", true); errs += r[1];
           for pair in r[0] {
             let k = pair[1];
@@ -562,7 +573,15 @@ workflow:
               let bad = type_of(k.vlans) != "array";
               if !bad { for t in k.vlans { if !vlans.contains(t) { bad = true; } } }
               if bad { errs.push([l, "vlans must be a list of declared VLANs"]); }
+              // trunks only between infrastructure devices (review r6 P2): a `vlans` list on an end-device (or cloud)
+              // link would let a sensor/camera sit on several VLANs at once, including guest
+              let ft = if type_of(k["from"]) == "string" && k["from"] in dtype { dtype[k["from"]] } else { () };
+              let tt = if type_of(k["to"]) == "string" && k["to"] in dtype { dtype[k["to"]] } else { () };
+              if !(INFRA_TYPES.contains(ft) && INFRA_TYPES.contains(tt)) {
+                errs.push([l, "vlans (a trunk list) is only allowed on infrastructure links between " + join(INFRA_TYPES, ", ") + " devices; an end-device link is an access link with a single vlan"]);
+              }
             }
+            if type_of(k.vlan) != "()" && type_of(k.vlans) != "()" { errs.push([l, "set either vlan (access link) or vlans (trunk), not both"]); }
             let a = "" + k["from"]; let b = "" + k["to"];
             let key = if a < b { a + "|" + b } else { b + "|" + a };
             if key in seen_pairs { errs.push([l, "duplicate link (also network_links[" + seen_pairs[key] + "])"]); }
@@ -573,7 +592,7 @@ workflow:
             if type_of(k["from"]) == "string" && type_of(k["to"]) == "string" && k["from"] in dev_ids && k["to"] in dev_ids && a != b {
               if a == edge_id { errs.push([l, "the edge box has no parent: links point child -> parent (towards the edge box); reverse this link"]); }
               else if a in up { if !(a in multi) { multi[a] = [up_idx[a]]; } multi[a].push(pair[0]); }
-              else { up[a] = b; up_idx[a] = pair[0]; }
+              else { up[a] = b; up_idx[a] = pair[0]; if type_of(k.vlan) == "string" { up_vlan[a] = k.vlan; } }
               // review r5 P2 (internally reversed component): only network infrastructure carries child devices. An
               // end device (sensor, lock, HVAC, camera, ...) as a parent means the link points the wrong way.
               let pt = if b in dtype { dtype[b] } else { () };
@@ -585,6 +604,12 @@ workflow:
           for pair in dents {
             let id = pair[1].device_id;
             if type_of(id) != "string" { continue; }
+            // the access link decides the effective VLAN (topology_check.yaml); a device whose own `vlan` contradicts its
+            // uplink's access `vlan` is ambiguous (e.g. declared iot, patched into guest) and blocks the load (review r6 P2)
+            let ov = pair[1].vlan;
+            if id in up_vlan && type_of(ov) == "string" && vlans.contains(ov) && up_vlan[id] != ov {
+              errs.push(["devices " + show(id), "vlan " + show(ov) + " contradicts its uplink network_links[" + up_idx[id] + "] access vlan " + show(up_vlan[id]) + "; the access link decides the effective VLAN, fix one of them"]);
+            }
             if id in multi {
               let refs = []; for i in multi[id] { refs.push("network_links[" + i + "]"); }
               errs.push(["devices " + show(id), "more than one parent link (" + join(refs, ", ") + "); links point child -> parent and must form a tree towards the edge box"]);

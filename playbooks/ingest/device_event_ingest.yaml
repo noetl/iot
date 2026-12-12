@@ -19,6 +19,19 @@
 # reject_reason, logged as a `rejected` event). Accepted timestamps are normalized to UTC (`...Z`), and last_seen_at is
 # stored as GREATEST(last_seen_at, LEAST(ts, now())), so even a clock-skewed event can never pin a device online in the
 # future. `now` (workload) exists only for local tests; with apply == "true" the system clock is always used.
+# Safety events (review r6 P1 = Codex PR #23 round 3): `propane` and `leak` are safety-critical kinds.
+#   - propane severity is computed ONLY from the trusted workload thresholds propane_warn_ppm (500) / propane_critical_ppm
+#     (1000), the same values as playbooks/safety/propane_leak_response.yaml. Event-supplied alarm_ppm / warn_ppm /
+#     critical_ppm / threshold fields are ignored, and the subscription wrapper never forwards them (the child's own
+#     workload defaults win over the caller's workload). ppm >= critical => critical, >= warn => warning; both dispatch
+#     the propane response (it closes the gas valve from warn_ppm on), with the trusted thresholds passed explicitly.
+#   - payloads are type-checked: a safety event whose payload is not a JSON object, or whose required field is missing
+#     or wrongly typed (propane: `ppm` a finite number >= 0 — a numeric STRING is malformed, never coerced; leak:
+#     `water_leak` true/false), is a MALFORMED SAFETY EVENT: valid = false, severity = critical, malformed_safety = true.
+#     With apply == "true" it is logged as a `rejected` event with severity critical AND raises/refreshes one open
+#     critical `malformed_safety_event` alert per device (details.count = how many were received). It is never
+#     downgraded to info and never silently dropped. It does not trigger a shutoff on its own (hardware / HA-local
+#     interlocks stay primary); the dedicated propane subscription is spec 005 (still open, tasks.md).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -29,6 +42,9 @@ workload:
   pg_auth: pg_iot
   apply: "false"
   now: ""                 # tests only: fixed RFC 3339 "now"; ignored when apply == "true" (system clock)
+  # trusted propane thresholds (ppm), same as propane_leak_response.yaml; never taken from an event
+  propane_warn_ppm: 500
+  propane_critical_ppm: 1000
   # Fields below come from the event (device_event_ingest_subscribe.yaml passes them from the NATS message).
   device_id: "<DEVICE_ID>"
   kind: heartbeat
@@ -126,18 +142,60 @@ workflow:
         let wn = if type_of(workload.now) == "string" { workload.now } else { "" };
         let now_ms = if workload.apply != "true" && wn != "" { ts_ms(wn) } else { ts_ms(clk) };
         if type_of(now_ms) == "()" { throw "device_event_ingest: now must be an RFC 3339 timestamp"; }
-        let allowed =["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
-        let kind = if type_of(workload.kind) == "string" { workload.kind.to_lower() } else { "" };
-        let payload = workload.payload;
-        if type_of(payload) == "string" { try { payload = parse_json(payload); } catch { payload = #{}; } }
-        if type_of(payload) != "map" { payload = #{}; }
-        let severity = "info";
-        if kind == "leak" && payload.water_leak == true { severity = "critical"; }
-        if kind == "propane" {
-          let ppm = if type_of(payload.ppm) == "i64" || type_of(payload.ppm) == "f64" { payload.ppm } else { 0 };
-          let alarm = if type_of(payload.alarm_ppm) == "i64" || type_of(payload.alarm_ppm) == "f64" { payload.alarm_ppm } else { 1000 };
-          if ppm >= alarm { severity = "critical"; }
+        // trusted configuration thresholds (workload only; a positive finite number or a plain decimal string from --set)
+        fn cfg_num(v) {
+          if type_of(v) == "i64" { return v.to_float(); }
+          if type_of(v) == "f64" { return v; }
+          if type_of(v) == "string" && v.len() > 0 && v.len() <= 12 {
+            let dots = 0;
+            for c in v.chars() { if c == '.' { dots += 1; } else if c < '0' || c > '9' { return (); } }
+            if dots <= 1 && v != "." { return parse_float(v); }
+          }
+          ()
         }
+        fn fin_num(v) { (type_of(v) == "i64") || (type_of(v) == "f64" && v - v == 0.0) }
+        let warn_ppm = cfg_num(workload.propane_warn_ppm);
+        let crit_ppm = cfg_num(workload.propane_critical_ppm);
+        if type_of(warn_ppm) != "f64" || type_of(crit_ppm) != "f64" || !(warn_ppm > 0.0) || !(crit_ppm > 0.0) || warn_ppm - warn_ppm != 0.0 || crit_ppm - crit_ppm != 0.0 || warn_ppm > crit_ppm {
+          throw "device_event_ingest: propane_warn_ppm / propane_critical_ppm must be positive numbers with warn <= critical";
+        }
+        let allowed =["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
+        let SAFETY_KINDS = ["leak", "propane"];
+        let kind = if type_of(workload.kind) == "string" { workload.kind.to_lower() } else { "" };
+        let safety = SAFETY_KINDS.contains(kind);
+        let payload = workload.payload;
+        let malformed = [];
+        if type_of(payload) == "string" {
+          let pr = ();
+          try { pr = parse_json(payload); } catch { pr = (); }
+          if type_of(pr) == "map" { payload = pr; }
+          else { if safety { malformed.push("payload is not a JSON object"); } payload = #{}; }
+        } else if type_of(payload) != "map" {
+          if safety { malformed.push("payload is not a JSON object"); }
+          payload = #{};
+        }
+        let severity = "info";
+        let ppm = ();
+        if kind == "leak" && malformed.len() == 0 {
+          if !("water_leak" in payload) { malformed.push("leak payload is missing water_leak"); }
+          else if type_of(payload.water_leak) != "bool" { malformed.push("leak payload water_leak must be true or false"); }
+          else if payload.water_leak { severity = "critical"; }
+        }
+        if kind == "propane" && malformed.len() == 0 {
+          // ONLY payload.ppm is read; alarm_ppm / warn_ppm / critical_ppm / threshold fields in the event are ignored
+          if !("ppm" in payload) { malformed.push("propane payload is missing ppm"); }
+          else if !fin_num(payload.ppm) { malformed.push("propane payload ppm must be a finite number (numeric strings are not accepted)"); }
+          else if payload.ppm < 0 { malformed.push("propane payload ppm must not be negative"); }
+          else {
+            ppm = payload.ppm;
+            let pf = if type_of(ppm) == "i64" { ppm.to_float() } else { ppm };
+            if pf >= crit_ppm { severity = "critical"; } else if pf >= warn_ppm { severity = "warning"; }
+          }
+        }
+        let malformed_safety = safety && malformed.len() > 0;
+        if malformed_safety { severity = "critical"; }
+        // propane: the response playbook acts from warn_ppm (closes gas); leak: on water_leak == true
+        let dispatch = !malformed_safety && ((kind == "leak" && severity == "critical") || (kind == "propane" && (severity == "warning" || severity == "critical")));
         let id_ok = ok_id(workload.device_id);
         let t_ms = ts_ms(workload.ts);
         let ts_ok = type_of(t_ms) != "()";
@@ -145,6 +203,7 @@ workflow:
         let reasons = [];
         if !allowed.contains(kind) { reasons.push("kind is not a known event kind"); }
         if !id_ok { reasons.push("device_id must match [a-z0-9][a-z0-9_-]{0,127}"); }
+        for m in malformed { reasons.push("malformed safety event: " + m); }
         if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date)"); }
         if future { reasons.push("ts is more than 300 s in the future (clock skew): not applied to device state"); }
         // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
@@ -159,12 +218,32 @@ workflow:
         let knd = if allowed.contains(kind) { kind } else { "unknown" };
         let ts = if ts_ok && !future { iso_ms(t_ms) } else { () };
         let raw = workload.payload;
+        let raw_s = if type_of(raw) == "string" { raw } else { to_json(raw) };
+        if raw_s.len() > 4096 { raw_s = raw_s.sub_string(0, 4096); }
+        // rejected events: a malformed safety event is critical (event + one open alert per device, counted); any other
+        // rejection stays a warning event
+        let rej_sev = if malformed_safety { "critical" } else { "warning" };
+        let raw_lit = jlit(#{ raw: raw_s, kind: knd, reject_reasons: reasons, malformed_safety: malformed_safety });
+        let rej = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
+                  "VALUES (" + lit(dev) + ", 'rejected', " + lit(rej_sev) + ", " + lit(corr) + ", now(), " + raw_lit + ");\n";
+        if malformed_safety {
+          let msg = "malformed " + knd + " safety event from " + dev + " rejected: " + reasons[0];
+          rej += "INSERT INTO iot.alert AS a (device_id, kind, alert_key, severity, status, correlation_id, message, details)\n" +
+                 "VALUES (" + lit(dev) + ", 'malformed_safety_event', " + lit(knd) + ", 'critical', 'open', " + lit(corr) + ", " + lit(msg) + ", " +
+                 jlit(#{ count: 1, reject_reasons: reasons }) + ")\n" +
+                 "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET\n" +
+                 "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reject_reasons', EXCLUDED.details->'reject_reasons'),\n" +
+                 "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
+        }
+        let safety_payload = if kind == "propane" && type_of(ppm) != "()" { #{ ppm: ppm } } else { payload };
         #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons,
            device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
-           severity: severity, correlation_id: corr, payload: payload, state_patch: patch, state_remove: remove,
+           severity: severity, malformed_safety: malformed_safety, dispatch: dispatch && reasons.len() == 0,
+           thresholds: #{ propane_warn_ppm: warn_ppm, propane_critical_ppm: crit_ppm },
+           correlation_id: corr, payload: payload, safety_payload: safety_payload, state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
                    ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
-                   raw_payload: jlit(#{ raw: if type_of(raw) == "string" { raw } else { to_json(raw) }, reject_reasons: reasons }) } }
+                   reject: rej } }
     next:
       arcs:
         - { step: upsert_state, when: "{{ workload.apply == 'true' and normalize.valid }}" }
@@ -189,8 +268,8 @@ workflow:
          WHERE device_id = {{ normalize.sql.device_id }};
     next:
       arcs:
-        - { step: dispatch_safety, when: "{{ normalize.severity == 'critical' }}" }
-        - { step: end, when: "{{ normalize.severity != 'critical' }}" }
+        - { step: dispatch_safety, when: "{{ normalize.dispatch }}" }
+        - { step: end, when: "{{ not normalize.dispatch }}" }
 
   - step: dispatch_safety
     # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
@@ -200,18 +279,22 @@ workflow:
       args:
         device_id: "{{ normalize.device_id }}"
         correlation_id: "{{ normalize.correlation_id }}"
-        payload: "{{ normalize.payload }}"
+        # only the validated reading (propane: {ppm}) and the TRUSTED thresholds, never event-supplied alarm levels
+        payload: "{{ normalize.safety_payload }}"
+        warn_ppm: "{{ normalize.thresholds.propane_warn_ppm }}"
+        critical_ppm: "{{ normalize.thresholds.propane_critical_ppm }}"
     next: { arcs: [ { step: end } ] }
 
   - step: reject
-    # invalid kind / device id / timestamp, or ts too far in the future: logged, NOT applied to iot.device
+    # invalid kind / device id / timestamp, ts too far in the future, or a malformed safety event: logged, NOT applied
+    # to iot.device. normalize.sql.reject (built and escaped in rhai) inserts the `rejected` event (critical for a
+    # malformed safety event, else warning) and, for a malformed safety event, raises/refreshes the open critical
+    # `malformed_safety_event` alert (details.count incremented per event).
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"
       command: |
-        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        VALUES ({{ normalize.sql.device_id }}, 'rejected', 'warning', {{ normalize.sql.correlation_id }}, now(),
-                {{ normalize.sql.raw_payload }});
+        {{ normalize.sql.reject }}
     next: { arcs: [ { step: end } ] }
 
   - step: end
