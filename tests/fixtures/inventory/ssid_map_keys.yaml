@@ -1,6 +1,7 @@
 # Test fixture (spec 001, TC-001-39, Codex PR #23 round 5 / review r8 P2): MAPPING KEYS below SSID-named keys are data.
-# As committed, every key below an SSID-named key is a <PLACEHOLDER>, a declared VLAN name (guest, iot) or a radio
-# band / structural name (b5, primary), so the inventory validates in git mode. The suite's `prep` step replaces the
+# As committed, every key below an SSID-named key is a <PLACEHOLDER>, a declared VLAN name directly under ssid_by_vlan
+# (guest, iot) or a radio band id directly under ssid_by_band (b5) — review r9: those are the ONLY metadata keys, each
+# in its own field — so the inventory validates in git mode. The suite's `prep` step replaces the
 # three quoted <SSID_*_KEY> tokens with names built at run time into .noetl/test/ssid_map_keys_real.yaml (git-ignored),
 # which git mode must reject (3 errors, value never echoed) and edge mode must accept:
 #   ap-guest-wing  ssid_map: {<SSID_MAP_KEY>: <IOT_SSID>}           -> a real-looking SSID used as a map KEY
@@ -43,7 +44,7 @@ devices:
     ip: 192.0.2.6
     radio:
       ssid_by_band:
-        b5: { "<SSID_NESTED_KEY>": "<IOT_SSID>", primary: "<IOT_SSID>" }
+        b5: { "<SSID_NESTED_KEY>": "<IOT_SSID>", "<GUEST_SSID>": "<GUEST_SSID>" }
     safety_critical: false
 network_links:
   - { from: ap-guest-wing, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }

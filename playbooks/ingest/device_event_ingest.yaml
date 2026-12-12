@@ -14,7 +14,8 @@
 # Spec 001 rule (kept from the review fix): a watchdog "heartbeat missing" report is NOT a sign of life — it must
 # not refresh last_seen_at; only its cloud_reachable flag is merged so the sweep can report cloud-unreachable. Any
 # other event clears a stale cloud_reachable flag unless it reports one itself.
-# Timestamps (review r5 P2): `ts` must be strict RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar date)
+# Timestamps (review r5 P2): `ts` must be strict RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar date,
+# year 0001-9999 also in UTC — review r9)
 # and at most 300 s after the ingest clock; otherwise the event is NOT applied to iot.device (valid: false,
 # reject_reason, logged as a `rejected` event). Accepted timestamps are normalized to UTC (`...Z`), and last_seen_at is
 # stored as GREATEST(last_seen_at, LEAST(ts, now())), so even a clock-skewed event can never pin a device online in the
@@ -44,18 +45,28 @@
 #     calling step and aborts the whole run (child_result() bails; step `spec.on_error` is not applied by any runtime,
 #     tool `spec.policy` is refused locally), which would have dropped the event, the state update and the critical
 #     rejection alert. So `dispatch_safety` starts the response in its OWN `noetl run` process (a shell step that
-#     always exits 0 and prints the child's exit code + JSON envelope) and `dispatch_check` classifies the outcome:
-#     ok only if exit code 0 AND envelope status "ok" AND the response's final result is not an error (status
-#     error/failed/failure, ok: false or a non-empty `error`). Otherwise `record_dispatch_failure` writes one critical
-#     `safety_dispatch_failed` event + one open critical `safety_dispatch_failed` alert per device and kind
-#     (details.count incremented per failure, details.reason / rc / response), and the run STILL continues to
-#     `upsert_state` (valid ts) or `reject` (invalid / future ts). The response still runs before any database write.
+#     always exits 0 and prints the child's exit code + JSON envelope) and `dispatch_check` classifies the outcome.
 #     The response playbook is resolved as playbooks/safety/<kind>_response.yaml relative to the working directory
 #     (the repository / edge checkout root, like config/devices.yaml) and run with `${NOETL:-noetl} run --runtime
 #     local`. DRAFT: playbooks/safety/water_leak_response.yaml and propane_leak_response.yaml are unchanged from main
 #     and do not load in the noetl 9.20 local runtime yet (scalar HTTP auth, `kind: python`); until that refactor
 #     (deferred by the owner to a separate PR under #22) every real dispatch is recorded as safety_dispatch_failed.
-#     No timeout is applied to the response process yet (tasks.md).
+#   - review r9 (Codex PR #23 round 6):
+#     * bounded response (P1, T049): the response process runs in its own process group under a portable watchdog
+#       (perl, else bash monitor mode; no GNU `timeout`) for at most `dispatch_timeout_s` (trusted workload value,
+#       default 60, integer 1..600, never forwarded from a message); on timeout the whole group is terminated and the
+#       outcome is rc 124 / reason "timed out"; at most 262144 bytes of output are passed on (more => failure).
+#     * strict allowlist (P1): ok ONLY with exit code 0, no timeout / truncation, envelope status "ok" and, when the
+#       final result is a map, `status` absent or ok / success / succeeded / completed / closed / dispatched
+#       (case-insensitive), `ok` absent or true, `error` absent / empty / false. Anything else (warning, partial,
+#       valve_unverified, degraded, unknown, ...) is a failure.
+#     * one transaction (P2): after a dispatch the single postgres step `persist_dispatch` runs ONE explicit
+#       transaction built in `dispatch_check`: when the response failed, one critical `safety_dispatch_failed` event +
+#       one open critical alert per device and kind (details.count per failure, reason / rc / response /
+#       state_applied / persisted / same_transaction / timed_out), then the event + state update (valid ts) or the
+#       critical rejection (invalid / future ts). Without a dispatch, `upsert_state` and `reject` are one transaction
+#       each. The response still runs before any database write.
+#     * timestamps (P2): years 0001-9999 both as written and after UTC normalisation; output zero-padded.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -69,6 +80,9 @@ workload:
   # trusted propane thresholds (ppm), same as propane_leak_response.yaml; never taken from an event
   propane_warn_ppm: 500
   propane_critical_ppm: 1000
+  # trusted bound (seconds, integer 1..600) on the safety-response process (review r9 P1, T049); never taken from an
+  # event: the subscription wrapper does not forward it
+  dispatch_timeout_s: 60
   # Fields below come from the event (device_event_ingest_subscribe.yaml passes them from the NATS message).
   device_id: "<DEVICE_ID>"
   kind: heartbeat
@@ -123,7 +137,8 @@ workflow:
           } else { return (); }
           let y = parse_int(ys); let m = parse_int(mos); let dd = parse_int(ds);
           let h = parse_int(hs); let mi = parse_int(mis); let s = parse_int(ss);
-          if m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
+          // review r9 P2 (Codex PR #23 round 6): years 0001-9999 only (PostgreSQL has no year 0000)
+          if y < 1 || m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
           let yy = if m <= 2 { y - 1 } else { y };
           let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
           let yoe = yy - era * 400;
@@ -131,9 +146,15 @@ workflow:
           let doy = (153 * mp + 2) / 5 + dd - 1;
           let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
           let days = era * 146097 + doe - 719468;
-          (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms
+          let r = (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms;
+          // ... and the UTC-normalised instant too: an offset must not carry it before 0001-01-01T00:00:00Z
+          // (-62135596800000 ms) or after 9999-12-31T23:59:59.999Z (253402300799999 ms)
+          if r < -62135596800000 || r > 253402300799999 { return (); }
+          r
         }
         fn p2(n) { if n < 10 { "0" + n } else { "" + n } }
+        // 4-digit zero-padded year (0001-9999) for every emitted / SQL timestamp (review r9 P2)
+        fn p4(n) { if n < 10 { "000" + n } else if n < 100 { "00" + n } else if n < 1000 { "0" + n } else { "" + n } }
         fn iso_ms(v) {
           let e = if v >= 0 { v / 1000 } else { (v - 999) / 1000 };
           let frac = v - e * 1000;
@@ -150,7 +171,7 @@ workflow:
           let m = if mp < 10 { mp + 3 } else { mp - 9 };
           if m <= 2 { y += 1; }
           let f = if frac == 0 { "" } else if frac < 10 { ".00" + frac } else if frac < 100 { ".0" + frac } else { "." + frac };
-          "" + y + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + f + "Z"
+          p4(y) + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + f + "Z"
         }
         fn ok_corr(v) {
           if type_of(v) != "string" || v.len() == 0 || v.len() > 128 { return false; }
@@ -182,6 +203,18 @@ workflow:
         let crit_ppm = cfg_num(workload.propane_critical_ppm);
         if type_of(warn_ppm) != "f64" || type_of(crit_ppm) != "f64" || !(warn_ppm > 0.0) || !(crit_ppm > 0.0) || warn_ppm - warn_ppm != 0.0 || crit_ppm - crit_ppm != 0.0 || warn_ppm > crit_ppm {
           throw "device_event_ingest: propane_warn_ppm / propane_critical_ppm must be positive numbers with warn <= critical";
+        }
+        // review r9 P1 (T049): the response-process timeout is trusted configuration (workload only): an integer number
+        // of seconds 1..600, as a number or a plain digit string (--set); anything else stops the run loudly
+        let dto = workload.dispatch_timeout_s;
+        let dispatch_timeout_s = ();
+        if type_of(dto) == "i64" { dispatch_timeout_s = dto; }
+        else if type_of(dto) == "string" && dto.len() > 0 && dto.len() <= 3 {
+          let dd = true; for c in dto.chars() { if c < '0' || c > '9' { dd = false; } }
+          if dd { dispatch_timeout_s = parse_int(dto); }
+        }
+        if type_of(dispatch_timeout_s) != "i64" || dispatch_timeout_s < 1 || dispatch_timeout_s > 600 {
+          throw "device_event_ingest: dispatch_timeout_s must be an integer number of seconds 1..600";
         }
         let allowed =["leak", "propane", "motion", "contact", "hvac", "energy", "lock", "heartbeat", "camera"];
         let SAFETY_KINDS = ["leak", "propane"];
@@ -232,7 +265,7 @@ workflow:
         if !allowed.contains(kind) { reasons.push("kind is not a known event kind"); }
         if !id_ok { reasons.push("device_id must match [a-z0-9][a-z0-9_-]{0,127}"); }
         for m in malformed { reasons.push("malformed safety event: " + m); }
-        if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date)"); }
+        if !ts_ok { reasons.push("ts is not an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM), real date, year 0001-9999 also in UTC)"); }
         if future { reasons.push("ts is more than 300 s in the future (clock skew): not applied to device state"); }
         // empty/unsafe correlation id -> derived id (it is rendered into SQL); never echoed
         let ts_raw = if type_of(workload.ts) == "string" { workload.ts } else { "" };
@@ -273,6 +306,18 @@ workflow:
                  "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reject_reasons', EXCLUDED.details->'reject_reasons', 'dispatched', EXCLUDED.details->'dispatched'),\n" +
                  "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
         }
+        // review r9 P2 (Codex PR #23 round 6): every database write of one event is ONE explicit transaction. The
+        // bodies are built here (escaped) and wrapped in BEGIN; ... COMMIT; — alone (`state_tx`, `reject`) or, after a
+        // safety dispatch, together with the safety_dispatch_failed record (dispatch_check)
+        let ts_sql = lit(ts) + "::timestamptz";
+        let state_body = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
+          "VALUES (" + lit(dev) + ", " + lit(knd) + ", " + lit(severity) + ", " + lit(corr) + ", " + ts_sql + ", " + jlit(payload) + ");\n" +
+          "-- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is removed\n" +
+          "-- (state_remove) and the payload merged (state_patch); last_seen_at never moves into the future: LEAST(ts, now())\n" +
+          "UPDATE iot.device\n   SET last_seen_at = " + (if !missing { "GREATEST(last_seen_at, LEAST(" + ts_sql + ", now()))" } else { "last_seen_at" }) + ",\n" +
+          "       last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text(" + jlit(remove) + ")))\n" +
+          "                      || " + jlit(patch) + "\n" +
+          " WHERE device_id = " + lit(dev) + ";\n";
         let safety_payload = if kind == "propane" && type_of(ppm) != "()" { #{ ppm: ppm } } else { payload };
         // review r8: the response runs in its own `noetl run` process. Its workload overrides are ONE shell-quoted JSON
         // argument built here from validated values only (device id [a-z0-9_-], correlation id [A-Za-z0-9_.:-], the
@@ -282,7 +327,7 @@ workflow:
           #{ path: sq(if knd == "leak" { "playbooks/safety/water_leak_response.yaml" } else { "playbooks/safety/propane_leak_response.yaml" }),
              payload: sq(to_json(#{ device_id: dev, correlation_id: corr, payload: safety_payload, warn_ppm: warn_ppm, critical_ppm: crit_ppm })) }
         } else { #{ path: "", payload: "" } };
-        #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons,
+        #{ seen: !missing, valid: reasons.len() == 0, reject_reasons: reasons, dispatch_timeout_s: dispatch_timeout_s,
            device_id: dev, kind: knd, ts: ts, now: iso_ms(now_ms),
            severity: severity, malformed_safety: malformed_safety, alarm: alarm, alarm_rejected: alarm_rejected,
            dispatch: dispatch, reject_severity: rej_sev, reject_alert_kind: alert_kind,
@@ -290,8 +335,9 @@ workflow:
            correlation_id: corr, payload: payload, safety_payload: safety_payload, dispatch_cmd: dispatch_cmd,
            state_patch: patch, state_remove: remove,
            sql: #{ device_id: lit(dev), kind: lit(knd), severity: lit(severity), correlation_id: lit(corr),
-                   ts: lit(ts) + "::timestamptz", payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
-                   reject: rej } }
+                   ts: ts_sql, payload: jlit(payload), state_patch: jlit(patch), state_remove: jlit(remove),
+                   state_body: state_body, state_tx: "BEGIN;\n" + state_body + "COMMIT;\n",
+                   reject_body: rej, reject: "BEGIN;\n" + rej + "COMMIT;\n" } }
     next:
       # review r7 P1: a dispatchable safety alarm goes to the response FIRST (before any database write, valid or not);
       # the state update (valid) or the critical rejection log + alert (invalid timestamp / device id) follows
@@ -302,119 +348,189 @@ workflow:
         - { step: end, when: "{{ workload.apply != 'true' }}" }
 
   - step: upsert_state
+    # one transaction (review r9 P2): the event row + the iot.device state update, built and escaped in `normalize`
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"
       command: |
-        INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)
-        VALUES ({{ normalize.sql.device_id }}, {{ normalize.sql.kind }}, {{ normalize.sql.severity }},
-                {{ normalize.sql.correlation_id }}, {{ normalize.sql.ts }}, {{ normalize.sql.payload }});
-        -- missing heartbeat: last_seen_at untouched, only cloud_reachable merged; otherwise a stale cloud flag is
-        -- removed (state_remove) and the payload merged (state_patch). All literals were escaped in `normalize`.
-        -- last_seen_at never moves into the future: LEAST(ts, now()) (ts itself is at most 300 s ahead, see normalize).
-        UPDATE iot.device
-           SET last_seen_at = {% if normalize.seen %}GREATEST(last_seen_at, LEAST({{ normalize.sql.ts }}, now())){% else %}last_seen_at{% endif %},
-               last_state   = (last_state - ARRAY(SELECT jsonb_array_elements_text({{ normalize.sql.state_remove }})))
-                              || {{ normalize.sql.state_patch }}
-         WHERE device_id = {{ normalize.sql.device_id }};
+        {{ normalize.sql.state_tx }}
     next: { arcs: [ { step: end } ] }
 
   - step: dispatch_safety
     # Safety playbooks also run from subscriptions/leak_safety.yaml directly; this is a secondary path.
     # Runs for every valid alarm payload from a well-formed device id, also when the event's timestamp was rejected
     # (review r7 P1): event-time validation gates the iot.device state update, never the safety response.
-    # Review r8: a separate process, so a failing response can be observed instead of aborting this run. The step
-    # itself always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>` followed by the child's --json envelope.
+    # Review r8: a separate process, so a failing response can be observed instead of aborting this run.
+    # Review r9 P1 (T049): the process is BOUNDED. It runs in its own process group with stdout in a temporary file (no
+    # pipe a stray grandchild could hold open); after dispatch_timeout_s (trusted workload value, 1..600 s) the whole
+    # group gets SIGTERM, 1 s later SIGKILL, and the outcome is rc 124 + flag `timeout`. Watchdog: perl (fork, setpgrp,
+    # alarm; present on macOS and Linux) — or, without perl (or NOETL_IOT_DISPATCH_WATCHDOG=sh, used by the tests), a
+    # portable bash one: monitor mode puts the child in its own process group, a background sleep kills that group. GNU
+    # `timeout` is not used (absent on macOS). At most 262144 bytes of output are passed on (flag `truncated` otherwise;
+    # an oversized result is never parsed). The step always exits 0; its stdout is `NOETL_DISPATCH_RC=<exit code>`,
+    # `NOETL_DISPATCH_FLAGS=none|timeout|truncated|nocapture`, then the child's --json envelope.
     # Only the validated reading (propane: {ppm}) and the TRUSTED thresholds are passed, never event-supplied levels.
     tool:
       kind: shell
       command: |
-        out=$("${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json 2>/dev/null) && rc=0 || rc=$?
+        exec 2>/dev/null
+        to={{ normalize.dispatch_timeout_s }}
+        max=262144
+        out=$(mktemp "${TMPDIR:-/tmp}/iot-dispatch.XXXXXX") || out=""
+        rc=125; flags=nocapture
+        if [ -n "$out" ]; then
+          flags=none
+          if [ "${NOETL_IOT_DISPATCH_WATCHDOG:-perl}" != sh ] && command -v perl >/dev/null 2>&1; then
+            perl -e '
+              use strict; use POSIX ();
+              my ($t, $out, @cmd) = @ARGV;
+              my $pid = fork();
+              exit 125 unless defined $pid;
+              if ($pid == 0) {
+                setpgrp(0, 0);
+                open(STDOUT, ">", $out) or POSIX::_exit(126);
+                open(STDERR, ">", "/dev/null");
+                exec { $cmd[0] } @cmd;
+                POSIX::_exit(127);
+              }
+              POSIX::setpgid($pid, $pid);
+              my $timed = 0;
+              $SIG{ALRM} = sub { if ($timed++) { kill "KILL", -$pid; } else { kill "TERM", -$pid; alarm 1; } };
+              alarm $t;
+              my $w;
+              do { $w = waitpid($pid, 0); } while ($w == -1 && $!{EINTR});
+              my $st = $?;
+              alarm 0;
+              if ($timed) { kill "KILL", -$pid; open(my $m, ">", "$out.timeout"); close($m); exit 124; }
+              exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
+            ' "$to" "$out" "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json
+            rc=$?
+          else
+            set -m
+            "${NOETL:-noetl}" run {{ normalize.dispatch_cmd.path }} --runtime local --payload {{ normalize.dispatch_cmd.payload }} --json > "$out" 2>/dev/null &
+            pid=$!
+            ( sleep "$to"; if kill -0 "$pid" 2>/dev/null; then : > "$out.timeout"; kill -TERM -- "-$pid"; sleep 1; kill -KILL -- "-$pid"; fi ) >/dev/null 2>&1 &
+            wd=$!
+            set +m
+            wait "$pid"; rc=$?
+            kill -TERM -- "-$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+          fi
+          if [ -e "$out.timeout" ]; then rc=124; flags=timeout; rm -f "$out.timeout"
+          elif [ "$(( $(wc -c < "$out") ))" -gt "$max" ]; then flags=truncated
+          fi
+        fi
         printf 'NOETL_DISPATCH_RC=%s\n' "$rc"
-        printf '%s\n' "$out" | sed -n '/^{/,$p'
+        printf 'NOETL_DISPATCH_FLAGS=%s\n' "$flags"
+        if [ "$flags" = none ]; then sed -n '/^{/,$p' "$out" | head -c "$max"; fi
+        [ -n "$out" ] && rm -f "$out"
+        exit 0
     next: { arcs: [ { step: dispatch_check } ] }
 
   - step: dispatch_check
-    # Review r8: classify the response outcome and build the safety_dispatch_failed SQL (escaped here, like `normalize`).
-    # The child's error text is never copied into the database (only its exit code and run status).
+    # Review r8 + r9: classify the response outcome and build the ONE transaction `persist_dispatch` runs (escaped here,
+    # like `normalize`). Success needs ALL of (review r9 P1, a strict allowlist): exit code 0, no timeout / truncation,
+    # envelope status "ok", and — when final_result is a map — `status` absent or one of ok / success / succeeded /
+    # completed / closed / dispatched (case-insensitive; warning, partial, valve_unverified, degraded, unknown, a
+    # non-string ... are failures), `ok` absent or exactly true, `error` absent / empty / false. The child's own status
+    # or error text is never copied into the database (only the exit code, a reason code and the run status).
     tool:
       kind: rhai
       code: |
         fn lit(v) { if type_of(v) == "()" { return "NULL"; } let s = "" + v; s.replace("'", "''"); "'" + s + "'" }
         fn jlit(v) { lit(to_json(v)) + "::jsonb" }
+        fn hdr(line, name) {
+          let l = line; l.trim();
+          if l.starts_with(name + "=") { l.sub_string(name.len() + 1) } else { () }
+        }
         let r = dispatch_safety;
         let out = if type_of(r) == "string" { r } else if type_of(r) == "map" && "result" in r && type_of(r.result) == "string" { r.result } else { "" };
-        let rc = -1; let env = ();
-        let nl = out.index_of("\n");
-        let first = if nl >= 0 { out.sub_string(0, nl) } else { out };
-        first.trim();
-        if first.starts_with("NOETL_DISPATCH_RC=") {
-          let n = first.sub_string(18);
-          let digits = n.len() > 0 && n.len() <= 3;
-          for ch in n.chars() { if ch < '0' || ch > '9' { digits = false; } }
-          if digits { rc = parse_int(n); }
-          if nl >= 0 { let body = out.sub_string(nl + 1); try { env = parse_json(body); } catch { env = (); } }
+        let rc = -1; let flags = "missing"; let env = ();
+        let n1 = out.index_of("\n");
+        let l1 = if n1 >= 0 { out.sub_string(0, n1) } else { out };
+        let rest = if n1 >= 0 { out.sub_string(n1 + 1) } else { "" };
+        let n2 = rest.index_of("\n");
+        let l2 = if n2 >= 0 { rest.sub_string(0, n2) } else { rest };
+        let body = if n2 >= 0 { rest.sub_string(n2 + 1) } else { "" };
+        let rcs = hdr(l1, "NOETL_DISPATCH_RC");
+        if type_of(rcs) == "string" && rcs.len() > 0 && rcs.len() <= 3 {
+          let dd = true; for ch in rcs.chars() { if ch < '0' || ch > '9' { dd = false; } }
+          if dd { rc = parse_int(rcs); }
         }
+        let fl = hdr(l2, "NOETL_DISPATCH_FLAGS");
+        if ["none", "timeout", "truncated", "nocapture"].contains(fl) { flags = fl; }
+        let timed_out = flags == "timeout";
+        let truncated = flags == "truncated";
+        if flags == "none" { try { env = parse_json(body); } catch { env = (); } }
         let status = if type_of(env) == "map" && type_of(env.status) == "string" { env.status } else { "" };
         let fr = if type_of(env) == "map" { env.final_result } else { () };
         if type_of(fr) == "string" { let x = (); try { x = parse_json(fr); } catch { x = fr; } fr = x; }
-        let fr_bad = false;
+        let OK_STATUS = ["ok", "success", "succeeded", "completed", "closed", "dispatched"];
+        let fr_why = "";
         if type_of(fr) == "map" {
-          let st = if type_of(fr.status) == "string" { fr.status.to_lower() } else { "" };
-          let err = fr.error;
-          fr_bad = ["error", "failed", "failure", "fail"].contains(st) || fr.ok == false
-                   || (type_of(err) == "string" && err != "") || err == true || type_of(err) == "map";
+          let st = fr.status;
+          if type_of(st) != "()" && !(type_of(st) == "string" && OK_STATUS.contains(st.to_lower())) { fr_why = "status_not_allowed"; }
+          let okv = fr.ok;
+          if fr_why == "" && type_of(okv) != "()" && !(type_of(okv) == "bool" && okv) { fr_why = "ok_false"; }
+          let e = fr.error; let et = type_of(e);
+          if fr_why == "" && !(et == "()" || (et == "string" && e == "") || (et == "bool" && !e)) { fr_why = "error_set"; }
         }
-        let reason = if rc != 0 { "safety response exited with code " + rc }
+        let to = normalize.dispatch_timeout_s;
+        let reason = if timed_out { "safety response timed out after " + to + " s (process group terminated)" }
+                     else if truncated { "safety response output exceeded 262144 bytes (not parsed)" }
+                     else if flags != "none" { "safety response output could not be captured" }
+                     else if rc != 0 { "safety response exited with code " + rc }
                      else if status != "ok" { "safety response run status is not ok" }
-                     else if fr_bad { "safety response returned a non-ok result" }
+                     else if fr_why != "" { "safety response returned a non-ok result (" + fr_why + ")" }
                      else { "" };
         let ok = reason == "";
         let dev = normalize.device_id; let knd = normalize.kind; let corr = normalize.correlation_id;
         // step results may reach rhai as text: accept the bool and its string form
         let valid = normalize.valid == true || normalize.valid == "true";
         let resp = if knd == "leak" { "iot/safety/water_leak_response" } else { "iot/safety/propane_leak_response" };
-        let sql = "";
+        let fail_sql = "";
         if !ok {
-          let msg = knd + " safety response for " + dev + " FAILED (" + reason + "); the event is still persisted (" +
-                    (if valid { "state updated" } else { "state update rejected" }) + "): check the device and actuators";
-          let det = #{ count: 1, reason: reason, rc: rc, response: resp, severity: normalize.severity, state_applied: valid };
-          sql = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
+          // details describe exactly what THIS transaction does: the failure record AND the state update (valid ts) or
+          // the critical rejection (invalid / future ts) commit together or not at all
+          let what = if valid { "state update applied in the same transaction" } else { "state update rejected in the same transaction" };
+          let msg = knd + " safety response for " + dev + " FAILED (" + reason + "); the event is still persisted (" + what + "): check the device and actuators";
+          let det = #{ count: 1, reason: reason, rc: rc, response: resp, severity: normalize.severity, state_applied: valid,
+                       persisted: if valid { "state_update" } else { "rejection" }, same_transaction: true, timed_out: timed_out };
+          fail_sql = "INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\n" +
                 "VALUES (" + lit(dev) + ", 'safety_dispatch_failed', 'critical', " + lit(corr) + ", now(), " +
-                jlit(#{ kind: knd, reason: reason, rc: rc, response: resp, state_applied: valid }) + ");\n" +
+                jlit(#{ kind: knd, reason: reason, rc: rc, response: resp, state_applied: valid, same_transaction: true, timed_out: timed_out }) + ");\n" +
                 "INSERT INTO iot.alert AS a (device_id, kind, alert_key, severity, status, correlation_id, message, details)\n" +
                 "VALUES (" + lit(dev) + ", 'safety_dispatch_failed', " + lit(knd) + ", 'critical', 'open', " + lit(corr) + ", " + lit(msg) + ", " + jlit(det) + ")\n" +
                 "ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET\n" +
-                "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reason', EXCLUDED.details->'reason', 'rc', EXCLUDED.details->'rc', 'state_applied', EXCLUDED.details->'state_applied'),\n" +
+                "  details = a.details || jsonb_build_object('count', COALESCE((a.details->>'count')::int, 0) + 1, 'reason', EXCLUDED.details->'reason', 'rc', EXCLUDED.details->'rc', 'state_applied', EXCLUDED.details->'state_applied', 'persisted', EXCLUDED.details->'persisted', 'same_transaction', EXCLUDED.details->'same_transaction', 'timed_out', EXCLUDED.details->'timed_out'),\n" +
                 "  message = EXCLUDED.message, correlation_id = EXCLUDED.correlation_id;\n";
         }
-        #{ ok: ok, rc: rc, status: status, reason: reason, response: resp, response_result: fr, sql: sql }
-    next:
-      arcs:
-        # a failed response is recorded FIRST, then the event is persisted exactly as on success
-        - { step: record_dispatch_failure, when: "{{ not dispatch_check.ok }}" }
-        - { step: upsert_state, when: "{{ dispatch_check.ok and normalize.valid }}" }
-        - { step: reject, when: "{{ dispatch_check.ok and not normalize.valid }}" }
+        // nested step results reach rhai as JSON text
+        let nsql = normalize.sql;
+        if type_of(nsql) == "string" { nsql = parse_json(nsql); }
+        let body_sql = if valid { nsql.state_body } else { nsql.reject_body };
+        let sql = "BEGIN;\n" + fail_sql + body_sql + "COMMIT;\n";
+        #{ ok: ok, rc: rc, status: status, reason: reason, timed_out: timed_out, truncated: truncated, response: resp,
+           response_result: fr, state_applied: valid, sql: sql }
+    next: { arcs: [ { step: persist_dispatch } ] }
 
-  - step: record_dispatch_failure
-    # Review r8: one critical `safety_dispatch_failed` event + open alert per device and kind (details.count per
-    # failure). Then the state update (valid ts) or the critical rejection (invalid / future ts) still follows.
+  - step: persist_dispatch
+    # Review r9 P2 (Codex PR #23 round 6): ONE explicit transaction after every dispatch — the safety_dispatch_failed
+    # event + open alert (only when the response failed) together with the event / state update (valid ts) or the
+    # critical rejection (invalid / future ts). A crash can no longer leave a failure record without its event, or an
+    # event without its failure record.
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"
       command: |
         {{ dispatch_check.sql }}
-    next:
-      arcs:
-        - { step: upsert_state, when: "{{ normalize.valid }}" }
-        - { step: reject, when: "{{ not normalize.valid }}" }
+    next: { arcs: [ { step: end } ] }
 
   - step: reject
     # invalid kind / device id / timestamp, ts too far in the future, or a malformed safety event: logged, NOT applied
-    # to iot.device. normalize.sql.reject (built and escaped in rhai) inserts the `rejected` event (critical for a
-    # malformed safety event or a rejected safety alarm, else warning) and raises/refreshes the open critical alert
-    # (details.count incremented per event): `malformed_safety_event` for a malformed payload, `safety_event_rejected`
-    # for a valid alarm whose timestamp / device id was rejected (details.dispatched says whether the response ran).
+    # to iot.device. normalize.sql.reject (one transaction, built and escaped in rhai) inserts the `rejected` event
+    # (critical for a malformed safety event or a rejected safety alarm, else warning) and raises/refreshes the open
+    # critical alert (details.count incremented per event): `malformed_safety_event` for a malformed payload,
+    # `safety_event_rejected` for a valid alarm whose timestamp / device id was rejected (details.dispatched).
     tool:
       kind: postgres
       auth: "{{ workload.pg_auth }}"

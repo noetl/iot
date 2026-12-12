@@ -16,7 +16,8 @@
 # Apply path (review r5 P2, T044): `read_state` (kind: postgres, auth pg_iot) loads, BEFORE evaluation, the stored
 # iot.device_health status per active device (previous), the open device_offline alerts WITH their severity, the open
 # maintenance tasks, the LATEST observation per active device (iot.device.last_seen_at + last_state battery /
-# cloud_reachable — one indexed row per device, no event-file scan) and the first `device_added` time per device
+# cloud_reachable + ever_seen = last_seen_at IS NOT NULL, the durable "was seen" evidence of the new-device grace rule,
+# review r9 P2 — one indexed row per device, no event-file scan) and the first `device_added` time per device
 # (registered_at, new-device grace). `state` maps that row to the health_evaluate inputs; the generated SQL is then
 # applied (`apply`) and staff are notified through Home Assistant when the sweep severity is critical. The SQL itself is
 # idempotent against the DB (health_transition only where the stored status differs, alert upsert with escalation,
@@ -140,7 +141,8 @@ workflow:
           'observations', COALESCE((SELECT json_object_agg(d.device_id, json_build_object(
                                       'last_seen_at', to_char(d.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
                                       'battery_pct', COALESCE(d.last_state -> 'battery_pct', d.last_state -> 'battery'),
-                                      'cloud_reachable', d.last_state -> 'cloud_reachable'))
+                                      'cloud_reachable', d.last_state -> 'cloud_reachable',
+                                      'ever_seen', d.last_seen_at IS NOT NULL))
                                     FROM iot.device d WHERE d.active), '{}'::json),
           'registered_at', COALESCE((SELECT json_object_agg(e.device_id, to_char(e.first_added AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
                                      FROM (SELECT ev.device_id, min(ev.occurred_at) AS first_added

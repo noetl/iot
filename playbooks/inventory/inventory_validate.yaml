@@ -23,7 +23,10 @@
 #   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
 #     owner decision 2026-12-10). device_type must be in the controlled DEVICE_TYPES vocabulary (unknown / misspelled
 #     types are errors, so the rule cannot be bypassed by naming); capture = camera / doorbell_camera / microphone type
-#     OR captures_video / captures_audio: true (booleans)
+#     OR captures_video / captures_audio: true (booleans) OR (review r9 P1) any capture-specific field at any depth
+#     (stream_url, rtsp_url, snapshot_url, audio_url, camera_url, camera_* / video_* / audio_* keys, fov_tags,
+#     privacy_masks, an rtsp:// value, ...). Capture-specific fields on a device NOT declared capture-capable are an
+#     error. A guest-VLAN safety device still only ALERTS (topology_check), it never blocks.
 #   - network_links form a directed tree towards the edge box (`from` child -> `to` parent): the edge box has no
 #     parent, a device has at most one parent link, no parent cycles, every device's parent chain ENDS at the edge box
 #     (disconnected components are errors, review r5 P2), and only infrastructure (edge_box, router, switch,
@@ -289,18 +292,22 @@ workflow:
         }
         // true if any leaf below an SSID-named key is not a <PLACEHOLDER> string (null / empty collections are fine;
         // numbers, booleans and real-looking strings are not). Review r8 P2 (Codex PR #23 round 5): mapping KEYS are
-        // data too (`ssid_map: {<real SSID>: ...}`): a key must be a <PLACEHOLDER> or one of `meta` = the inventory's
-        // DECLARED VLAN names + radio band ids + structural field names (SSID_META below; keep in sync with
-        // SSID_META_KEYS in tests/check_repo.py)
-        fn ssid_leaves_bad(v, meta) {
+        // data too (`ssid_map: {<real SSID>: ...}`). Review r9 P2 (Codex PR #23 round 6): the exceptions are
+        // PATH-SPECIFIC — the direct keys of `ssid_by_vlan` may be the inventory's DECLARED VLAN names (`vlans`), the
+        // direct keys of `ssid_by_band` radio band ids (`bands`); every other key below an SSID-named key, at any depth,
+        // must be a <PLACEHOLDER> (keep in sync with ssid_leaves_ok in tests/check_repo.py)
+        fn ssid_leaves_bad(v, field, vlans, bands) {
           let t = type_of(v);
           if t == "()" { return false; }
           if t == "string" { return !is_angle(v); }
-          if t == "array" { for x in v { if ssid_leaves_bad(x, meta) { return true; } } return false; }
+          if t == "array" { for x in v { if ssid_leaves_bad(x, "", vlans, bands) { return true; } } return false; }
           if t == "map" {
+            let f = if type_of(field) == "string" { snake(field) } else { "" };
+            f.replace("-", "_");
+            let allowed = if f == "ssid_by_vlan" { vlans } else if f == "ssid_by_band" { bands } else { [] };
             for k in v.keys() {
-              if !is_angle(k) && !meta.contains(k.to_lower()) { return true; }
-              if ssid_leaves_bad(v[k], meta) { return true; }
+              if !is_angle(k) && !allowed.contains(k) { return true; }
+              if ssid_leaves_bad(v[k], "", vlans, bands) { return true; }
             }
             return false;
           }
@@ -325,7 +332,7 @@ workflow:
               // SSID-named keys (review r7 P2): EVERY leaf below the key (strings in lists / maps, any depth) must be a
               // <PLACEHOLDER> in git mode; a list or map holding a real-looking SSID is rejected like a plain string.
               // Edge mode (real SSIDs on the edge box) is unchanged.
-              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v, meta) {
+              if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v, k, meta.vlans, meta.bands) {
                 errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value and map key, also inside lists / maps)"]);
                 continue;
               }
@@ -338,6 +345,46 @@ workflow:
             if strict { for pr in real_network_problems(value) { errs.push([location, "field '" + path + "' " + pr]); } }
           }
           errs
+        }
+        // review r9 P1: capture-specific fields of a device entry (any depth) -> sorted field labels; a key is
+        // capture-specific by name (CAPTURE_KEYS, a camera_ / video_ / audio_ / rtsp_ / stream_ / snapshot_ / mic_ /
+        // microphone_ / recording_ prefix or a _stream_url / _rtsp_url / _snapshot_url / _video_url / _audio_url /
+        // _camera_url suffix); a string value starting with rtsp:// / rtsps:// / rtmp:// is capture evidence too
+        fn is_capture_key(k) {
+          if type_of(k) != "string" { return false; }
+          let s = snake(k); s.replace("-", "_");
+          if s == "captures_video" || s == "captures_audio" { return false; }
+          if ["stream_url", "stream_urls", "streams", "rtsp_url", "rtsps_url", "rtmp_url", "hls_url", "mjpeg_url", "webrtc_url",
+              "onvif_url", "snapshot_url", "video_url", "audio_url", "camera_url", "fov_tags", "privacy_masks",
+              "record_video", "record_audio", "recording", "recordings", "microphone", "mic"].contains(s) { return true; }
+          for pre in ["camera_", "video_", "audio_", "rtsp_", "stream_", "snapshot_", "mic_", "microphone_", "recording_"] { if s.starts_with(pre) { return true; } }
+          for suf in ["_stream_url", "_rtsp_url", "_snapshot_url", "_video_url", "_audio_url", "_camera_url"] { if s.ends_with(suf) { return true; } }
+          false
+        }
+        fn capture_fields(v, path) {
+          let out = [];
+          let t = type_of(v);
+          if t == "map" {
+            for k in v.keys() {
+              let sub = if path == "" { key_label(k) } else { path + "." + key_label(k) };
+              if is_capture_key(k) { out.push(sub); continue; }
+              let x = v[k];
+              if type_of(x) == "string" {
+                let lx = x.to_lower();
+                if lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://") { out.push(sub + " (rtsp:// value)"); continue; }
+              }
+              out += capture_fields(x, sub);
+            }
+          } else if t == "array" {
+            for (x, i) in v {
+              if type_of(x) == "string" {
+                let lx = x.to_lower();
+                if lx.starts_with("rtsp://") || lx.starts_with("rtsps://") || lx.starts_with("rtmp://") { out.push(path + "[" + i + "] (rtsp:// value)"); continue; }
+              }
+              out += capture_fields(x, path + "[" + i + "]");
+            }
+          }
+          out
         }
         // control characters (newline, tab, CR, NUL, DEL, ...) in any key or string value: rejected everywhere so they
         // can never reach SQL comments, Mermaid labels, log lines or a shell; the path names the field, never the value
@@ -411,10 +458,10 @@ workflow:
 
         let mode = workload.mode;
         let strict = mode != "edge";
-        // keys allowed below SSID-named keys besides <PLACEHOLDER>s (review r8 P2): radio band ids, structural field
-        // names and — added once the inventory is parsed — its declared VLAN names
-        let meta = ["b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz",
-                    "primary", "secondary", "name", "ssid", "band", "bands", "vlan", "vlans", "hidden", "enabled", "security"];
+        // keys allowed below SSID-named keys besides <PLACEHOLDER>s, each ONLY in its own field (review r9 P2): radio
+        // band ids directly under ssid_by_band, the inventory's declared VLAN names (added once it is parsed) directly
+        // under ssid_by_vlan
+        let meta = #{ bands: ["b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz"], vlans: [] };
         let errs = [];
         let warns = [];
         let raw = if type_of(load_yaml.result) == "string" { load_yaml.result } else { load_yaml.data };
@@ -426,7 +473,7 @@ workflow:
         } else {
           errs += ctrl_scan(inv, "");
           if type_of(inv.vlans) == "array" {
-            for vl in inv.vlans { if type_of(vl) == "map" && type_of(vl.name) == "string" && vl.name != "" { meta.push(vl.name.to_lower()); } }
+            for vl in inv.vlans { if type_of(vl) == "map" && type_of(vl.name) == "string" && vl.name != "" { meta.vlans.push(vl.name); } }
           }
           if inv.version != 1 { errs.push(["version", "must be 1"]); }
           // zones
@@ -528,7 +575,18 @@ workflow:
             for cap in ["captures_video", "captures_audio"] {
               if cap in d && type_of(d[cap]) != "bool" { errs.push([l, cap + " must be true or false"]); }
             }
-            let capture = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
+            // review r9 P1 (Codex PR #23 round 6): capture EVIDENCE is the declared capability (capture device_type or
+            // captures_video / captures_audio: true) OR any capture-specific field anywhere in the device entry (stream /
+            // rtsp / snapshot / audio / camera URLs, camera_* / video_* / audio_* keys, fov_tags, privacy_masks, ... or an
+            // rtsp:// / rtmp:// value). Capture fields on a device that is NOT declared capture-capable are an error, so
+            // the guest-room ban cannot be dodged by picking another device_type.
+            let capable = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
+            let cap_fields = capture_fields(d, "");
+            cap_fields.sort();
+            if cap_fields.len() > 0 && !capable {
+              errs.push([l, "capture-specific field(s) " + join(cap_fields, ", ") + " require a capture-capable device (device_type " + join(CAPTURE_TYPES, " / ") + ", or captures_video / captures_audio: true)"]);
+            }
+            let capture = capable || cap_fields.len() > 0;
             let room = d.room_id;
             if type_of(room) == "string" && room != "" {
               if !(room in rooms) { errs.push([l, "room_id " + show(room) + " is not a declared room"]); }

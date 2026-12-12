@@ -1,0 +1,66 @@
+# Test fixture (spec 001, Constitution III, TC-001-45, Codex PR #23 round 6 / review r9 P1): capture evidence from
+# capture-specific fields (any depth), whatever the device_type. Placeholders only. room-1 is a guest room.
+#  - window_room1_01  window_contact + fov_tags                    -> undeclared capture field + guest room
+#  - motion_room1_02  motion + extras.camera_snapshot_url (nested)  -> undeclared capture field + guest room
+#  - leak_room1_01    water_leak + privacy_masks                    -> undeclared capture field + guest room
+#  - motion_room1_03  motion, captures_video: false + rtsp_url      -> undeclared capture field + guest room
+#  - motion_room1_04  motion + url: rtsp://<...> (an rtsp value)    -> undeclared capture field + guest room
+#  - motion_room1_05  motion + audio_codec + snapshot_url           -> undeclared capture fields + guest room
+#  - motion_kitchen_01 motion + audio_url, common room              -> undeclared capture field only (not a guest room)
+#  - cam_room1_01     camera WITHOUT capture fields in a guest room -> guest room (type alone is enough)
+# Allowed: cam_kitchen_01 (camera with stream_url / fov_tags / privacy_masks in a common room), doorbell_porch_01
+# (doorbell_camera with snapshot_url outside), motion_room1_06 (plain motion sensor in a guest room).
+# Expected: load rejected (blocks, owner decision 2026-12-10); exactly 14 errors; nothing written.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: porch, zone_id: main-house, kind: exterior }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: window_room1_01, device_type: window_contact, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, fov_tags: [faces_bed], safety_critical: false }
+  - { device_id: motion_room1_02, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.41, extras: { camera_snapshot_url: "<SNAPSHOT_URL>" }, safety_critical: false }
+  - { device_id: leak_room1_01, device_type: water_leak, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.42, privacy_masks: ["<MASK_POLYGON>"], safety_critical: true }
+  - { device_id: motion_room1_03, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.43, captures_video: false, rtsp_url: "<RTSP_URL>", safety_critical: false }
+  - { device_id: motion_room1_04, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.44, url: "rtsp://<CAMERA_HOST>/live", safety_critical: false }
+  - { device_id: motion_room1_05, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.45, audio_codec: "<CODEC>", snapshot_url: "<SNAPSHOT_URL>", safety_critical: false }
+  - { device_id: motion_room1_06, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.46, safety_critical: false }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.47, audio_url: "<AUDIO_URL>", safety_critical: false }
+  - { device_id: cam_room1_01, device_type: camera, room_id: room-1, protocol: poe, vlan: cameras,
+      ip: 192.0.2.66, safety_critical: false }
+  - { device_id: cam_kitchen_01, device_type: camera, room_id: kitchen, protocol: poe, vlan: cameras,
+      ip: 192.0.2.67, stream_url: "<CAMERA_STREAM_URL>", fov_tags: [kitchen_door],
+      privacy_masks: ["<MASK_POLYGON>"], safety_critical: false }
+  - { device_id: doorbell_porch_01, device_type: doorbell_camera, room_id: porch, protocol: wifi, vlan: cameras,
+      ip: 192.0.2.68, snapshot_url: "<SNAPSHOT_URL>", safety_critical: false }
+network_links:
+  - { from: window_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_02, to: edge-box, medium: wifi, vlan: iot }
+  - { from: leak_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_03, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_04, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_05, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_06, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: cam_room1_01, to: edge-box, medium: ethernet, vlan: cameras }
+  - { from: cam_kitchen_01, to: edge-box, medium: ethernet, vlan: cameras }
+  - { from: doorbell_porch_01, to: edge-box, medium: wifi, vlan: cameras }

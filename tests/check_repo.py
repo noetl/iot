@@ -343,37 +343,44 @@ def is_ssid_placeholder(v) -> bool:
 
 
 # Review r8 P2 (Codex PR #23 round 5): mapping KEYS under an SSID- or secret-named key are data too (`ssid_map:
-# {<real SSID>: ...}`, `api_keys: {<short key>: ...}`), at any depth. A key passes only when it is a placeholder or one
-# of the narrowly scoped metadata names below (keep in sync with SSID_META_KEYS in
-# playbooks/inventory/inventory_validate.yaml, which additionally allows the inventory's DECLARED VLAN names):
-#   - under SSID keys: VLAN names used by the inventories, radio band ids and structural field names;
-#   - under secret keys: structural field names of a credential reference (`value`, `ref`, `type`, ...);
-#   - the declared credential-alias map `credentials: {<alias_id>: gsm://...}` (config/devices.example.yaml): an alias
-#     id key is allowed there only when its value is a gsm:// reference.
-SSID_META_KEYS = frozenset({
-    "mgmt", "iot", "cameras", "guest", "staff",                                      # VLAN names
-    "b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz",  # radio bands
-    "primary", "secondary", "name", "ssid", "band", "bands", "vlan", "vlans", "hidden", "enabled", "security",
-})
+# {<real SSID>: ...}`, `api_keys: {<short key>: ...}`), at any depth. Review r9 P2 (Codex PR #23 round 6): the
+# exceptions are PATH-SPECIFIC, each valid only in its own declared field (keep in sync with `ssid_leaves_bad` in
+# playbooks/inventory/inventory_validate.yaml, which checks ssid_by_vlan keys against the inventory's DECLARED VLANs):
+#   - VLAN names (mgmt, iot, cameras, guest) only as the DIRECT keys of `ssid_by_vlan`;
+#   - radio band ids only as the DIRECT keys of `ssid_by_band`;
+#   - credential metadata names (`ref`, `value`, `type`, ...) only inside a REFERENCE OBJECT: a mapping made of those
+#     names alone, with placeholder values, whose `ref` / `value` is a reference (gsm://..., {{ template }}, ${VAR});
+#   - alias ids only as the keys of the declared credential-alias map `credentials:` whose value is a gsm:// reference
+#     or a reference object.
+# Every other key below an SSID- or secret-named key must itself be a placeholder (<...>, {{...}}, ${...}, example-,
+# placeholder-, dummy-, REDACTED).
+VLAN_KEYS = frozenset({"mgmt", "iot", "cameras", "guest"})
+BAND_KEYS = frozenset({"b24", "b5", "b6", "2g", "5g", "6g", "2ghz", "24ghz", "2_4ghz", "5ghz", "6ghz"})
+SSID_FIELD_KEYS = {"ssid_by_vlan": VLAN_KEYS, "ssid_by_band": BAND_KEYS}
 SECRET_META_KEYS = frozenset({"value", "ref", "type", "kind", "alias", "source", "provider", "format", "name", "env",
                               "path", "version"})
+REF_FIELDS = frozenset({"ref", "value"})
+REFERENCE = re.compile(r"^(\{\{.*\}\}|gsm://\S+|\$\{?[A-Z_][A-Z0-9_]*\}?)$")
 ALIAS_MAP_KEYS = frozenset({"credentials"})
 
 
-def ssid_key_ok(k) -> bool:
-    return is_ssid_placeholder(k) or (isinstance(k, str) and snake(k) in SSID_META_KEYS)
+def is_reference_object(v) -> bool:
+    """A credential reference object: only metadata keys, placeholder values, and a `ref` / `value` that IS a
+    reference (gsm://..., {{ template }}, ${VAR}) — not merely a <PLACEHOLDER>."""
+    if not isinstance(v, dict) or not v:
+        return False
+    if not all(isinstance(k, str) and snake(k) in SECRET_META_KEYS and is_placeholder_scalar(x) for k, x in v.items()):
+        return False
+    return any(snake(k) in REF_FIELDS and isinstance(x, str) and bool(REFERENCE.match(x.strip())) for k, x in v.items())
 
 
-def secret_key_ok(k, v, parent) -> bool:
-    if is_placeholder_scalar(k) or (isinstance(k, str) and snake(k) in SECRET_META_KEYS):
-        return True
-    return (isinstance(parent, str) and snake(parent) in ALIAS_MAP_KEYS and isinstance(k, str)
-            and bool(ALIAS_VALUE.match(k)) and isinstance(v, str) and v.startswith("gsm://"))
-
-
-def ssid_leaves_ok(v) -> bool:
+def ssid_leaves_ok(v, field=None) -> bool:
+    """Every key and leaf below the SSID-named key `field` is a placeholder; the direct keys of ssid_by_vlan /
+    ssid_by_band may also be VLAN names / band ids (and only those)."""
+    allowed = SSID_FIELD_KEYS.get(snake(field), frozenset()) if isinstance(field, str) else frozenset()
     if isinstance(v, dict):
-        return all(ssid_key_ok(k) and ssid_leaves_ok(x) for k, x in v.items())
+        return all((is_ssid_placeholder(k) or (isinstance(k, str) and snake(k) in allowed)) and ssid_leaves_ok(x)
+                   for k, x in v.items())
     if isinstance(v, list):
         return all(ssid_leaves_ok(x) for x in v)
     return is_ssid_placeholder(v)
@@ -417,17 +424,27 @@ def embedded_collection_ok(line: str, start: int, leaves_ok):
 
 
 def secret_leaves_ok(v, parent=None) -> bool:
-    """Every key and leaf below the secret-named key `parent` is a placeholder (keys: see secret_key_ok)."""
+    """Every key and leaf below the secret-named key `parent` is a placeholder; reference objects and the declared
+    credential-alias map are the only places where non-placeholder keys are allowed (see is_reference_object)."""
     if isinstance(v, dict):
-        return all(secret_key_ok(k, x, parent) and secret_leaves_ok(x, k) for k, x in v.items())
+        if is_reference_object(v):
+            return True
+        alias_map = isinstance(parent, str) and snake(parent) in ALIAS_MAP_KEYS
+        for k, x in v.items():
+            if alias_map and isinstance(k, str) and ALIAS_VALUE.match(k) and (
+                    (isinstance(x, str) and x.startswith("gsm://")) or is_reference_object(x)):
+                continue
+            if not is_placeholder_scalar(k) or not secret_leaves_ok(x):
+                return False
+        return True
     if isinstance(v, list):
-        return all(secret_leaves_ok(x, parent) for x in v)
+        return all(secret_leaves_ok(x) for x in v)
     return is_placeholder_scalar(v)
 
 
 def leaves_check(key: str, secret: bool):
     """The key/leaf check for the value of `key` (secret wins over SSID, as everywhere in this scanner)."""
-    return (lambda val: secret_leaves_ok(val, key)) if secret else ssid_leaves_ok
+    return (lambda val: secret_leaves_ok(val, key)) if secret else (lambda val: ssid_leaves_ok(val, key))
 
 
 def is_auth_alias_location(doc, path: tuple) -> bool:
@@ -451,7 +468,7 @@ def structural_problems(doc) -> tuple[list[str], set[str]]:
             for k, v in node.items():
                 kp = path + (k,)
                 if isinstance(k, str) and is_ssid_key(k) and not is_secret_key(k):
-                    if not ssid_leaves_ok(v):
+                    if not ssid_leaves_ok(v, k):
                         problems.append(ssid_message(dotted(kp)) + " (structural)")
                     continue
                 if isinstance(k, str) and is_secret_key(k):
@@ -665,6 +682,12 @@ def selftest_scanner() -> int:
         # review r8 P2: mapping KEYS under secret-named keys are data (flow collection on one line)
         "api_keys: {actualshortkey: <VALUE>}", '{"token": {"' + "actual" + 'shortkey": "<VALUE>"}}', "pin_codes: {1234: <VALUE>}",
         "ssid_map: {" + "Ranch" + 'Wifi: "<IOT_SSID>"}',
+        # review r9 P2 (Codex PR #23 round 6): the exceptions are path-specific — exact probes, then neighbours
+        'ssid_map: {guest: "<IOT_SSID>"}', "api_keys: {name: <VALUE>}", "ssid_by_vlan: {staff: <SSID>}",
+        "ssid_by_vlan: {b5: <SSID>}", "ssid_by_band: {guest: <SSID>}", "ssid_by_band: {b5: {primary: <SSID>}}",
+        "ssid_map: {primary: <SSID>}", "wifi_ssid: [{name: <SSID>}]", "token: {type: <TOKEN_TYPE>}",
+        "api_keys: {value: <VALUE>}", "token: {ref: <NOT_A_REFERENCE>}", "secrets: {name: '{{ secret.x }}'}",
+        "credentials: {lock_api: {name: <VALUE>}}", "ssid_by_vlan: {guest: {name: <SSID>}}",
     ]
     good = [
         "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", 'token: "{{ secret.x }}"',
@@ -678,9 +701,14 @@ def selftest_scanner() -> int:
         "any 0.0.0.0", "ip: 10.0.X.Y", "section 4.1.2.", "id: sensor_v2.3.4",
         # review r8 P2: placeholder / metadata / declared-alias keys under secret / SSID keys
         'ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}', '{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}',
-        "ssid_by_vlan: {guest: <GUEST_SSID>, iot: <IOT_SSID>}", "ssid_by_band: {b24: <SSID>, b5: {primary: <SSID>}}",
+        "ssid_by_vlan: {guest: <GUEST_SSID>, iot: <IOT_SSID>}", "ssid_by_band: {b24: <SSID>, b5: [<SSID>]}",
         'api_keys: {"<KEY_NAME>": "<VALUE>"}', "credentials: {mrcool_api: 'gsm://<GCP_PROJECT>/x'}",
         "token: {value: '{{ secret.x }}'}",
+        # review r9 P2 (Codex PR #23 round 6): metadata keys only in their own field — VLAN names directly under
+        # ssid_by_vlan, band ids directly under ssid_by_band, credential metadata only inside a reference object
+        "ssidByVlan: {mgmt: <SSID>, cameras: example-cam}", "ssid_by_band: {6ghz: REDACTED, 2_4ghz: '${SSID_IOT}'}",
+        "token: {ref: 'gsm://<GCP_PROJECT>/t', type: <TOKEN_TYPE>}", "api_keys: {'<KEY_NAME>': {ref: 'gsm://<GCP_PROJECT>/k'}}",
+        "credentials: {lock_api: {ref: 'gsm://<GCP_PROJECT>/lock', version: <VERSION>}}",
     ]
     for i, line in enumerate(bad):
         if not scan_line(line):
@@ -733,6 +761,20 @@ def selftest_scanner() -> int:
         ("api_keys:\n  actualshortkey: <VALUE>\n", True), ("api_keys:\n  actualshortkey: <VALUE>\n", False),
         ("auth:\n  token:\n  - {actualshortkey: <A>}\n", False), ("credentials:\n  actualshortkey: <VALUE>\n", True),
         ("lock_codes:\n  %d: <VALUE>\n" % (1200 + 34), True), ("token:\n  inner: '{{ secret.x }}'\n", True),
+        # review r9 P2 (Codex PR #23 round 6): context-free exceptions are gone — exact probes, structured + line mode,
+        # flow, block and multi-line JSON
+        ('ssid_map: {guest: "<IOT_SSID>"}\n', True), ('ssid_map: {guest: "<IOT_SSID>"}\n', False),
+        ('ssid_map:\n  guest: "<IOT_SSID>"\n', True), ('ssid_map:\n  guest: "<IOT_SSID>"\n', False),
+        ('{"ssid_map": {\n  "guest": "<IOT_SSID>"\n}}\n', False), ('{"ssid_map": {"guest": "<IOT_SSID>"}}\n', True),
+        ("api_keys: {name: <VALUE>}\n", True), ("api_keys: {name: <VALUE>}\n", False),
+        ("api_keys:\n  name: <VALUE>\n", True), ("api_keys:\n  name: <VALUE>\n", False),
+        ('{"api_keys": {\n  "name": "<VALUE>"\n}}\n', False), ('{"api_keys": {"name": "<VALUE>"}}\n', True),
+        ("ssid_by_vlan:\n  staff: <SSID>\n", True), ("ssid_by_vlan:\n  b5: <SSID>\n", False),
+        ("radio:\n  ssid_by_band:\n    guest: <SSID>\n", True), ("radio:\n  ssid_by_band:\n    guest: <SSID>\n", False),
+        ("radio:\n  ssid_by_band:\n    b5:\n    - {primary: <SSID>, hidden: false}\n", True),
+        ("radio:\n  ssid_by_band:\n    b5:\n      primary: <SSID>\n", False),
+        ("token:\n  type: <TOKEN_TYPE>\n", True), ("credentials:\n  lock_api:\n    name: <VALUE>\n", True),
+        ("wifi:\n  ssid_by_vlan:\n    lobby: <SSID>\n", True),
     ]
     good_docs = [
         (pb % alias, True), ("api_key: '<API_KEY>'\n", True), ("token: ['<A>', '{{ secret.x }}']\n", True),
@@ -752,15 +794,22 @@ def selftest_scanner() -> int:
         ("- api_key:\n- other: 1\n", False), ("The token:\n- is stored in Secret Manager\n", False),
         ("api_key:\n\nnext: 1\n", False), ("radio:\n  ssid_by_band:\n    b24:\n    - <SSID>\n", False),
         # review r8 P2: placeholder keys, the declared credential-alias map (alias id -> gsm:// reference) and the
-        # metadata key vocabulary (VLAN names / radio bands / structural field names under SSID keys; `value` / `type`
-        # / `ref` ... under secret keys) stay allowed
+        # metadata keys in their own field (review r9: VLAN names under ssid_by_vlan, bands under ssid_by_band,
+        # `value` / `ref` ... inside a reference object) stay allowed
         ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', True), ('ssid_map: {"<IOT_SSID>": "<IOT_SSID>"}\n', False),
         ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', True), ('{"ssid_map": {"<IOT_SSID>": "<IOT_SSID>"}}\n', False),
         ('ssid_map:\n  "<IOT_SSID>": "<IOT_SSID>"\n', False), ("ssid_by_vlan:\n  guest: <GUEST_SSID>\n  iot: <IOT_SSID>\n", True),
-        ("radio:\n  ssid_by_band:\n    b5:\n    - {primary: <SSID>, hidden: false}\n", True),
         ('api_keys: {"<KEY_NAME>": "<VALUE>"}\n', True), ('{"api_keys": {"<KEY_NAME>": "<VALUE>"}}\n', False),
         ("credentials:\n  mrcool_api: gsm://<GCP_PROJECT>/iot-mrcool\n  lock_api: gsm://<GCP_PROJECT>/iot-lock\n", False),
         ('{"token": {"value": "{{ secret.x }}"}}\n', False), ("token:\n  ref: gsm://<GCP_PROJECT>/t\n", True),
+        # review r9 P2: each exception inside its own field, structured + line mode
+        ("ssid_by_vlan:\n  guest: <GUEST_SSID>\n  iot: <IOT_SSID>\n", False), ('{"ssid_by_vlan": {"guest": "<SSID>"}}\n', True),
+        ("radio:\n  ssid_by_band:\n    b5:\n    - <SSID>\n    b24: example-iot\n", True),
+        ("radio:\n  ssid_by_band:\n    b5: [<SSID>]\n", False),
+        ("credentials:\n  lock_api:\n    ref: gsm://<GCP_PROJECT>/lock\n    type: <TYPE>\n", True),
+        ("credentials:\n  lock_api:\n    ref: gsm://<GCP_PROJECT>/lock\n", False),
+        ('{"token": {"ref": "gsm://<GCP_PROJECT>/t", "version": "<V>"}}\n', True),
+        ("ssid_map:\n  '<IOT_SSID>': '<IOT_SSID>'\n", True),
     ]
     for i, (text, structured) in enumerate(bad_docs):
         if not scan_text(text, structured):

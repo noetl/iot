@@ -84,7 +84,12 @@ event (payload not an object, `ppm` missing / not a finite number, `water_leak` 
 the safety response (clock skew never blocks a shutoff); only the device-state update is rejected, logged as critical
 with a `safety_event_rejected` alert. The response runs in its own `noetl run` process: if it fails, returns an error
 or a non-ok result, a critical `safety_dispatch_failed` event + alert is recorded and the event is still persisted
-(review r8; the response playbooks themselves await their noetl 9.20 refactor under #22). Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+(review r8; the response playbooks themselves await their noetl 9.20 refactor under #22). Review r9: the response
+process is bounded by `dispatch_timeout_s` (trusted workload value, default 60 s, 1..600; a portable perl / bash
+watchdog terminates its whole process group — reason `timed out`), only an allowlisted result counts as success
+(status ok / success / succeeded / completed / closed / dispatched; `warning`, `partial`, `valve_unverified`, … are
+failures), and the failure record is written in the SAME database transaction as the event / state update or the
+critical rejection. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
 per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
 `[A-Za-z0-9_./-]`.
 

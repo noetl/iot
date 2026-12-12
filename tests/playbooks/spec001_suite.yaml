@@ -51,6 +51,12 @@ workflow:
         for t in SSID_MAP_KEY SSID_VLAN_KEY SSID_NESTED_KEY; do grep -q "\"<$t>\"" "$kf"; done
         sed -e "s/\"<SSID_MAP_KEY>\"/$sn/" -e "s/\"<SSID_VLAN_KEY>\"/lobby/" -e "s/\"<SSID_NESTED_KEY>\"/${sn}Iot/" \
           "$kf" > "{{ workload.out }}/ssid_map_keys_real.yaml"
+        # review r9 P2 (Codex PR #23 round 6): metadata keys OUTSIDE their declared field (a VLAN name under ssid_map /
+        # ssid_by_band, a band id under ssid_by_vlan, a structural name under a band, an undeclared VLAN)
+        cf="{{ workload.fx }}/ssid_context_keys.yaml"
+        for t in CTX_VLAN_KEY CTX_VLAN_AS_BAND CTX_BAND_AS_VLAN CTX_STRUCT_KEY CTX_UNDECLARED_VLAN; do grep -q "\"<$t>\"" "$cf"; done
+        sed -e 's/"<CTX_VLAN_KEY>"/guest/' -e 's/"<CTX_VLAN_AS_BAND>"/guest/' -e 's/"<CTX_BAND_AS_VLAN>"/b5/' \
+            -e 's/"<CTX_STRUCT_KEY>"/primary/' -e 's/"<CTX_UNDECLARED_VLAN>"/cameras/' "$cf" > "{{ workload.out }}/ssid_context_keys_real.yaml"
         # review r8 P2: IPv4 guard — CGNAT 100.64/10 boundaries and leading-zero dotted quads (built here, never
         # committed)
         cg="$((99 + 1))"; ff="$((250 + 5))"
@@ -239,6 +245,8 @@ workflow:
         ov_bytype=$(r ov_bytype $H --set inventory=$hs --set event_files=$ok_ev --set window_minutes_by_type='{"motion":-1}' --set out_dir="$o/ov_bytype")
         ts_now=$(r ts_now $H --set inventory=$hs --set event_files=$ok_ev --set now=2026-12-09T04:15:00 --set out_dir="$o/ts_now")
         ts_now_date=$(r ts_now_date $H --set inventory=$hs --set event_files=$ok_ev --set now=2026-02-30T04:15:00Z --set out_dir="$o/ts_now_date")
+        ts_now_y0=$(r ts_now_y0 $H --set inventory=$hs --set event_files=$ok_ev --set now=0000-01-01T00:00:00Z --set out_dir="$o/ts_now_y0")
+        ts_now_cross=$(r ts_now_cross $H --set inventory=$hs --set event_files=$ok_ev --set now=0001-01-01T00:30:00+01:00 --set out_dir="$o/ts_now_cross")
         ts_bound=$(r ts_bound $H --set inventory=$hs --set event_files=$ok_ev --set max_event_files=0 --set out_dir="$o/ts_bound")
         P="apply refused"; M="mode must be 'edge'"; I="not config/devices.example.yaml or a test fixture"
         E="events must not come from event files"; N="now must be empty"; K="confirm_apply must be"
@@ -271,6 +279,8 @@ workflow:
         printf '"ov_bytype":{"rc":%d,"msg":%s,"clean":%s},' $ov_bytype $(has ov_bytype "window_minutes_by_type values must be positive") $(gone "$o/ov_bytype")
         printf '"ts_now":{"rc":%d,"msg":%s,"clean":%s},' $ts_now $(has ts_now "$RF") $(gone "$o/ts_now")
         printf '"ts_now_date":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_date $(has ts_now_date "$RF") $(gone "$o/ts_now_date")
+        printf '"ts_now_y0":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_y0 $(has ts_now_y0 "$RF") $(gone "$o/ts_now_y0")
+        printf '"ts_now_cross":{"rc":%d,"msg":%s,"clean":%s},' $ts_now_cross $(has ts_now_cross "$RF") $(gone "$o/ts_now_cross")
         printf '"ts_bound":{"rc":%d,"msg":%s,"clean":%s}}\n' $ts_bound $(has ts_bound "max_event_files must be an integer 1..100000") $(gone "$o/ts_bound")
     next: { arcs: [ { step: nested3 } ] }
 
@@ -289,7 +299,7 @@ workflow:
         cp playbooks/ingest/device_event_ingest_subscribe.yaml "$w/"
         yq '.metadata.name = "device_event_ingest_stub" | .workflow = [{"step": "start", "tool": {"kind": "noop"}, "next": {"arcs": [{"step": "normalize"}]}}, {"step": "normalize", "tool": {"kind": "rhai", "code": "workload"}, "next": {"arcs": [{"step": "end"}]}}, {"step": "end", "tool": {"kind": "noop"}}]' \
           playbooks/ingest/device_event_ingest.yaml > "$w/device_event_ingest.yaml"
-        msg='{"device_id":"leak_kitchen_01","kind":"leak","ts":"2026-12-09T04:10:00Z","correlation_id":"test-wrap-0001","payload":{"water_leak":true,"note":"owner'"'"'s test"},"apply":"false","pg_auth":"evil_auth","now":"2000-01-01T00:00:00Z","propane_critical_ppm":99999,"propane_warn_ppm":99999}'
+        msg='{"device_id":"leak_kitchen_01","kind":"leak","ts":"2026-12-09T04:10:00Z","correlation_id":"test-wrap-0001","payload":{"water_leak":true,"note":"owner'"'"'s test"},"apply":"false","pg_auth":"evil_auth","now":"2000-01-01T00:00:00Z","propane_critical_ppm":99999,"propane_warn_ppm":99999,"dispatch_timeout_s":99999}'
         "$nb" run "$w/device_event_ingest_subscribe.yaml" --runtime local --payload "$msg" --json > "$o/wrap.json" 2>/dev/null
         rc=$?
         got=$(yq -p=json -o=json -r '.step_results.ingest // "{}"' "$o/wrap.json" 2>/dev/null); [ -n "$got" ] || got='{}'
@@ -301,20 +311,32 @@ workflow:
         "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set kind=propane --set propane_warn_ppm=2000 > "$o/badcfg.log" 2>&1; rc_cfg=$?
         cfg_msg=$(grep -q "propane_warn_ppm / propane_critical_ppm must be positive numbers" "$o/badcfg.log" && echo true || echo false)
         "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set kind=propane --set propane_critical_ppm=abc > "$o/badcfg2.log" 2>&1; rc_cfg2=$?
-        printf '{"rc":%d,"got":%s,"dispatch":"%s","tool":%s,"ingest_default_apply":"%s","rc_cfg":%d,"cfg_msg":%s,"rc_cfg2":%d}\n' $rc "$got" "$dispatch" "${args:-{\}}" "$dflt" $rc_cfg $cfg_msg $rc_cfg2
+        # review r9 P1 (Codex PR #23 round 6): the safety-response timeout is trusted configuration, an integer 1..600
+        to_bad=""
+        for v in 0 601 abc -5 1.5; do
+          "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set dispatch_timeout_s="$v" > "$o/badto.log" 2>&1; rc_to=$?
+          m=$(grep -q "dispatch_timeout_s must be an integer number of seconds 1..600" "$o/badto.log" && echo true || echo false)
+          to_bad="$to_bad{\"v\":\"$v\",\"rc\":$rc_to,\"msg\":$m},"
+        done
+        "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set dispatch_timeout_s=600 > "$o/okto.log" 2>&1; rc_to_ok=$?
+        to_dflt=$(yq '.workload.dispatch_timeout_s' playbooks/ingest/device_event_ingest.yaml)
+        printf '{"rc":%d,"got":%s,"dispatch":"%s","tool":%s,"ingest_default_apply":"%s","rc_cfg":%d,"cfg_msg":%s,"rc_cfg2":%d,"to_bad":[%s],"rc_to_ok":%d,"to_default":"%s"}\n' $rc "$got" "$dispatch" "${args:-{\}}" "$dflt" $rc_cfg $cfg_msg $rc_cfg2 "${to_bad%,}" $rc_to_ok "$to_dflt"
     next: { arcs: [ { step: nested4 } ] }
 
-  # Review round 7 P1 (Codex PR #23 round 4) + review round 8 (Codex PR #23 round 5 P1, in-scope part): the ROUTING and
-  # the dispatch-failure resilience of device_event_ingest with apply="true". For each variant the playbook is copied
-  # UNCHANGED except for its two postgres steps (upsert_state / reject / record_dispatch_failure -> rhai markers) into
+  # Review round 7 P1 (Codex PR #23 round 4) + review rounds 8 / 9 (Codex PR #23 rounds 5 / 6, in-scope part): the
+  # ROUTING and the dispatch-failure resilience of device_event_ingest with apply="true". For each variant the playbook
+  # is copied UNCHANGED except for its postgres steps (upsert_state / reject / persist_dispatch -> rhai markers) into
   # .noetl/test/route_<variant>/playbooks/ingest/, next to playbooks/safety/{water_leak,propane_leak}_response.yaml
   # STUBS, and run from that directory: the REAL `dispatch_safety` step starts the response in a separate `noetl run`
-  # process and the REAL `dispatch_check` step classifies the outcome. Variants: ok (stub returns status ok and echoes
-  # the arguments it received), fail (stub throws -> exit 1), nonok (stub exits 0 but returns {status: error, ok:
-  # false}), missing (no response playbook at all), real (the UNCHANGED playbooks/safety/*.yaml from this repo, which
-  # the noetl 9.20 local runtime refuses to load: deferred refactor, #22). apply="true" uses the system clock, so the
-  # timestamps are: a past RFC 3339 time (valid), "bad" (invalid) and 2099 (future). executed_steps shows which steps
-  # ran and in which order; step_results.dispatch_check shows the outcome and the safety_dispatch_failed SQL.
+  # process (bounded by the watchdog) and the REAL `dispatch_check` step classifies the outcome and builds the ONE
+  # transaction that `persist_dispatch` runs. Variants: ok (stub returns status ok and echoes the arguments it received),
+  # fail (stub throws -> exit 1), nonok (stub exits 0 but returns {status: error, ok: false}), missing (no response
+  # playbook), real (the UNCHANGED playbooks/safety/*.yaml, which the noetl 9.20 local runtime refuses to load: deferred
+  # refactor, #22), hang (stub shell step records its PID and sleeps 30 s; dispatch_timeout_s=1, perl watchdog), hangsh
+  # (same, portable sh watchdog forced with NOETL_IOT_DISPATCH_WATCHDOG=sh), big (stub output beyond the capture limit)
+  # and st_* (one response-result signal each: the strict status allowlist, review r9 P1). apply="true" uses the system
+  # clock, so the timestamps are: a past RFC 3339 time (valid), "bad" (invalid) and 2099 (future). executed_steps shows
+  # which steps ran and in which order; step_results.dispatch_check shows the outcome and the transaction SQL.
   - step: nested4
     tool:
       kind: shell
@@ -322,15 +344,23 @@ workflow:
         o="{{ workload.out }}"; nb="${NOETL:-noetl}"; repo="$PWD"
         case "$nb" in /*) ;; */*) nb="$repo/$nb" ;; esac
         export NOETL="$nb"
+        hdr='apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: %s_stub, path: iot/tests/%s_stub }\nworkload: { device_id: "<DEVICE_ID>", correlation_id: "", payload: {}, warn_ppm: 0, critical_ppm: 0 }\nworkflow:\n'
         stub() {  # stub <dir> <name> <rhai code>
-          printf 'apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: %s_stub, path: iot/tests/%s_stub }\nworkload: { device_id: "<DEVICE_ID>", correlation_id: "", payload: {}, warn_ppm: 0, critical_ppm: 0 }\nworkflow:\n  - step: start\n    tool: { kind: rhai, code: %s }\n' "$2" "$2" "$3" > "$1/playbooks/safety/$2.yaml"
+          printf "$hdr"'  - step: start\n    tool: { kind: rhai, code: %s }\n' "$2" "$2" "$3" > "$1/playbooks/safety/$2.yaml"
         }
-        mkroute() {  # mkroute <variant> <rhai code of both stubs | "" (no stubs) | real>
+        stub_sh() {  # stub_sh <dir> <name> <shell command>
+          printf "$hdr"'  - step: start\n    tool: { kind: shell, command: "%s" }\n' "$2" "$2" "$3" > "$1/playbooks/safety/$2.yaml"
+        }
+        mkroute() {  # mkroute <variant> <rhai code of both stubs | "" (no stubs) | real | sh:<shell command>>
           d="$o/route_$1"; mkdir -p "$d/playbooks/ingest" "$d/playbooks/safety"
           yq '(.workflow[] | select(.tool.kind == "postgres") | .tool) |= {"kind": "rhai", "code": "\"stub\""}' \
             "$repo/playbooks/ingest/device_event_ingest.yaml" > "$d/playbooks/ingest/device_event_ingest.yaml"
-          if [ "$2" = real ]; then cp "$repo/playbooks/safety/water_leak_response.yaml" "$repo/playbooks/safety/propane_leak_response.yaml" "$d/playbooks/safety/"
-          elif [ -n "$2" ]; then stub "$d" water_leak_response "$2"; stub "$d" propane_leak_response "$2"; fi
+          case "$2" in
+            real) cp "$repo/playbooks/safety/water_leak_response.yaml" "$repo/playbooks/safety/propane_leak_response.yaml" "$d/playbooks/safety/" ;;
+            sh:*) stub_sh "$d" water_leak_response "${2#sh:}"; stub_sh "$d" propane_leak_response "${2#sh:}" ;;
+            "") ;;
+            *) stub "$d" water_leak_response "$2"; stub "$d" propane_leak_response "$2" ;;
+          esac
         }
         echo_args="'#{ status: \"ok\", device_id: workload.device_id, correlation_id: workload.correlation_id, payload: workload.payload, warn_ppm: workload.warn_ppm, critical_ppm: workload.critical_ppm }'"
         mkroute ok "$echo_args"
@@ -338,27 +368,62 @@ workflow:
         mkroute nonok "'#{ status: \"error\", ok: false }'"
         mkroute missing ""
         mkroute real real
+        # a hanging response: records the PID of its shell (exec -> the sleep itself) so the suite can prove the whole
+        # process group was terminated
+        mkroute hang "sh:echo \$\$ > $repo/$o/route_hang/hang.pid; exec sleep 30"
+        mkroute hangsh "sh:echo \$\$ > $repo/$o/route_hangsh/hang.pid; exec sleep 30"
+        # output far beyond the capture limit (256 KiB): fails closed
+        mkroute big "'let s = \"xxxxxxxxxxxxxxxx\"; while s.len() < 400000 { s += s; } #{ status: \"ok\", blob: s }'"
+        # review r9 P1: strict response-status allowlist, one signal per variant
+        mkroute st_warning "'#{ status: \"warning\" }'"
+        mkroute st_partial "'#{ status: \"partial\" }'"
+        mkroute st_valve_unverified "'#{ status: \"valve_unverified\" }'"
+        mkroute st_degraded "'#{ status: \"degraded\" }'"
+        mkroute st_unknown "'#{ status: \"unknown\" }'"
+        mkroute st_okfalse "'#{ ok: false }'"
+        mkroute st_error "'#{ error: \"valve did not confirm\" }'"
+        mkroute st_status_num "'#{ status: 1 }'"
+        mkroute st_closed "'#{ status: \"Closed\", valve: \"closed\" }'"
+        mkroute st_dispatched "'#{ status: \"dispatched\", ok: true }'"
+        mkroute st_absent "'#{ valve: \"closed\" }'"
+        mkroute st_oktrue "'#{ ok: true, error: \"\" }'"
         stubbed=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres" or .tool.kind == "playbook") | .step]' "$o/route_ok/playbooks/ingest/device_event_ingest.yaml")
+        # review r9 P2: the database steps of the REAL playbook — one postgres step per path, each running one rendered
+        # transaction; after a dispatch there is exactly ONE database step
+        # (template braces shown as [[ ]] so the step output is never re-rendered)
+        pg=$(yq -o=json -I=0 '[.workflow[] | select(.tool.kind == "postgres") | {"step": .step, "command": (.tool.command | sub("\{\{"; "[[") | sub("\}\}"; "]]"))}]' playbooks/ingest/device_event_ingest.yaml)
+        after=$(yq -o=json -I=0 '[.workflow[] | select(.step == "dispatch_check") | .next.arcs[].step] | unique' playbooks/ingest/device_event_ingest.yaml)
         real_loadable=false
         for f in water_leak_response propane_leak_response; do
           if "$nb" dsl validate "$o/route_real/playbooks/safety/$f.yaml" >/dev/null 2>&1; then real_loadable=true; fi
         done
-        run() {  # run <variant> <name> <device> <kind> <ts> <payload>
-          ( cd "$o/route_$1" && "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set apply=true \
-              --set device_id="$3" --set kind="$4" --set ts="$5" --set correlation_id="test-route-$2" --set payload="$6" \
-              --json > "../route_$1_$2.json" 2>/dev/null )
+        run() {  # run <variant> <name> <device> <kind> <ts> <payload> [extra noetl args...]
+          v=$1; n=$2; dev=$3; knd=$4; ts=$5; pl=$6; shift 6
+          t0=$(date +%s)
+          ( cd "$o/route_$v" && "$nb" run playbooks/ingest/device_event_ingest.yaml --runtime local --set apply=true \
+              --set device_id="$dev" --set kind="$knd" --set ts="$ts" --set correlation_id="test-route-$n" --set payload="$pl" \
+              "$@" --json > "../route_${v}_$n.json" 2>/dev/null )
           rc=$?
-          f="$o/route_$1_$2.json"
+          secs=$(( $(date +%s) - t0 ))
+          alive=null
+          if [ -f "$o/route_$v/hang.pid" ]; then
+            pid=$(cat "$o/route_$v/hang.pid"); rm -f "$o/route_$v/hang.pid"
+            sleep 1
+            if kill -0 "$pid" 2>/dev/null; then alive=true; kill -9 "$pid" 2>/dev/null; else alive=false; fi
+          fi
+          f="$o/route_${v}_$n.json"
           steps=$(sed -n '/^{/,$p' "$f" | yq -p=json -o=json -I=0 '.executed_steps // []' 2>/dev/null); [ -n "$steps" ] || steps='[]'
-          dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null)
-          printf '%s' "$dc" | yq -p=json -o=json -I=0 '.' >/dev/null 2>&1 || dc=null
-          printf '"%s":{"rc":%d,"steps":%s,"dc":%s}' "$2" $rc "$steps" "$dc"
+          # step results are JSON text: decode, drop the oversized stub blob, re-encode on one line
+          dc=$(sed -n '/^{/,$p' "$f" | yq -p=json -r '.step_results.dispatch_check // "null"' 2>/dev/null | yq -p=json -o=json -I=0 'del(.response_result.blob)' 2>/dev/null)
+          [ -n "$dc" ] || dc=null
+          printf '"%s":{"rc":%d,"secs":%d,"alive":%s,"steps":%s,"dc":%s}' "$n" $rc $secs $alive "$steps" "$dc"
         }
-        printf '{"stubbed":%s,"real_loadable":%s,"ok":{' "$stubbed" "$real_loadable"
+        printf '{"stubbed":%s,"pg":%s,"after_dispatch_check":%s,"real_loadable":%s,"ok":{' "$stubbed" "$pg" "$after" "$real_loadable"
         run ok pw_bad_ts propane_utility_01 propane bad '{"ppm":750,"alarm_ppm":1,"warn_ppm":9999}'; printf ','
         run ok pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'; printf ','
         run ok leak_bad_ts leak_kitchen_01 leak 2026-12-09T24:00:00Z '{"water_leak":true}'; printf ','
         run ok leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
+        run ok leak_ok_t5 leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=5; printf ','
         run ok mal_bad_ts propane_utility_01 propane bad '{"ppm":"1250"}'; printf ','
         run ok hb_ok leak_kitchen_01 heartbeat 2026-01-01T00:00:00Z '{"status":"ok"}'; printf ','
         run ok hb_future leak_kitchen_01 heartbeat 2099-01-01T00:00:00Z '{"status":"ok"}'
@@ -369,6 +434,19 @@ workflow:
           run "$v" leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'; printf ','
           run "$v" pw_bad_ts propane_utility_01 propane bad '{"ppm":750}'; printf ','
           run "$v" pc_future propane_utility_01 propane 2099-01-01T00:00:00Z '{"ppm":1250}'
+        done
+        printf '},"hang":{'
+        run hang leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=1; printf ','
+        run hang pw_bad_ts propane_utility_01 propane bad '{"ppm":750}' --set dispatch_timeout_s=1
+        printf '},"hangsh":{'
+        NOETL_IOT_DISPATCH_WATCHDOG=sh run hangsh leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}' --set dispatch_timeout_s=1
+        printf '},"big":{'
+        run big leak_ok leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'
+        printf '},"st":{'
+        sep=""
+        for v in warning partial valve_unverified degraded unknown okfalse error status_num closed dispatched absent oktrue; do
+          printf '%s' "$sep"; sep=","
+          run "st_$v" "$v" leak_kitchen_01 leak 2026-01-01T00:00:00Z '{"water_leak":true}'
         done
         printf '}}\n'
     next: { arcs: [ { step: l_example } ] }
@@ -888,6 +966,104 @@ workflow:
     tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
             args: { device_id: "Leak Kitchen", kind: leak, ts: "2026-12-09T04:10:00Z", correlation_id: "test-corr-0210", now: "{{ workload.now }}",
                     payload: '{"water_leak":true}' } }
+    next: { arcs: [ { step: i_y0 } ] }
+  # ---- review round 9 (Codex PR #23 round 6) P2: RFC 3339 years 0001-9999 (input AND UTC-normalised), zero padding ----
+  - step: i_y0
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "0000-01-01T00:00:00Z", correlation_id: "test-corr-0301", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y1 } ] }
+  - step: i_y1
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "0001-01-01T00:00:00Z", correlation_id: "test-corr-0302", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y1_off } ] }
+  - step: i_y1_off
+    # +01:00 offset that lands exactly ON 0001-01-01T00:00:00Z: valid
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "0001-01-01T01:00:00+01:00", correlation_id: "test-corr-0303", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y1_cross } ] }
+  - step: i_y1_cross
+    # 0001-01-01T00:30+01:00 = year 0000 in UTC: rejected
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "0001-01-01T00:30:00+01:00", correlation_id: "test-corr-0304", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y9999 } ] }
+  - step: i_y9999
+    # the last representable instant parses (then it is > 300 s in the future)
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "9999-12-31T23:59:59.999Z", correlation_id: "test-corr-0305", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y9999_cross } ] }
+  - step: i_y9999_cross
+    # 9999-12-31T23:59:59-00:01 = year 10000 in UTC: not a timestamp at all
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "9999-12-31T23:59:59-00:01", correlation_id: "test-corr-0306", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y0999 } ] }
+  - step: i_y0999
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: heartbeat, ts: "0999-06-01T12:00:00.250+02:00", correlation_id: "test-corr-0307", now: "{{ workload.now }}",
+                    payload: '{"status":"ok"}' } }
+    next: { arcs: [ { step: i_y0_alarm } ] }
+  - step: i_y0_alarm
+    # a valid leak ALARM with a year-0000 timestamp is still dispatched; only the state update is rejected (critical)
+    tool: { kind: playbook, path: ../../playbooks/ingest/device_event_ingest.yaml, return_result: true, result_step: normalize,
+            args: { device_id: leak_kitchen_01, kind: leak, ts: "0000-12-31T23:59:59Z", correlation_id: "test-corr-0308", now: "{{ workload.now }}",
+                    payload: '{"water_leak":true}' } }
+    next: { arcs: [ { step: h_ts_years } ] }
+  - step: h_ts_years
+    # DB-shaped observations with boundary years: year 0000, offsets crossing 0001-01-01 / 9999-12-31 are bad
+    # observations; 0001-01-01T00:00:00Z and 0999-... parse and are emitted zero-padded (states + SQL)
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_small.yaml", now: "{{ workload.now }}", write_files: "false", events_dir: "",
+                    observations: '{"zigbee-coordinator":{"last_seen_at":"2026-12-09T04:10:00Z"},"leak_kitchen_01":{"last_seen_at":"0999-06-01T00:00:00Z"},"motion_common_01":{"last_seen_at":"0000-01-01T00:00:00Z"},"window_room1_01":{"last_seen_at":"0001-01-01T00:30:00+01:00"},"hvac_room1_01":{"last_seen_at":"0001-01-01T01:00:00+01:00"},"gateway-fw":{"last_seen_at":"9999-12-31T23:59:59-00:01"}}' } }
+    next: { arcs: [ { step: g_prev_offline } ] }
+  # ---- review round 9 (Codex PR #23 round 6) P2: a never-seen 'offline' from an earlier sweep is no proof of life ----
+  - step: g_prev_offline
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"motion_kitchen_02":"offline"}', open_alerts: '[{"device_id":"motion_kitchen_02","kind":"device_offline","severity":"warning"}]',
+                    observations: '{"motion_kitchen_02":{"last_seen_at":null,"battery_pct":null,"cloud_reachable":null,"ever_seen":false}}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: g_seen_silent } ] }
+  - step: g_seen_silent
+    # really seen (DB last_seen_at 02:00Z), silent since: offline as usual, grace irrelevant
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false", events_dir: "",
+                    previous: '{"motion_kitchen_02":"offline"}', open_alerts: '[{"device_id":"motion_kitchen_02","kind":"device_offline","severity":"warning"}]',
+                    observations: '{"zigbee-coordinator":{"last_seen_at":"2026-12-09T04:10:00Z"},"motion_kitchen_02":{"last_seen_at":"2026-12-09T02:00:00Z","ever_seen":true}}' } }
+    next: { arcs: [ { step: g_ever_seen } ] }
+  - step: g_ever_seen
+    # explicit durable evidence without a usable time (ever_seen: true): never seen-like grace, offline
+    tool: { kind: playbook, path: ../../playbooks/inventory/health_evaluate.yaml, return_result: true, result_step: evaluate,
+            args: { inventory: "{{ workload.fx }}/health_new_device.yaml", now: "{{ workload.now }}", write_files: "false",
+                    previous: '{"motion_kitchen_02":"unknown"}', observations: '{"motion_kitchen_02":{"ever_seen":true}}',
+                    event_files: "{{ workload.ev }}/coordinator_heartbeat_ok.json" } }
+    next: { arcs: [ { step: l_capture_fields } ] }
+  # ---- review round 9 (Codex PR #23 round 6) P1: capture evidence from capture-specific fields ----
+  - step: l_capture_fields
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_fields.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_fields" } }
+    next: { arcs: [ { step: l_capture_probe } ] }
+  - step: l_capture_probe
+    # the exact Codex probe: device_type motion + stream_url in a guest room, nothing else wrong
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_load.yaml, return_result: true, result_step: plan,
+            args: { inventory: "{{ workload.fx }}/invalid_capture_probe.yaml", fail_on_invalid: "false", out_dir: "{{ workload.out }}/l_capture_probe" } }
+    next: { arcs: [ { step: v_ssid_ctx_placeholders } ] }
+  # ---- review round 9 (Codex PR #23 round 6) P2: SSID map-key exceptions are path-specific ----
+  - step: v_ssid_ctx_placeholders
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/ssid_context_keys.yaml" } }
+    next: { arcs: [ { step: v_ssid_ctx_git } ] }
+  - step: v_ssid_ctx_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_context_keys_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_ssid_ctx_edge } ] }
+  - step: v_ssid_ctx_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/ssid_context_keys_real.yaml", mode: edge } }
     next: { arcs: [ { step: files } ] }
 
   - step: files
@@ -905,7 +1081,8 @@ workflow:
                  s_sweep/health_sweep.sql g_new/health_sweep.sql l_routes_ctrl/inventory_load.sql pwned_quote pwned_subst \
                  l_topo_dir/inventory_load.sql l_topo_dir/topology.json l_capture/inventory_load.sql l_capture/topology.json \
                  l_topo_disc/inventory_load.sql l_topo_disc/topology.json \
-                 l_link_guest/inventory_load.sql l_vlan_contra/inventory_load.sql l_vlan_contra/topology.json; do
+                 l_link_guest/inventory_load.sql l_vlan_contra/inventory_load.sql l_vlan_contra/topology.json \
+                 l_capture_fields/inventory_load.sql l_capture_probe/inventory_load.sql l_capture_probe/topology.json; do
           if [ -s "$o/$f" ] || [ -e "$o/$f" -a "${f#pwned}" != "$f" ]; then v=true; else v=false; fi
           printf '%s"%s":%s' "$sep" "$f" "$v"; sep=","
         done
@@ -917,6 +1094,8 @@ workflow:
         # open alerts are unique per (device, kind, alert_key) — the old per-(device, kind) index is dropped
         printf ',"schema_device_added_idx":%s' "$(grep -q "event_device_added_idx ON iot.event (device_id, occurred_at) WHERE kind = 'device_added';" db/schema.sql && echo true || echo false)"
         printf ',"schema_alert_key":%s' "$(grep -q 'alert_open_key_uniq ON iot.alert (device_id, kind, alert_key) WHERE status' db/schema.sql && grep -q 'DROP INDEX IF EXISTS iot.alert_open_uniq;' db/schema.sql && echo true || echo false)"
+        # review r9 P2: the DB-backed sweep supplies durable "seen" evidence (last_seen_at + ever_seen) per device
+        printf ',"sweep_reads_ever_seen":%s' "$(yq '.workflow[] | select(.step == "read_state") | .tool.command' playbooks/inventory/device_health_sweep.yaml | grep -q "'ever_seen', d.last_seen_at IS NOT NULL" && echo true || echo false)"
         printf '}\n'
     next: { arcs: [ { step: cwd } ] }
 
@@ -1035,6 +1214,23 @@ workflow:
         j_i_ts_bad_malformed_leak: "{{ i_ts_bad_malformed_leak.data }}"
         j_i_ts_bad_low: "{{ i_ts_bad_low.data }}"
         j_i_ts_bad_id: "{{ i_ts_bad_id.data }}"
+        j_i_y0: "{{ i_y0.data }}"
+        j_i_y1: "{{ i_y1.data }}"
+        j_i_y1_off: "{{ i_y1_off.data }}"
+        j_i_y1_cross: "{{ i_y1_cross.data }}"
+        j_i_y9999: "{{ i_y9999.data }}"
+        j_i_y9999_cross: "{{ i_y9999_cross.data }}"
+        j_i_y0999: "{{ i_y0999.data }}"
+        j_i_y0_alarm: "{{ i_y0_alarm.data }}"
+        j_h_ts_years: "{{ h_ts_years.data }}"
+        j_g_prev_offline: "{{ g_prev_offline.data }}"
+        j_g_seen_silent: "{{ g_seen_silent.data }}"
+        j_g_ever_seen: "{{ g_ever_seen.data }}"
+        j_l_capture_fields: "{{ l_capture_fields.data }}"
+        j_l_capture_probe: "{{ l_capture_probe.data }}"
+        j_v_ssid_ctx_placeholders: "{{ v_ssid_ctx_placeholders.data }}"
+        j_v_ssid_ctx_git: "{{ v_ssid_ctx_git.data }}"
+        j_v_ssid_ctx_edge: "{{ v_ssid_ctx_edge.data }}"
       code: |
         fn p(s) { let v = parse_json(s); if type_of(v) == "map" { v } else { #{ ok: false, errors: ["(no result)"] } } }
         fn has(list, sub) { if type_of(list) != "array" { return false; } for x in list { if type_of(x) == "string" && x.contains(sub) { return true; } } false }
@@ -1305,28 +1501,56 @@ workflow:
         fn route_ok(x, want) { type_of(x) == "map" && x.rc == 0 && x.steps == want }
         let stub_ok = type_of(n4.stubbed) == "array" && n4.stubbed.len() == 0;
         let D = ["start", "clock", "normalize", "dispatch_safety", "dispatch_check"];
+        let DP = D + ["persist_dispatch", "end"];
         let r4 = n4.ok;
         let r_ok = stub_ok
-          && route_ok(r4.pw_bad_ts, D + ["reject", "end"])
-          && route_ok(r4.pc_future, D + ["reject", "end"])
-          && route_ok(r4.leak_bad_ts, D + ["reject", "end"])
-          && route_ok(r4.leak_ok, D + ["upsert_state", "end"])
+          && route_ok(r4.pw_bad_ts, DP)
+          && route_ok(r4.pc_future, DP)
+          && route_ok(r4.leak_bad_ts, DP)
+          && route_ok(r4.leak_ok, DP)
           && route_ok(r4.mal_bad_ts, ["start", "clock", "normalize", "reject", "end"])
           && route_ok(r4.hb_ok, ["start", "clock", "normalize", "upsert_state", "end"])
           && route_ok(r4.hb_future, ["start", "clock", "normalize", "reject", "end"]);
-        c.push(tc_case("ingest-apply-routing-dispatch-first-then-state-or-reject", "TC-001-38 review r7 P1", r_ok, to_json(r4)));
-        // review r8 (Codex PR #23 round 5 P1, in-scope part): a successful response records NO safety_dispatch_failed
-        // and receives only the validated reading + the trusted thresholds
+        c.push(tc_case("ingest-apply-routing-dispatch-first-then-state-or-reject", "TC-001-38 review r7 P1 / r9 P2", r_ok, to_json(r4)));
+        // review r9 P2 (Codex PR #23 round 6): ONE transaction per path. `tx_ok`: the rendered SQL holds exactly one
+        // BEGIN; / COMMIT; pair (first and last statement), and every needle appears INSIDE it, in this order
+        fn lines_eq(q, l) { let n = 0; for x in q.split("\n") { if x == l { n += 1; } } n }
+        fn tx_ok(q, needles) {
+          if type_of(q) != "string" || !q.starts_with("BEGIN;\n") || !q.ends_with("COMMIT;\n") { return false; }
+          if lines_eq(q, "BEGIN;") != 1 || lines_eq(q, "COMMIT;") != 1 || q.contains("ROLLBACK") { return false; }
+          let at = 0;
+          for nd in needles { let i = q.index_of(nd); if i < at { return false; } at = i; }
+          true
+        }
+        let STATE = ["INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)", "UPDATE iot.device\n   SET last_seen_at"];
+        let REJECT = ["'rejected', 'critical'", "'safety_event_rejected'"];
+        let FAILED = ["'safety_dispatch_failed', 'critical'", "INSERT INTO iot.alert AS a", "'count', COALESCE((a.details->>'count')::int, 0) + 1"];
+        // the real playbook: postgres steps upsert_state / reject / persist_dispatch, each running ONE rendered
+        // transaction; dispatch_check routes ONLY to persist_dispatch (no separate failure-record step any more)
+        let pgs = #{}; if type_of(n4.pg) == "array" { for x in n4.pg { pgs[x.step] = x.command; } }
+        fn tr(v) { let t = "" + v; t.trim(); t }
+        let pg_ok = pgs.len() == 3 && tr(pgs.upsert_state) == "[[ normalize.sql.state_tx ]]" && tr(pgs.reject) == "[[ normalize.sql.reject ]]"
+          && tr(pgs.persist_dispatch) == "[[ dispatch_check.sql ]]" && n4.after_dispatch_check == ["persist_dispatch"];
+        let io_tx = p(j_i_ok); let ib_tx = p(j_i_bad_ts); let im_tx = p(j_i_pp_str);
+        let st_q = if type_of(io_tx.sql) == "map" { io_tx.sql.state_tx } else { "" };
+        let rj_q = if type_of(ib_tx.sql) == "map" { ib_tx.sql.reject } else { "" };
+        let rm_q = if type_of(im_tx.sql) == "map" { im_tx.sql.reject } else { "" };
+        let plain_tx = tx_ok(st_q, STATE) && st_q.contains("GREATEST(last_seen_at, LEAST('2026-12-09T04:10:00Z'::timestamptz, now()))")
+          && tx_ok(rj_q, ["'rejected', 'warning'"]) && tx_ok(rm_q, ["'rejected', 'critical'", "'malformed_safety_event'"]);
+        c.push(tc_case("ingest-each-path-one-transaction", "TC-001-42 review r9 P2", pg_ok && plain_tx, to_json(n4.pg) + " " + to_json(n4.after_dispatch_check) + " " + st_q + " " + rj_q));
+        // review r8 P1: a successful response records NO safety_dispatch_failed and receives only the validated reading
+        // + the trusted thresholds; review r9: its event / state or rejection is still ONE transaction
         // the child workload holds scalars as text and nested values as JSON text (local runtime), as with `args:`
         fn fnum(v) { if type_of(v) == "i64" { v.to_float() } else if type_of(v) == "string" { parse_float(v) } else { v } }
         fn jv(v) { if type_of(v) == "string" { let x = (); try { x = parse_json(v); } catch { x = v; } x } else { v } }
         let ok_all = true; let ok_detail = [];
-        for name in ["pw_bad_ts", "pc_future", "leak_bad_ts", "leak_ok"] {
+        for pr in [["pw_bad_ts", REJECT], ["pc_future", REJECT], ["leak_bad_ts", REJECT], ["leak_ok", STATE], ["leak_ok_t5", STATE]] {
+          let name = pr[0];
           let x = r4[name];
           let dc = if type_of(x) == "map" { x.dc } else { () };
-          let good = type_of(dc) == "map" && dc.ok == true && dc.sql == "" && dc.rc == 0 && dc.status == "ok"
+          let good = type_of(dc) == "map" && dc.ok == true && dc.rc == 0 && dc.status == "ok" && dc.timed_out == false
             && type_of(dc.response_result) == "map" && dc.response_result.status == "ok"
-            && dc.response_result.correlation_id == "test-route-" + name && !to_json(x.steps).contains("record_dispatch_failure");
+            && dc.response_result.correlation_id == "test-route-" + name && tx_ok(dc.sql, pr[1]) && !dc.sql.contains("safety_dispatch_failed");
           ok_detail.push(#{ n: name, dc: dc });
           if !good { ok_all = false; }
         }
@@ -1336,36 +1560,72 @@ workflow:
           && type_of(r4.leak_ok.dc) == "map" && jv(r4.leak_ok.dc.response_result.payload) == #{ water_leak: true }
           && r4.mal_bad_ts.dc == () && r4.hb_ok.dc == ();
         c.push(tc_case("ingest-safety-dispatch-ok-no-failure-record-trusted-args", "TC-001-41 review r8 P1", ok_all && args_ok, to_json(ok_detail)));
-        // a failing (exit != 0), non-ok (status error / ok false) or missing response never drops the event: the run
-        // completes, records ONE critical safety_dispatch_failed event + open alert (counted per device and kind), then
-        // still applies the state update (valid ts) or the critical rejection (invalid / future ts)
+        // a failing (exit != 0), non-ok, missing, hanging or oversized response never drops the event: the run
+        // completes and ONE transaction holds the critical safety_dispatch_failed event + open alert (counted per device
+        // and kind) AND the state update (valid ts) or the critical rejection (invalid / future ts); the alert's
+        // details.state_applied says which, truthfully
         fn failed_ok(x, dev, knd, tail, why) {
           if type_of(x) != "map" || x.rc != 0 || type_of(x.dc) != "map" { return false; }
           let q = x.dc.sql;
-          x.steps == ["start", "clock", "normalize", "dispatch_safety", "dispatch_check", "record_dispatch_failure", tail, "end"]
-            && x.dc.ok == false && x.dc.reason.contains(why)
-            && q.contains("INSERT INTO iot.event") && q.contains("'safety_dispatch_failed', 'critical'")
-            && q.contains("INSERT INTO iot.alert AS a") && q.contains("VALUES ('" + dev + "', 'safety_dispatch_failed', '" + knd + "', 'critical', 'open'")
+          let applied = tail == "state";
+          x.steps == ["start", "clock", "normalize", "dispatch_safety", "dispatch_check", "persist_dispatch", "end"]
+            && x.dc.ok == false && x.dc.reason.contains(why) && x.dc.state_applied == applied
+            && tx_ok(q, ["'safety_dispatch_failed', 'critical'", "VALUES ('" + dev + "', 'safety_dispatch_failed', '" + knd + "', 'critical', 'open'"]
+                        + (if applied { ["INSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nVALUES ('" + dev + "', '" + knd + "'", "UPDATE iot.device\n   SET last_seen_at"] } else { ["'rejected', 'critical'", "'safety_event_rejected'"] }))
             && q.contains("ON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO UPDATE SET")
             && q.contains("'count', COALESCE((a.details->>'count')::int, 0) + 1")
+            && q.contains("\"state_applied\":" + applied) && q.contains("\"same_transaction\":true")
+            && (if applied { !q.contains("'rejected'") && q.contains("state update applied in the same transaction") } else { !q.contains("UPDATE iot.device\n") && q.contains("state update rejected in the same transaction") })
         }
         let f_all = true;
         for v in [["fail", "exited with code"], ["nonok", "non-ok result"], ["missing", "exited with code"]] {
           let r = n4[v[0]];
-          if !(failed_ok(r.leak_ok, "leak_kitchen_01", "leak", "upsert_state", v[1])
+          if !(failed_ok(r.leak_ok, "leak_kitchen_01", "leak", "state", v[1])
                && failed_ok(r.pw_bad_ts, "propane_utility_01", "propane", "reject", v[1])
                && failed_ok(r.pc_future, "propane_utility_01", "propane", "reject", v[1])) { f_all = false; }
         }
-        c.push(tc_case("ingest-safety-dispatch-failure-still-persists-and-alerts", "TC-001-41 review r8 P1", f_all, to_json([n4.fail, n4.nonok, n4.missing])));
+        c.push(tc_case("ingest-safety-dispatch-failure-one-transaction-with-event", "TC-001-41/42 review r8 P1 / r9 P2", f_all, to_json([n4.fail, n4.nonok, n4.missing])));
         // the UNCHANGED playbooks/safety/*_response.yaml (noetl 9.20 refactor deferred to #22) cannot load locally: the
         // real dispatch path records safety_dispatch_failed instead of aborting (run only while they cannot load)
         let rr = n4.real;
         let real_ok = if n4.real_loadable == false {
-          failed_ok(rr.leak_ok, "leak_kitchen_01", "leak", "upsert_state", "exited with code")
+          failed_ok(rr.leak_ok, "leak_kitchen_01", "leak", "state", "exited with code")
             && failed_ok(rr.pw_bad_ts, "propane_utility_01", "propane", "reject", "exited with code")
             && failed_ok(rr.pc_future, "propane_utility_01", "propane", "reject", "exited with code")
         } else { rr.skipped == true };
         c.push(tc_case("ingest-safety-dispatch-real-unrefactored-response-recorded", "TC-001-41 review r8 P1 / #22", real_ok, to_json(#{ real_loadable: n4.real_loadable, real: rr })));
+        // review r9 P1 (Codex PR #23 round 6, T049): a HANGING response is stopped by the watchdog after
+        // dispatch_timeout_s (1 s here), its whole process group is gone (the stub's sleep no longer exists), the timeout
+        // is a non-zero rc 124 with reason "timed out", and the event is still persisted with the failure record — with
+        // the perl watchdog and with the portable sh fallback
+        fn hung_ok(x, tail) { failed_ok(x, if tail == "state" { "leak_kitchen_01" } else { "propane_utility_01" }, if tail == "state" { "leak" } else { "propane" }, tail, "timed out after 1 s")
+                               && x.dc.rc == 124 && x.dc.timed_out == true && x.secs < 15 && x.alive == false }
+        let hg = n4.hang; let hgs = n4.hangsh;
+        c.push(tc_case("ingest-safety-dispatch-timeout-kills-group-and-persists", "TC-001-43 review r9 P1 T049", hung_ok(hg.leak_ok, "state") && hung_ok(hg.pw_bad_ts, "reject") && hung_ok(hgs.leak_ok, "state") && r4.leak_ok_t5.dc.ok == true && r4.leak_ok_t5.secs < 15, to_json([hg, hgs])));
+        let bg = n4.big.leak_ok;
+        c.push(tc_case("ingest-safety-dispatch-output-bounded", "TC-001-43 review r9 P1", failed_ok(bg, "leak_kitchen_01", "leak", "state", "output exceeded 262144 bytes") && bg.dc.truncated == true, to_json(bg)));
+        let n3t = p(j_nested3);
+        let tob = true; if type_of(n3t.to_bad) != "array" || n3t.to_bad.len() != 5 { tob = false; } else { for x in n3t.to_bad { if !(x.rc != 0 && x.msg == true) { tob = false; } } }
+        let wg3 = if type_of(n3t.got) == "map" { n3t.got } else { #{} };
+        c.push(tc_case("ingest-dispatch-timeout-config-trusted-and-validated", "TC-001-43 review r9 P1", tob && n3t.rc_to_ok == 0 && n3t.to_default == "60" && ("" + wg3.dispatch_timeout_s) == "60", to_json([n3t.to_bad, n3t.rc_to_ok, n3t.to_default, wg3.dispatch_timeout_s])));
+        // review r9 P1: strict allowlist — success ONLY for exit 0 + envelope ok + (status absent or in {ok, success,
+        // succeeded, completed, closed, dispatched}, case-insensitive) + ok not false (true when status is absent and ok
+        // is present) + error absent / empty / false. Each signal is tested on its own.
+        let st = n4.st;
+        let st_ok = true; let st_detail = [];
+        for v in [["warning", "status_not_allowed"], ["partial", "status_not_allowed"], ["valve_unverified", "status_not_allowed"], ["degraded", "status_not_allowed"], ["unknown", "status_not_allowed"], ["okfalse", "ok_false"], ["error", "error_set"], ["status_num", "status_not_allowed"]] {
+          let x = st[v[0]];
+          st_detail.push(#{ v: v[0], dc: if type_of(x) == "map" { x.dc } else { () } });
+          if !(failed_ok(x, "leak_kitchen_01", "leak", "state", "non-ok result (" + v[1] + ")")) { st_ok = false; }
+          // the child's own status / error text is never copied into the SQL
+          if type_of(x) == "map" && type_of(x.dc) == "map" && x.dc.sql.contains("valve did not confirm") { st_ok = false; }
+        }
+        for v in ["closed", "dispatched", "absent", "oktrue"] {
+          let x = st[v];
+          st_detail.push(#{ v: v, dc: if type_of(x) == "map" { x.dc } else { () } });
+          if !(route_ok(x, DP) && type_of(x.dc) == "map" && x.dc.ok == true && tx_ok(x.dc.sql, STATE) && !x.dc.sql.contains("safety_dispatch_failed")) { st_ok = false; }
+        }
+        c.push(tc_case("ingest-safety-response-status-allowlist", "TC-001-44 review r9 P1", st_ok, to_json(st_detail)));
         // P2: device-level trunks only on infrastructure
         let vdt = p(j_v_dev_trunk);
         let tneedle = "trunk_vlans is only allowed on infrastructure devices";
@@ -1373,7 +1633,7 @@ workflow:
         // P2: SSID-named keys checked through lists / maps (git mode), edge mode unchanged
         let vsp = p(j_v_ssid_placeholders); let vsg = p(j_v_ssid_git); let vse = p(j_v_ssid_edge);
         let sneedle = "must be a <PLACEHOLDER> SSID in git";
-        c.push(tc_case("reject-real-ssid-inside-collections-git-mode", "TC-001-37 review r7 P2", vsp.ok == true && vsg.ok == false && vsg.errors.len() == 3 && has(vsg.errors, "'ap-guest-wing': field 'wifi_ssid' " + sneedle) && has(vsg.errors, "'ap-guest-wing': field 'ssid_map' " + sneedle) && has(vsg.errors, "'ap-main-house': field 'radio.ssid_by_band' " + sneedle) && !to_json(vsg).contains("Ranch") && vse.ok == true, to_json(vsp.errors) + " " + to_json(vsg.errors) + " " + to_json(vse.errors)));
+        c.push(tc_case("reject-real-ssid-inside-collections-git-mode", "TC-001-37 review r7 P2", vsp.ok == true && vsg.ok == false && vsg.errors.len() == 3 && has(vsg.errors, "'ap-guest-wing': field 'wifi_ssid' " + sneedle) && has(vsg.errors, "'ap-guest-wing': field 'ssid_by_vlan' " + sneedle) && has(vsg.errors, "'ap-main-house': field 'radio.ssid_by_band' " + sneedle) && !to_json(vsg).contains("Ranch") && vse.ok == true, to_json(vsp.errors) + " " + to_json(vsg.errors) + " " + to_json(vse.errors)));
         // review r8 P2 (Codex PR #23 round 5): SSID map KEYS checked in git mode (declared VLAN names / bands allowed)
         let vkp = p(j_v_ssid_keys_placeholders); let vkg = p(j_v_ssid_keys_git); let vke = p(j_v_ssid_keys_edge);
         let vkg_s = to_json(vkg.errors);
@@ -1389,6 +1649,65 @@ workflow:
         // no address is echoed (the hints themselves mention 198.51.100.x, so look for the generated values)
         for needle in ["100.6", "100.12", ".000.", "010."] { if vip_s.contains(needle) { ip_ok = false; } }
         c.push(tc_case("reject-cgnat-and-leading-zero-ipv4-git-mode", "TC-001-40 review r8 P2", ip_ok, vip_s));
+        // --- review round 9 (Codex PR #23 round 6) ---
+        // P1: capture evidence = capture device type OR captures_video / captures_audio OR any capture-specific field
+        // (stream / rtsp / snapshot / audio / camera URLs, camera_* / video_* / audio_* keys, fov_tags, privacy_masks,
+        // an rtsp:// value, at any depth); capture fields on a device not declared capture-capable are an error
+        let cp = p(j_l_capture_probe);
+        let CAPN = "cameras/audio capture devices are never allowed in a guest room";
+        let UNDECL = "capture-specific field(s) ";
+        c.push(tc_case("reject-guest-room-motion-with-stream-url-probe", "TC-001-45 review r9 P1", rejected(cp, ["'motion_room1_01': " + CAPN, "'motion_room1_01': " + UNDECL + "stream_url"]) && cp.errors.len() == 2 && fx["l_capture_probe/inventory_load.sql"] == false && fx["l_capture_probe/topology.json"] == false, to_json(cp.errors)));
+        let cf = p(j_l_capture_fields);
+        let cf_ok = rejected(cf, ["'window_room1_01': " + CAPN, "'window_room1_01': " + UNDECL + "fov_tags",
+                                  "'motion_room1_02': " + CAPN, "'motion_room1_02': " + UNDECL + "extras.camera_snapshot_url",
+                                  "'leak_room1_01': " + CAPN, "'leak_room1_01': " + UNDECL + "privacy_masks",
+                                  "'motion_room1_03': " + CAPN, "'motion_room1_03': " + UNDECL + "rtsp_url",
+                                  "'motion_room1_04': " + CAPN, "'motion_room1_04': " + UNDECL + "url (rtsp:// value)",
+                                  "'motion_room1_05': " + CAPN, "'motion_room1_05': " + UNDECL + "audio_codec, snapshot_url",
+                                  "'motion_kitchen_01': " + UNDECL + "audio_url",
+                                  "'cam_room1_01': " + CAPN])
+          && cf.errors.len() == 14 && !has(cf.errors, "'motion_kitchen_01': " + CAPN) && !has(cf.errors, "'cam_kitchen_01'")
+          && !has(cf.errors, "'motion_room1_06'") && !has(cf.errors, "'doorbell_porch_01'") && fx["l_capture_fields/inventory_load.sql"] == false;
+        c.push(tc_case("reject-capture-fields-undeclared-or-in-guest-room", "TC-001-45 review r9 P1", cf_ok, to_json(cf.errors)));
+        // P2: SSID map keys — VLAN names only under ssid_by_vlan (declared VLANs), band ids only under ssid_by_band,
+        // every other SSID container's keys must be placeholders (git mode); edge mode unchanged
+        let sxp = p(j_v_ssid_ctx_placeholders); let sxg = p(j_v_ssid_ctx_git); let sxe = p(j_v_ssid_ctx_edge);
+        let sxs = to_json(sxg.errors);
+        c.push(tc_case("reject-ssid-map-keys-outside-their-declared-field", "TC-001-46 review r9 P2", sxp.ok == true && sxp.errors.len() == 0 && sxg.ok == false && sxg.errors.len() == 5
+          && has(sxg.errors, "'ap-a': field 'ssid_map' " + sneedle) && has(sxg.errors, "'ap-a': field 'ssid_by_band' " + sneedle)
+          && has(sxg.errors, "'ap-b': field 'ssid_by_vlan' " + sneedle) && has(sxg.errors, "'ap-b': field 'radio.ssid_by_band' " + sneedle)
+          && has(sxg.errors, "'ap-d': field 'ssid_by_vlan' " + sneedle) && !has(sxg.errors, "'ap-c'") && sxe.ok == true, sxs + " " + to_json(sxp.errors) + " " + to_json(sxe.errors)));
+        // P2: timestamps — years 0001-9999 on input AND after UTC normalisation; 4-digit zero-padded output
+        let y0 = p(j_i_y0); let y1 = p(j_i_y1); let y1o = p(j_i_y1_off); let y1x = p(j_i_y1_cross); let y9 = p(j_i_y9999); let y9x = p(j_i_y9999_cross); let y999 = p(j_i_y0999); let y0a = p(j_i_y0_alarm);
+        fn sqlts(x) { if type_of(x.sql) == "map" { x.sql.ts } else { "" } }
+        let RF = "not an RFC 3339 timestamp";
+        let ty_ok = y0.valid == false && has(y0.reject_reasons, RF) && type_of(y0.ts) == "()" && sqlts(y0) == "NULL::timestamptz"
+          && y1.valid == true && y1.ts == "0001-01-01T00:00:00Z" && sqlts(y1) == "'0001-01-01T00:00:00Z'::timestamptz"
+          && y1o.valid == true && y1o.ts == "0001-01-01T00:00:00Z"
+          && y1x.valid == false && has(y1x.reject_reasons, RF) && type_of(y1x.ts) == "()"
+          && y9.valid == false && !has(y9.reject_reasons, RF) && has(y9.reject_reasons, "more than 300 s in the future")
+          && y9x.valid == false && has(y9x.reject_reasons, RF)
+          && y999.valid == true && y999.ts == "0999-06-01T10:00:00.250Z" && sqlts(y999) == "'0999-06-01T10:00:00.250Z'::timestamptz"
+          && y0a.dispatch == true && y0a.alarm_rejected == true && y0a.reject_severity == "critical" && has(y0a.reject_reasons, RF);
+        c.push(tc_case("ingest-timestamp-years-0001-9999-zero-padded", "TC-001-47 review r9 P2", ty_ok, to_json([y0.reject_reasons, y1.ts, y1o.ts, y1x.reject_reasons, y9.reject_reasons, y9x.reject_reasons, y999.ts, sqlts(y999)])));
+        let hy = p(j_h_ts_years);
+        let hys = if type_of(hy.sql) == "string" { hy.sql } else { "" };
+        c.push(tc_case("health-timestamp-years-0001-9999-zero-padded", "TC-001-47 review r9 P2", hy.event_input.ignored.bad_observation == 3
+          && hy.states["leak_kitchen_01"].last_seen_at == "0999-06-01T00:00:00Z" && hy.states["hvac_room1_01"].last_seen_at == "0001-01-01T00:00:00Z"
+          && type_of(hy.states["motion_common_01"].last_seen_at) == "()" && type_of(hy.states["window_room1_01"].last_seen_at) == "()"
+          && hys.contains("'0999-06-01T00:00:00Z'::timestamptz") && hys.contains("'0001-01-01T00:00:00Z'::timestamptz") && !hys.contains("'0-01-01") && !hys.contains("'999-")
+          && n2.ts_now_y0.rc != 0 && n2.ts_now_y0.msg && n2.ts_now_y0.clean && n2.ts_now_cross.rc != 0 && n2.ts_now_cross.msg, to_json(hy.event_input) + " " + to_json(hy.states["leak_kitchen_01"]) + " " + to_json([n2.ts_now_y0, n2.ts_now_cross])));
+        // P2: a previous never-seen 'offline' (+ its open alert) does not disable the grace period; durable evidence does
+        let gpo = p(j_g_prev_offline); let gss = p(j_g_seen_silent); let ges = p(j_g_ever_seen);
+        let gpr = (); for x in gpo.alerts_resolve { if x.device_id == "motion_kitchen_02" { gpr = x; } }
+        let gpsql = if type_of(gpo.sql) == "string" { gpo.sql } else { "" };
+        c.push(tc_case("grace-prior-never-seen-offline-returns-to-grace", "TC-001-25b review r9 P2", gpo.status["motion_kitchen_02"] == "unmonitored" && gpo.states["motion_kitchen_02"].in_grace == true
+          && !ids_of(gpo.alerts_raise).contains("motion_kitchen_02") && !ids_of(gpo.alerts_upsert).contains("motion_kitchen_02") && type_of(gpr) == "map" && gpr.resolution.starts_with("superseded: unmonitored (new device: no heartbeat yet")
+          && gpsql.contains("('motion_kitchen_02', 'superseded: unmonitored (new device") && gpsql.contains("('motion_kitchen_02', 'unmonitored', "), to_json(gpo.states["motion_kitchen_02"]) + " " + to_json(gpo.alerts_resolve)));
+        c.push(tc_case("grace-seen-device-gone-silent-still-offline", "TC-001-25b review r9 P2", gss.status["motion_kitchen_02"] == "offline" && gss.states["motion_kitchen_02"].in_grace == false
+          && gss.states["motion_kitchen_02"].last_seen_at == "2026-12-09T02:00:00Z" && ids_of(gss.alerts_upsert).contains("motion_kitchen_02")
+          && ges.status["motion_kitchen_02"] == "offline" && ges.states["motion_kitchen_02"].in_grace == false && has(ges.states["motion_kitchen_02"].reasons, "grace not applied (device was seen before")
+          && ids_of(ges.alerts_raise).contains("motion_kitchen_02") && fx.sweep_reads_ever_seen == true, to_json(gss.states["motion_kitchen_02"]) + " " + to_json(ges.states["motion_kitchen_02"])));
         let failed = []; for x in c { if !x.ok { failed.push(x.id); } }
         let lines = []; for x in c { lines.push((if x.ok { "PASS " } else { "FAIL " }) + x.id + " [" + x.tc + "]" + (if x.ok { "" } else { " :: " + x.detail })); }
         #{ cases: c, passed: c.len() - failed.len(), failed: failed.len(), failed_ids: failed, report: lines }

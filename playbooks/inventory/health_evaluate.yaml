@@ -22,7 +22,7 @@
 #                      max_event_files *.json files are read, the rest are counted (event_input.files_found) and ignored;
 #                      more event_files than that stops the run. max_events (default 10000) bounds the events folded.
 #                      The edge sweep (apply) reads no event files at all: it uses `observations` from Postgres.
-#   observations       JSON map device_id -> {last_seen_at, battery_pct, cloud_reachable}: the latest observation per
+#   observations       JSON map device_id -> {last_seen_at, battery_pct, cloud_reachable, ever_seen}: latest observation per
 #                      device (device_health_sweep reads it from iot.device on the edge box); events fold on top of it
 #   previous           JSON map device_id -> previous status            (default {})
 #   open_alerts        JSON list of {device_id, kind[, severity]} open   (default [])
@@ -36,7 +36,8 @@
 #   registered_at      JSON map device_id -> RFC 3339 registration time, for devices without an install_date
 #   out_dir            relative path under .noetl/, resolving (symlinks followed) beneath the real .noetl/
 # Timestamps (review r5 P2): `now`, event `ts`, observation / watchdog `last_seen_at` and `registered_at` must be strict
-# RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar dates). Events are ordered by their parsed epoch (not
+# RFC 3339 (YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM), real calendar dates, year 0001-9999 both as written and after UTC
+# normalisation — review r9 P2; every emitted timestamp has a zero-padded 4-digit year). Events are ordered by their parsed epoch (not
 # the string), so offsets cannot reorder state. An event, observation or watchdog `last_seen_at` more than 300 s
 # (MAX_FUTURE_SKEW) after `now` is IGNORED (counted in event_input.ignored), so a far-future heartbeat can never pin a
 # device online; an unparseable one is ignored too. `last_seen_at` only moves forward and is reported in UTC (`...Z`).
@@ -52,8 +53,11 @@
 # New-device grace period (T043, owner decision 2026-12-11: tunable): a monitored device that has NEVER been seen is
 # `unmonitored` (in_grace: true; no offline alert) while now < registered + new_device_grace_minutes (default 1440 min,
 # a PROPOSED default). Registration time: install_date at 00:00 UTC, else `registered_at[id]`; unknown, unparseable or
-# in the future => no grace. Never applied once the device has been seen (heartbeat / observation, previous status
-# online/degraded/offline, or an open device_offline alert).
+# in the future => no grace. Never applied once the device has been seen — DURABLE evidence only (review r9 P2): a
+# heartbeat / observation time, an observation `ever_seen: true` or any stored last_seen_at (device_health_sweep reads
+# both from iot.device), or a previous online / degraded status. A previous `offline` status or an open device_offline
+# alert is NOT evidence (an earlier sweep may have raised them for a never-seen device): such a device returns to
+# `unmonitored` (in_grace) and its never-seen offline alert is superseded (resolved).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -216,7 +220,8 @@ workflow:
           } else { return (); }
           let y = parse_int(ys); let m = parse_int(mos); let dd = parse_int(ds);
           let h = parse_int(hs); let mi = parse_int(mis); let s = parse_int(ss);
-          if m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
+          // review r9 P2 (Codex PR #23 round 6): years 0001-9999 only (PostgreSQL has no year 0000)
+          if y < 1 || m < 1 || m > 12 || dd < 1 || dd > mdays(y, m) || h > 23 || mi > 59 || s > 60 { return (); }
           // days from civil (Howard Hinnant)
           let yy = if m <= 2 { y - 1 } else { y };
           let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
@@ -225,10 +230,16 @@ workflow:
           let doy = (153 * mp + 2) / 5 + dd - 1;
           let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
           let days = era * 146097 + doe - 719468;
-          (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms
+          let r = (days * 86400 + h * 3600 + mi * 60 + s - off) * 1000 + ms;
+          // ... and the UTC-normalised instant too: an offset must not carry it before 0001-01-01T00:00:00Z
+          // (-62135596800000 ms) or after 9999-12-31T23:59:59.999Z (253402300799999 ms)
+          if r < -62135596800000 || r > 253402300799999 { return (); }
+          r
         }
         fn epoch(ts) { let v = ts_ms(ts); if type_of(v) == "()" { () } else if v >= 0 { v / 1000 } else { (v - 999) / 1000 } }
         fn p2(n) { if n < 10 { "0" + n } else { "" + n } }
+        // 4-digit zero-padded year (0001-9999) for every emitted / SQL timestamp (review r9 P2)
+        fn p4(n) { if n < 10 { "000" + n } else if n < 100 { "00" + n } else if n < 1000 { "0" + n } else { "" + n } }
         // epoch seconds -> YYYY-MM-DDTHH:MM:SSZ (civil from days, Howard Hinnant)
         fn iso(ep) {
           let e = if type_of(ep) == "f64" { ep.floor().to_int() } else { ep };
@@ -244,7 +255,7 @@ workflow:
           let d = doy - (153 * mp + 2) / 5 + 1;
           let m = if mp < 10 { mp + 3 } else { mp - 9 };
           if m <= 2 { y += 1; }
-          "" + y + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + "Z"
+          p4(y) + "-" + p2(m) + "-" + p2(d) + "T" + p2(s / 3600) + ":" + p2((s % 3600) / 60) + ":" + p2(s % 60) + "Z"
         }
         fn num(v) { if type_of(v) == "i64" || type_of(v) == "f64" { v } else { () } }
         fn fmt(v) { if type_of(v) == "f64" && v == v.floor() { "" + v.to_int() } else { "" + v } }
@@ -359,6 +370,9 @@ workflow:
           let b = if type_of(num(o.battery_pct)) != "()" { o.battery_pct } else { num(o.battery) };
           if type_of(b) != "()" { cur.battery_pct = b; }
           if type_of(o.cloud_reachable) == "bool" { cur.cloud_reachable = o.cloud_reachable; }
+          // durable evidence that the device was seen at some time (review r9 P2): an explicit ever_seen: true, or ANY
+          // last_seen_at the database holds (even one ignored here as unparseable / future)
+          if o.ever_seen == true || (type_of(o.last_seen_at) != "()" && o.last_seen_at != "") { cur.ever_seen = true; }
           obs[id] = cur;
         }
 
@@ -434,13 +448,18 @@ workflow:
             else if type_of(last) == "()" {
               status = "offline"; reasons = ["never seen (no heartbeat recorded)"];
               if pol.new_device_grace_minutes > 0 && type_of(reg) != "()" {
+                // review r9 P2 (Codex PR #23 round 6): "seen before" needs DURABLE evidence — a last_seen_at / ever_seen
+                // observation (the sweep reads both from iot.device) or a previous online / degraded status (only a
+                // heartbeat gives those). A previous `offline` or an open device_offline alert proves nothing: an earlier
+                // sweep may have produced them for a NEVER-seen device (grace 0, grace window not yet configured,
+                // registration unknown then), so they must not disable the grace period for good.
                 let old = if id in prev { prev[id] } else { "unknown" };
-                let alert_open = (id + "|device_offline") in open_sev;
-                let seen_before = ["online", "degraded", "offline"].contains(old) || alert_open;
+                let ever = o.ever_seen == true;
+                let seen_before = ever || ["online", "degraded"].contains(old);
                 let g_end = reg + grace_s;
                 if reg > now { reasons.push("registration time is in the future: new-device grace not applied"); }
                 else if now >= g_end { reasons.push("new-device grace period ended " + iso(g_end)); }
-                else if seen_before { reasons.push("new-device grace not applied (previous status " + old + (if alert_open { ", offline alert open" } else { "" }) + ")"); }
+                else if seen_before { reasons.push("new-device grace not applied (device was seen before: " + (if ever { "last_seen_at / ever_seen recorded" } else { "previous status " + old }) + ")"); }
                 else {
                   status = "unmonitored"; in_grace = true; grace_until = iso(g_end);
                   reasons = ["new device: no heartbeat yet (grace period until " + grace_until + ", registered " + iso(reg) + " from " + reg_from + ")"];

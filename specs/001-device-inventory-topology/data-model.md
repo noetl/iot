@@ -28,7 +28,8 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
 | `device_type` | yes | controlled vocabulary (unknown/misspelled types are validation errors): edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera, doorbell_camera, microphone. New types are added to `DEVICE_TYPES` in inventory_validate.yaml together with their capture class |
 | `captures_video`, `captures_audio` | no | booleans; `true` makes any device a capture device |
-| `room_id` | yes | declared room; zone is derived from the room. Capture devices (camera / doorbell_camera / microphone types, or `captures_video`/`captures_audio: true`) never in a `guest_room` (Constitution III): validation error, the load is rejected |
+| capture-specific fields | no | (review r9 P1) `stream_url`, `rtsp_url`, `rtmp_url`, `hls_url`, `mjpeg_url`, `webrtc_url`, `onvif_url`, `snapshot_url`, `video_url`, `audio_url`, `camera_url`, `fov_tags`, `privacy_masks`, `recording(s)`, `record_video/audio`, `microphone`/`mic`, any key with a `camera_` / `video_` / `audio_` / `rtsp_` / `stream_` / `snapshot_` / `mic_` / `microphone_` / `recording_` prefix or a `_stream_url` / `_rtsp_url` / `_snapshot_url` / `_video_url` / `_audio_url` / `_camera_url` suffix, at any depth, and any `rtsp://` / `rtsps://` / `rtmp://` value. Allowed ONLY on capture-capable devices (capture type or a `captures_*: true` flag): anywhere else a validation error |
+| `room_id` | yes | declared room; zone is derived from the room. Capture devices — capture evidence = camera / doorbell_camera / microphone type, `captures_video`/`captures_audio: true`, OR any capture-specific field (review r9 P1: `device_type: motion` + `stream_url` counts) — never in a `guest_room` (Constitution III): validation error, the load is rejected. (A safety device on the guest VLAN only alerts, it never blocks.) |
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
 | `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
@@ -50,14 +51,17 @@ the value.
 
 Review r8 (Codex PR #23 round 5 P2): **mapping keys are data** under secret- and SSID-named keys, at any depth —
 `ssid_map: {<real SSID>: "<IOT_SSID>"}` is rejected in git mode and by `tests/check_repo.py`, `api_keys: {<short key>:
-<VALUE>}` by `tests/check_repo.py` (the runtime validator already rejects every non-empty secret-named field). Allowed
-keys: placeholders (`{"<IOT_SSID>": "<IOT_SSID>"}`) and narrowly scoped metadata names — below SSID keys the
-inventory's declared VLAN names (check_repo, without an inventory: `mgmt`, `iot`, `cameras`, `guest`, `staff`), radio
-band ids (`b24`, `b5`, `b6`, `2g`/`5g`/`6g`, `2_4ghz`/`5ghz`/`6ghz`, …) and structural names (`primary`, `secondary`,
-`name`, `ssid`, `band(s)`, `vlan(s)`, `hidden`, `enabled`, `security`); below secret keys (check_repo) the structural
-names of a credential reference (`value`, `ref`, `type`, `kind`, `alias`, `source`, `provider`, `format`, `name`,
-`env`, `path`, `version`) and the declared credential-alias map `credentials: {<alias_id>: gsm://...}`, where an alias id
-key is allowed only with a `gsm://` value. **IPv4 guard** (git mode and check_repo): dotted quads are parsed by hand and
+<VALUE>}` by `tests/check_repo.py` (the runtime validator already rejects every non-empty secret-named field). Review
+r9 (Codex PR #23 round 6 P2): the metadata-key exceptions are **path-specific**, each valid only in its own field —
+VLAN names only as the DIRECT keys of `ssid_by_vlan` (runtime: the inventory's DECLARED VLANs; check_repo: `mgmt`,
+`iot`, `cameras`, `guest`), radio band ids (`b24`, `b5`, `b6`, `2g`/`5g`/`6g`, `2ghz`/`24ghz`/`2_4ghz`/`5ghz`/`6ghz`) only
+as the DIRECT keys of `ssid_by_band`, credential metadata names (`value`, `ref`, `type`, `kind`, `alias`, `source`,
+`provider`, `format`, `name`, `env`, `path`, `version`) only inside a **reference object** (a mapping of those names
+alone, placeholder values, whose `ref` / `value` is a reference: `gsm://…`, `{{ … }}`, `${VAR}`), and alias ids only as
+the keys of the declared credential-alias map `credentials:` with a `gsm://` value or a reference object. Every other
+key below an SSID- or secret-named key — e.g. the VLAN name guest as an ssid_map key, `name` as an api_keys key, or
+`primary` below a band of ssid_by_band — must itself be a placeholder (`<…>`, `{{…}}`, `${…}`, `example-…`, `placeholder-…`, `dummy-…`,
+`REDACTED`). **IPv4 guard** (git mode and check_repo): dotted quads are parsed by hand and
 every valid address is rejected except the RFC 5737 documentation ranges, loopback 127/8 and (check_repo) the
 unspecified 0.0.0.0 — so CGNAT 100.64/10, multicast and reserved ranges are rejected too — and any leading-zero
 (0-prefixed) octet form is rejected as non-canonical, even of a documentation address. Not addresses: octets > 255,
@@ -117,8 +121,13 @@ install_date|registered_at)`; state fields `in_grace`, `grace_until`, `registere
 `install_date` at 00:00 UTC, else the `registered_at` input (JSON `device_id → ISO-8601`, later fed from the
 `device_added` event). The grace period does **not** apply — the device is `offline` as before — when: grace is 0;
 the registration time is unknown, unparseable or in the future; `now ≥ registered + grace` (reason `new-device grace
-period ended …`); or the device has been seen (a heartbeat in the events, previous status online/degraded/offline,
-or an open `device_offline` alert). Once a heartbeat arrives the normal rules apply. No new status value: the
+period ended …`); or the device has been seen — DURABLE evidence only (review r9 P2): a heartbeat / observation time,
+an observation `ever_seen: true` or any stored `last_seen_at` (the DB sweep's `read_state` supplies both from
+`iot.device`), or a previous status `online` / `degraded`. A previous `offline` status or an open `device_offline`
+alert is NOT evidence (an earlier sweep raises both for a never-seen device, e.g. before the grace window was
+configured): such a device returns to `unmonitored` (`in_grace: true`) and its never-seen offline alert is superseded
+(resolved, `superseded: unmonitored (new device: …)`). A device that was really seen and then went silent stays
+`offline`. Once a heartbeat arrives the normal rules apply. No new status value: the
 `iot.device_health.status` CHECK constraint is unchanged.
 
 Alerts: `device_offline` raised once per open alert (critical if the device or any device behind it is
@@ -140,8 +149,10 @@ Observations: `{device_id: {last_seen_at, battery_pct, cloud_reachable}}` — th
 read from Postgres (`read_state` step: latest `iot.device.last_seen_at` / `last_state` per device, DRAFT); locally they
 come from the `observations` workload input (JSON, default `{}`). Events (event files) are then folded over that base
 in parsed-time order. A heartbeat with `payload.status: missing` is a watchdog report and does not count as seen.
-Timestamps must be RFC 3339; events / observations with an unparseable time or more than 300 s after `now` are
-ignored (`event_input.ignored.{bad_ts,future,future_observation,bad_observation}`).
+Timestamps must be RFC 3339 with a year 0001–9999, both as written AND after normalisation to UTC (review r9 P2:
+`0000-…`, `0001-01-01T00:30:00+01:00` and `9999-12-31T23:59:59-00:01` are not timestamps; PostgreSQL has no year
+0000); every emitted / SQL timestamp has a zero-padded 4-digit year (`0999-06-01T00:00:00Z`). Events / observations
+with an unparseable time or more than 300 s after `now` are ignored (`event_input.ignored.{bad_ts,future,future_observation,bad_observation}`).
 
 ## 4. Tables (`db/schema.sql`, schema `iot`)
 
@@ -174,8 +185,15 @@ invalid / > 300 s future timestamp or a malformed device id; critical, same key 
 (ingest, review r8 = Codex PR #23 round 5 P1: the safety response for a dispatched alarm exited non-zero, did not end
 with run status `ok`, or returned a non-ok result (`status` error / failed, `ok: false`, a non-empty `error`); one open
 critical alert per device and event kind (`alert_key` = `propane` / `leak`), `details.count` incremented per failure,
-`details.reason` / `rc` / `response` / `state_applied`; written together with a critical `safety_dispatch_failed`
-event BEFORE the state update or the critical rejection, which still follow — a failed response never drops the event).
+`details.reason` / `rc` / `response` / `state_applied` / `persisted` (`state_update` | `rejection`) / `same_transaction`
+/ `timed_out`; review r9: a response that hangs past `dispatch_timeout_s` (trusted workload value, default 60, integer
+1..600) has its whole process group terminated and counts as failed (rc 124, reason `timed out`); oversized output
+(> 262144 bytes) fails closed; success is an ALLOWLIST (exit 0, run status `ok`, result `status` absent or ok /
+success / succeeded / completed / closed / dispatched case-insensitive, `ok` absent or true, `error` absent / empty /
+false — warning, partial, valve_unverified, degraded, unknown … are failures). Written in ONE explicit transaction
+(`BEGIN; … COMMIT;`, step `persist_dispatch`) together with the event / state update (valid ts) or the critical
+rejection (invalid / future ts), so `details.state_applied` describes what that same transaction does — a failed
+response never drops the event, and a crash can never leave one without the other).
 
 **Safety response playbooks (DRAFT, deferred):** `playbooks/safety/water_leak_response.yaml` and
 `playbooks/safety/propane_leak_response.yaml` are unchanged from `main` and are **not yet refactored for noetl 9.20.0**:
@@ -190,10 +208,10 @@ the HA-local / hardware shutoffs stay the primary safety layer (Constitution).
 |----------|---------------------------|---------------------|
 | `inventory_validate.yaml` | `inventory` (path), `mode` (`git`\|`edge`) | `validate` → `{ok, mode, errors[], warnings[], counts, inventory}` (`inventory` only when ok) |
 | `topology_check.yaml` | `inventory`, `mode`, `out_dir`, `write_files` | `topology` → section 2 (`valid: false` + `errors` when validation failed) |
-| `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
+| `health_evaluate.yaml` | `inventory`, `now` (RFC 3339), `events_dir` or `event_files`, `max_event_files` (1000), `max_events` (10000), `observations` (JSON map id→`{last_seen_at, battery_pct, cloud_reachable, ever_seen}`), `previous` (JSON map id→status), `open_alerts` (JSON list of `{device_id, kind, severity?}`) / `open_tasks` (JSON list of `{device_id, kind}`), `unreachable_clouds` (comma list), window overrides incl. `window_minutes_by_type` (JSON map type→minutes), `new_device_grace_minutes` (override), `registered_at` (JSON map id→RFC 3339 time), `correlation_id`, `out_dir` | `evaluate` → `{valid, correlation_id, policy, states, status, transitions, alerts_upsert, alerts_raise, alerts_escalate, alerts_resolve, tasks_open, tasks_resolve, event_input, summary{counts, critical, severity}, sql}` |
 | `inventory_load.yaml` | `inventory`, `mode`, `correlation_id`, `out_dir`, `write_files`, `fail_on_invalid`, `apply`, `confirm_apply` | `plan` → `{ok, errors, correlation_id, counts, violations, alerts, critical_violations, warnings, sql}` (`sql: ""` when invalid) |
 | `device_health_sweep.yaml` | as `health_evaluate.yaml` + `apply`, `confirm_apply` | `sweep` → the `evaluate` result |
-| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, alarm, alarm_rejected, dispatch, reject_severity, reject_alert_kind, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info. Safety actuation is separate from event-time validation (review r7 P1): a valid alarm (propane ≥ warn, `water_leak: true`) with a bad / future `ts` still has `dispatch: true` (`alarm_rejected: true`, `valid: false`, `reject_severity: critical`, `reject_alert_kind: safety_event_rejected`); with `apply` the response runs first, then the state update (valid) or the critical rejection. Review r8: the response runs in its own `noetl run --runtime local` process (`dispatch_safety`, `playbooks/safety/<kind>_response.yaml` relative to the working directory); `dispatch_check` → `{ok, rc, status, reason, response, response_result, sql}`; when not ok, `record_dispatch_failure` writes the `safety_dispatch_failed` event + alert and the run still continues to the state update / critical rejection |
+| `device_event_ingest.yaml` | `device_id`, `kind`, `ts` (RFC 3339), `correlation_id`, `payload`, `apply` (default `"false"`), `now` (tests only; ignored on apply), trusted config `propane_warn_ppm` (500) / `propane_critical_ppm` (1000) / `dispatch_timeout_s` (60, integer 1..600; never from a message) | `normalize` → `{valid, reject_reasons, severity, malformed_safety, alarm, alarm_rejected, dispatch, reject_severity, reject_alert_kind, thresholds, safety_payload, ts (UTC), now, sql{..., reject}, ...}`; future (> 300 s) or unparseable `ts` → not valid, not applied. Propane severity uses ONLY the trusted thresholds (`ppm` ≥ critical → critical, ≥ warn → warning; both dispatch the propane response with the trusted thresholds); event `alarm_ppm` / threshold fields are ignored. A `propane` / `leak` event with a non-object payload or a missing / wrongly typed `ppm` (finite number ≥ 0; numeric strings are malformed) / `water_leak` (bool) is a malformed safety event: not valid, severity critical, `rejected` event + `malformed_safety_event` alert, never info. Safety actuation is separate from event-time validation (review r7 P1): a valid alarm (propane ≥ warn, `water_leak: true`) with a bad / future `ts` still has `dispatch: true` (`alarm_rejected: true`, `valid: false`, `reject_severity: critical`, `reject_alert_kind: safety_event_rejected`); with `apply` the response runs first, then the state update (valid) or the critical rejection. Review r8: the response runs in its own `noetl run --runtime local` process (`dispatch_safety`, `playbooks/safety/<kind>_response.yaml` relative to the working directory); `dispatch_check` → `{ok, rc, status, reason, timed_out, truncated, response, response_result, state_applied, sql}`; review r9: `dispatch_timeout_s` (trusted, default 60, 1..600) bounds the response process (portable watchdog, whole process group terminated), success is a strict allowlist, and `persist_dispatch` runs `sql` = ONE transaction holding the `safety_dispatch_failed` event + alert (when not ok) AND the state update or the critical rejection. Without a dispatch, `upsert_state` runs `normalize.sql.state_tx` and `reject` runs `normalize.sql.reject` — each also one `BEGIN; … COMMIT;` |
 | `device_event_ingest_subscribe.yaml` (DRAFT) | event fields from the subscription message | calls `device_event_ingest.yaml` with `apply: "true"` and `pg_auth: pg_iot` hard-coded after binding |
 
 Event files use the `tests/fixtures/events/*.json` format (`device_id`, `kind`, `ts`, `payload.status`,

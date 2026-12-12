@@ -3,7 +3,7 @@
 # mode. The suite's `prep` step replaces the three <SSID_*_REAL> tokens with real-looking names built at run time into
 # .noetl/test/ssid_collections_real.yaml (git-ignored), which git mode must reject and edge mode must accept:
 #   ap-guest-wing  wifi_ssid: [<SSID_LIST_REAL>]                      -> a list holding a real-looking SSID
-#   ap-guest-wing  ssid_map: {guest: <SSID_MAP_REAL>, iot: <IOT_SSID>}  -> map with one real value
+#   ap-guest-wing  ssid_by_vlan: {guest: <SSID_MAP_REAL>, iot: <IOT_SSID>}  -> map with one real value
 #   ap-main-house  radio: {ssid_by_band: {b24: [<SSID_NESTED_REAL>]}}  -> nested map of lists
 version: 1
 zones:
@@ -30,7 +30,7 @@ devices:
     trunk_vlans: [iot, guest]
     ip: 192.0.2.5
     wifi_ssid: ["<SSID_LIST_REAL>"]
-    ssid_map: { guest: "<SSID_MAP_REAL>", iot: "<IOT_SSID>" }
+    ssid_by_vlan: { guest: "<SSID_MAP_REAL>", iot: "<IOT_SSID>" }
     safety_critical: false
   - device_id: ap-main-house
     device_type: access_point
@@ -42,7 +42,7 @@ devices:
     radio:
       ssid_by_band:
         b24: ["<SSID_NESTED_REAL>"]
-        b5: [{ primary: "<IOT_SSID>" }]
+        b5: [{ "<IOT_SSID>": "<IOT_SSID>" }]
     safety_critical: false
 network_links:
   - { from: ap-guest-wing, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
