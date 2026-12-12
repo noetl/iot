@@ -17,22 +17,23 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `vlan_routes` | `[{from, to}]` | inter-VLAN **allow-list** (default deny) over VLAN names + `internet` |
 | `credentials` | `{alias: gsm-ref}` | alias `[a-z][a-z0-9_]*`; value `gsm://<GCP_PROJECT>/<secret>` (git) or `gsm://<project>/<secret>` (edge) — never a secret value |
 | `cloud_services` | `[{service_id, name}]` | optional vendor clouds; ids share the node namespace with devices. Assumed set (2026-12-10): MRCOOL and the lock vendor only, revisit with #18 |
-| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct, new_device_grace_minutes}` | windows/battery: positive numbers; FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise. `new_device_grace_minutes`: non-negative number, 0 disables (owner decision 2026-12-11: tunable; proposed default 1440 = 24 h); negative / non-numeric / boolean → validation error naming `health_policy.new_device_grace_minutes`, value not echoed |
+| `health_policy` | `{default_window_minutes, safety_critical_window_minutes, window_minutes_by_type, low_battery_pct, new_device_grace_minutes}` | windows: positive finite numbers; `low_battery_pct` in (0, 100] (same rule for the health_evaluate workload overrides); FR-007 defaults (owner decision 2026-12-10): 15 min safety-critical, 60 min otherwise. `new_device_grace_minutes`: non-negative number, 0 disables (owner decision 2026-12-11: tunable; proposed default 1440 = 24 h); negative / non-numeric / boolean → validation error naming `health_policy.new_device_grace_minutes`, value not echoed |
 | `devices` | see below | exactly one `device_type: edge_box` |
-| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links |
+| `network_links` | `[{from, to, medium, vlan? , vlans?}]` | `from` = child, `to` = parent (towards the edge box); endpoints are devices or cloud services; medium ∈ ethernet, poe, wifi, zigbee, zwave, usb, wired, wan, thread, ble; no duplicates/self-links. Device→device links must form a directed tree: the edge box has no parent link, a device has at most one parent link, no parent cycles (validation errors) |
 
 ### Device entry
 
 | Field | Required | Notes |
 |-------|----------|-------|
 | `device_id` | yes | unique; infra nodes (edge box, switches, APs, coordinators) are devices too (FR-001) |
-| `device_type` | yes | e.g. edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera |
-| `room_id` | yes | declared room; zone is derived from the room. Cameras/microphones never in a `guest_room` (Constitution III): validation error, the load is rejected |
+| `device_type` | yes | controlled vocabulary (unknown/misspelled types are validation errors): edge_box, router, switch, access_point, zigbee_coordinator, zwave_controller, io_module, hvac, lock, water_leak, water_valve, propane_detector, gas_valve, motion, window_contact, energy_monitor, camera, doorbell_camera, microphone. New types are added to `DEVICE_TYPES` in inventory_validate.yaml together with their capture class |
+| `captures_video`, `captures_audio` | no | booleans; `true` makes any device a capture device |
+| `room_id` | yes | declared room; zone is derived from the room. Capture devices (camera / doorbell_camera / microphone types, or `captures_video`/`captures_audio: true`) never in a `guest_room` (Constitution III): validation error, the load is rejected |
 | `protocol` | yes | zigbee, zwave, wifi, poe, ethernet, wired, wired_relay, usb, thread, ble |
 | `safety_critical` | yes | boolean (safety class) |
 | `vlan` | IP devices | exactly one VLAN (string). Radio/wired devices inherit their parent's VLAN |
 | `trunk_vlans` | no | tagged VLANs carried by switches/APs/edge box/firewall |
-| `ip`, `mac` | no | git: RFC 5737 / `10.0.X.Y` / `<PLACEHOLDER>` IPs and `aa:bb:cc:..` / `<PLACEHOLDER>` MACs; MACs unique (case-insensitive) |
+| `ip`, `mac` | no | git: RFC 5737 / `10.0.X.Y` / `<PLACEHOLDER>` IPs and `aa:bb:cc:..` / `<PLACEHOLDER>` MACs; edge: strict IPv4; IPv6 is rejected in both modes until supported end to end; MACs unique (case-insensitive) |
 | `credential_alias` | no | key of `credentials` or a `gsm://` reference |
 | `cloud_dependency` | no | `cloud_services` id → health `cloud-unreachable` when that cloud is down |
 | `monitored` | no | default true; `false` = no heartbeat source yet → `unmonitored` |
@@ -41,16 +42,18 @@ real `config/devices.yaml` lives on the edge box (git-ignored) and is validated 
 | `install_date` | no | `YYYY-MM-DD` (month 1–12, day 1–31) or `<PLACEHOLDER>`; a real date at 00:00 UTC is the registration time for the new-device grace period |
 | anything else | no | stored in `iot.device.attributes`; scanned for secrets and (git) real network data |
 
-Secrets: any field named like password/secret/token/api_key/psk/lock_code/pin with a value is rejected; token-shaped
+Secret fields — any field named like password/secret/token/api_key/psk/lock_code/pin with a value (placeholders
+included) is rejected; `tests/check_repo.py` applies the same key vocabulary to every committed file (any value that
+is not a `<PLACEHOLDER>`/`gsm://` reference, regardless of length) and also rejects real IPv4/IPv6 addresses; token-shaped
 values and URLs with embedded credentials are rejected in both modes. Error messages name the entry and field, never
 the value.
 
 ## 2. Topology (`playbooks/inventory/topology_check.yaml`)
 
-- Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, traversed undirected.
-- BFS from the edge box over devices only → `parent`, `hops`, `path` (device … edge-box). Cloud nodes are never on a
-  LAN path.
-- Effective VLAN: own `vlan`, else inherited from the BFS parent (`vlan_inherited: true`).
+- Nodes: devices (`kind: device`) and cloud services (`kind: cloud`). Edges: `network_links`, DIRECTED child → parent.
+- Each device follows its single parent link up to the edge box → `parent`, `hops`, `path` (device … edge-box). Cloud
+  nodes are never on a LAN path. A reversed link, a second parent or a cycle is a validation error (not reachability).
+- Effective VLAN: own `vlan`, else inherited from the parent (`vlan_inherited: true`).
 - Violations (fail the topology, logged as `segmentation_violation` events on load):
 
 | Code | Severity | Condition |
@@ -100,7 +103,11 @@ or an open `device_offline` alert). Once a heartbeat arrives the normal rules ap
 
 Alerts: `device_offline` raised once per open alert (critical if the device or any device behind it is
 safety-critical, else warning; children behind an offline parent get no alert of their own — the parent's alert
-lists them). Auto-resolved when the device is `online`/`degraded` again. Battery tasks open once and auto-close
+lists them). Auto-resolved when the device is `online`/`degraded` again; superseded (resolved, resolution
+`superseded: <status> ...`) when it becomes `unreachable-via-parent`, `cloud-unreachable` or `unmonitored`, so an
+offline alert never outlives the offline status. `last_seen_at` only moves forward (a later watchdog "missing" report
+with an older `last_seen_at` never rolls back a newer heartbeat). `alert_raised` / `alert_resolved` events are written
+only for rows the INSERT / UPDATE actually touched (`RETURNING`). Battery tasks open once and auto-close
 when battery ≥ threshold. Correlation id per device per sweep: `<sweep-id>:<device_id>` links transition event,
 alert and notification (FR-008, Constitution V).
 
@@ -117,7 +124,7 @@ missing` is a watchdog report and does not count as seen.
 | `device_room_history` | room assignments over time (edge case: device moved) | one open row per device (partial unique index) |
 | `network_link` | declared (`source = 'inventory'`) and later discovered links with `vlan`/`vlans` | declared set replaced per load |
 | `device_health` | current status, since, reasons, via, battery, last seen | PK upsert; `since` kept while status unchanged |
-| `alert` | staff alerts with ack/resolve | partial unique `(device_id, kind) WHERE status <> 'resolved'` |
+| `alert` | staff alerts with ack/resolve | partial unique `(device_id, kind, alert_key) WHERE status <> 'resolved'`; `alert_key` = `''` for `device_offline`, the violation code (`:<vlan>` for network-wide ones, e.g. `GUEST_REACHES_VLAN:mgmt`) for `segmentation_violation` |
 | `maintenance_task` | e.g. replace battery | partial unique `(device_id, kind) WHERE status = 'open'` |
 | `event` | append-only log (mirrored to EHDB) | — |
 

@@ -1,0 +1,38 @@
+# Test fixture (spec 001, FR-004, TC-001-26): network_links point child -> parent (towards the edge box) and must form
+# a tree rooted at the edge box. Placeholders only. Each block below breaks that in one way:
+#  - edge-box -> switch-a: REVERSED link (the edge box is the root and has no parent)
+#  - motion_a: TWO parent links (zigbee-coordinator and switch-a)
+#  - loop_a -> loop_b -> loop_c -> loop_a: a CYCLE (never reaches the edge box)
+# Before the fix the links were traversed undirected, so all of these devices showed up as "reachable".
+# Expected: rejected; errors name the edge box, motion_a and the cycle members; no SQL / topology written.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: switch-a, device_type: switch, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.3, safety_critical: false }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: motion_a, device_type: motion, room_id: kitchen, protocol: zigbee, safety_critical: false }
+  - { device_id: loop_a, device_type: motion, room_id: kitchen, protocol: zigbee, safety_critical: false }
+  - { device_id: loop_b, device_type: motion, room_id: kitchen, protocol: zigbee, safety_critical: false }
+  - { device_id: loop_c, device_type: motion, room_id: kitchen, protocol: zigbee, safety_critical: false }
+network_links:
+  - { from: edge-box, to: switch-a, medium: ethernet, vlan: mgmt }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: motion_a, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_a, to: switch-a, medium: zigbee }
+  - { from: loop_a, to: loop_b, medium: zigbee }
+  - { from: loop_b, to: loop_c, medium: zigbee }
+  - { from: loop_c, to: loop_a, medium: zigbee }

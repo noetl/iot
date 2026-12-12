@@ -97,11 +97,13 @@ CREATE TABLE IF NOT EXISTS iot.device_health (
   correlation_id text NOT NULL
 );
 
--- Spec 001 FR-007 / spec 010: staff alerts with acknowledgement and auto-resolve. One open alert per device+kind.
+-- Spec 001 FR-007 / spec 010: staff alerts with acknowledgement and auto-resolve. One open alert per
+-- device + kind + alert_key (review r4: several segmentation violations of one node must not collapse into one alert).
 CREATE TABLE IF NOT EXISTS iot.alert (
   alert_id        bigserial PRIMARY KEY,
   device_id       text NOT NULL,
   kind            text NOT NULL,        -- device_offline, ...
+  alert_key       text NOT NULL DEFAULT '',  -- '' for device_offline; violation code (+ ':<vlan>') for segmentation
   severity        text NOT NULL CHECK (severity IN ('info','warning','critical')),
   status          text NOT NULL DEFAULT 'open' CHECK (status IN ('open','acknowledged','resolved')),
   correlation_id  text NOT NULL,
@@ -113,7 +115,9 @@ CREATE TABLE IF NOT EXISTS iot.alert (
   message         text NOT NULL,
   details         jsonb NOT NULL DEFAULT '{}'::jsonb
 );
-CREATE UNIQUE INDEX IF NOT EXISTS alert_open_uniq ON iot.alert (device_id, kind) WHERE status <> 'resolved';
+ALTER TABLE iot.alert ADD COLUMN IF NOT EXISTS alert_key text NOT NULL DEFAULT '';
+DROP INDEX IF EXISTS iot.alert_open_uniq;
+CREATE UNIQUE INDEX IF NOT EXISTS alert_open_key_uniq ON iot.alert (device_id, kind, alert_key) WHERE status <> 'resolved';
 
 -- Spec 001 US3-AS2: maintenance tasks (e.g. replace battery). One open task per device+kind.
 CREATE TABLE IF NOT EXISTS iot.maintenance_task (

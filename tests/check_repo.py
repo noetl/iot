@@ -9,7 +9,9 @@
   (run by tests/run_local.sh), not here.
 - Spec 001 is playbook-native: no Python package (`iot/`), no `tests/unit/`, no `kind: python` in
   playbooks/inventory or playbooks/ingest, no .py files besides this checker and spec-kit tooling.
-- All text files: no secret-looking strings, real private IPs, real MACs, rtsp:// with credentials.
+- All text files: no non-placeholder value (any length) under a secret-named key (same vocabulary as `is_secret_key`
+  in playbooks/inventory/inventory_validate.yaml), no token shapes, real IPv4/IPv6 addresses, real MACs, rtsp:// with
+  credentials. A built-in self-test pins the scanner on bad/good samples built at run time.
 - specs/*/spec.md: mandatory spec-template sections; tests/acceptance/*.md reference an existing spec.
 """
 from __future__ import annotations
@@ -147,23 +149,47 @@ def check_subscriptions() -> int:
 
 
 # --- secret / real-data scan -------------------------------------------------
-PLACEHOLDER = re.compile(r"^(<[^>]*>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
-# The key may carry a prefix/suffix (wifiPassword, wifi_password, wifi_passphrase, admin_passcode, apiKey) or be a
-# run-together `*pass` (adminpass, wifipass, rootPass) or radio key material (network_key, encryption_key,
-# install_code, link_key). Same rule as playbooks/inventory/inventory_validate.yaml `is_secret_key`.
-SECRET_KV = re.compile(
-    r"""(?ix)\b([a-z0-9_-]*?(?:password|passwd|passphrase|passcode|pwd|secret|api[_-]?key|access[_-]?key|token|bearer
-    |pass|network[_-]?key|encryption[_-]?key|install[_-]?code|link[_-]?key)
-    [a-z0-9_-]*)["']?\s*[:=]\s*["']?([^\s"',}]+)""")
-PASSWORD_KEY = re.compile(r"passw|passphrase|passcode|pwd|network_?key|encryption_?key|install_?code|link_?key", re.I)
+PLACEHOLDER = re.compile(r"^(<[^<>]+>|\{\{.*\}\}|gsm://.*|\$\{?[A-Z_]+\}?|\*+|x+|\.\.\.|changeme-placeholder)$", re.I)
+# Secret-key vocabulary: the SAME rule as `is_secret_key` in playbooks/inventory/inventory_validate.yaml (keep the two
+# in sync; selftest_scanner() pins it). The key is snake-cased first (wifiPassword -> wifi_password, api-key -> api_key).
+SECRET_FRAGMENTS = (
+    "passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key", "accesskey",
+    "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code", "lockcode", "credential",
+    "otp_seed", "client_key", "bearer",
+    # Zigbee / Z-Wave / Thread / BLE key material
+    "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode", "link_key", "linkkey",
+)
+SECRET_PARTS = {"pw", "pin", "pincode", "passwd"}
 NOT_PASS = ("bypass", "compass")
+# `key: value` / `key = value` / `"key": "value"` pairs anywhere on a line (YAML block + flow, JSON, env/shell)
+KV = re.compile(r"""(?:^|[\s{,\[(])["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=](?![:=/])[ \t]*("[^"]*"|'[^']*'|[^\s,}\]#]*)""")
+# values that are not secret material: empty, YAML null/bool, block scalar markers, nested flow collections
+NON_SECRET_VALUES = re.compile(r"^(|null|~|true|false|\||>|[\[{(].*)$", re.I)
+# `credential: ha_token` (playbook auth) names an alias the runtime resolves: a lower-case alias id is allowed there
+ALIAS_KEYS = {"credential"}
+ALIAS_VALUE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
-def is_password_key(key: str) -> bool:
-    if PASSWORD_KEY.search(key.replace("-", "_")):
+def snake(key: str) -> str:
+    out, prev = [], ""
+    for c in key:
+        if c.isupper() and (prev.islower() or prev.isdigit()):
+            out.append("_")
+        out.append(c)
+        prev = c
+    return "".join(out).lower().replace("-", "_")
+
+
+def is_secret_key(key: str) -> bool:
+    s = snake(key)
+    if s == "credential_alias":
+        return False
+    if any(f in s for f in SECRET_FRAGMENTS):
         return True
-    # tokens of the (already lower-cased) key: a token ending in "pass" is a password field, bypass/compass are not
-    return any(t.endswith("pass") and t not in NOT_PASS for t in re.split(r"[_\-]", key))
+    # run-together `*pass` tokens (adminpass, wifipass, rootPass) but not bypass / compass; pw / pin / passwd parts
+    return any(p in SECRET_PARTS or (p.endswith("pass") and p not in NOT_PASS) for p in s.split("_"))
+
+
 TOKEN_SHAPES = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})")
@@ -171,6 +197,74 @@ IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 RTSP_CRED = re.compile(r"rtsps?://[^/\s:@]+:[^/\s@]+@", re.I)
 DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))  # RFC 5737
+DOC_NETS6 = (ipaddress.ip_network("2001:db8::/32"),)  # RFC 3849
+# IPv6 candidates: hex groups with >= 2 colons, validated with ipaddress (MACs and clock times are not valid IPv6)
+IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Za-z_:])")
+
+
+def scan_line(line: str) -> list[str]:
+    """Problems on one text line. Messages name the key, never the value."""
+    out: list[str] = []
+    for m in KV.finditer(line):
+        key, val = m.group(1), m.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1].strip()
+        if not is_secret_key(key) or NON_SECRET_VALUES.match(val) or PLACEHOLDER.match(val):
+            continue
+        if snake(key) in ALIAS_KEYS and ALIAS_VALUE.match(val):
+            continue
+        # any non-placeholder value under a secret-named key, regardless of length (PIN 1234, short tokens)
+        out.append(f"credential-like `{key}` with a non-placeholder value (use <PLACEHOLDER> or gsm://<GCP_PROJECT>/...)")
+    if TOKEN_SHAPES.search(line):
+        out.append("string looks like a real credential/token")
+    if RTSP_CRED.search(line):
+        out.append("rtsp:// URL with embedded credentials")
+    for m in IPV4.finditer(line):
+        try:
+            ip = ipaddress.ip_address(m.group(1))
+        except ValueError:
+            continue  # version strings etc.
+        if any(ip in net for net in DOC_NETS) or ip.is_loopback or ip.is_unspecified:
+            continue
+        if ip.is_private or ip.is_global:
+            out.append(f"real-looking IP {ip} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)")
+    for m in IPV6.finditer(line):
+        try:
+            ip6 = ipaddress.IPv6Address(m.group(1))
+        except ValueError:
+            continue
+        if any(ip6 in net for net in DOC_NETS6) or ip6.is_loopback or ip6.is_unspecified:
+            continue
+        out.append("real-looking IPv6 address (use the 2001:db8::/32 documentation range)")
+    for m in MAC.finditer(line):
+        if not m.group(1).lower().replace("-", ":").startswith("aa:bb:cc"):
+            out.append(f"MAC {m.group(1)} must use aa:bb:cc:.. placeholder prefix")
+    return out
+
+
+def selftest_scanner() -> int:
+    """The scanner must flag the `bad` samples and pass the `good` ones. Bad samples are assembled at run time from
+    harmless parts, so no secret- or address-shaped literal is committed (this file is also excluded from the scan)."""
+    v = "-".join(["not", "a", "real", "value"])
+    bad = [
+        f"wifi_psk: {v}", f"psk: {v}", f"doorPin: {12 * 100 + 34}", f"pin: '{40 + 2}'", f"lock_code: {v}",
+        f"wifi_key: {v}", f"apiToken: ab{1}", f"token: {'x' + 'y9'}", f'"client_secret": "{v}"', f"adminpass: {v}",
+        f"network_key: {v}", f"rootPass={v}", f"  - {{ device_id: d1, wpa_passphrase: {v} }}", f"credential: {v}",
+        f"api-key: {v}", "host: " + ":".join(["fe80", "", "1"]), "ip: " + ":".join(["2600", "1f18", "", "7"]),
+    ]
+    good = [
+        "wifi_psk: <DUMMY_PSK>", "credential_alias: lock_api", "credential: ha_token", 'token: "{{ secret.x }}"',
+        'lock_api: "gsm://<GCP_PROJECT>/iot-lock-api"', "bypass_mode: false", "ping_ms: 5", "compass: 90",
+        "spin_rate: 3", 'ip: "2001:db8::10"', "time: 04:15:00", 'mac: "aa:bb:cc:00:01:01"', "pin:",
+        'doorPin: "<DUMMY_VALUE_5>"', "std::fs", "'[\"cloud_reachable\"]'::jsonb", "passive: true", "x = ::1",
+    ]
+    for i, line in enumerate(bad):
+        if not scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: scanner missed bad sample #{i}")
+    for line in good:
+        if scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
+    return len(bad) + len(good)
 
 
 def scan_secrets() -> int:
@@ -186,31 +280,8 @@ def scan_secrets() -> int:
             continue
         n += 1
         for lineno, line in enumerate(text.splitlines(), 1):
-            where = f"line {lineno}"
-            for m in SECRET_KV.finditer(line):
-                val = m.group(2).strip()
-                key = m.group(1).lower()
-                if is_password_key(key) and not PLACEHOLDER.match(val):
-                    err(path, f"{where}: credential-like `{key}:` with non-placeholder value")
-                elif len(val) >= 16 and re.fullmatch(r"[A-Za-z0-9_\-./+=]+", val) and re.search(r"\d", val) \
-                        and re.search(r"[A-Za-z]", val) and not PLACEHOLDER.match(val):
-                    err(path, f"{where}: token-like value for `{key}`")
-            if TOKEN_SHAPES.search(line):
-                err(path, f"{where}: string looks like a real credential/token")
-            if RTSP_CRED.search(line):
-                err(path, f"{where}: rtsp:// URL with embedded credentials")
-            for m in IPV4.finditer(line):
-                try:
-                    ip = ipaddress.ip_address(m.group(1))
-                except ValueError:
-                    continue  # version strings etc.
-                if any(ip in net for net in DOC_NETS) or ip.is_loopback or ip.is_unspecified:
-                    continue
-                if ip.is_private or ip.is_global:
-                    err(path, f"{where}: real-looking IP {ip} (use 192.0.2.x / 198.51.100.x / 203.0.113.x or 10.0.X.Y)")
-            for m in MAC.finditer(line):
-                if not m.group(1).lower().replace("-", ":").startswith("aa:bb:cc"):
-                    err(path, f"{where}: MAC {m.group(1)} must use aa:bb:cc:.. placeholder prefix")
+            for problem in scan_line(line):
+                err(path, f"line {lineno}: {problem}")
     return n
 
 
@@ -327,11 +398,12 @@ def main() -> int:
         load_yaml(cfg)
     n_dev = check_inventory_example()
     check_no_python_package()
+    n_self = selftest_scanner()
     n_txt = scan_secrets()
     specs = check_specs()
     n_acc = check_acceptance(specs)
     print(f"checked: {n_pb} playbooks, {n_sub} subscriptions, {len(specs)} specs, {n_acc} acceptance files, "
-          f"{n_dev} example devices, {n_txt} text files scanned")
+          f"{n_dev} example devices, {n_txt} text files scanned, {n_self} scanner self-test samples")
     if errors:
         print(f"FAIL: {len(errors)} problem(s)")
         for e in errors:

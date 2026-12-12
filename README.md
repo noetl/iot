@@ -65,8 +65,10 @@ noetl run playbooks/safety/water_leak_response.yaml --runtime local --set payloa
 
 Implemented directly as NoETL playbooks (`kind: rhai` logic, `kind: shell`/`yq` to read YAML/JSON, `kind: sink` to
 write output files) that run with the local runtime; no Python package. Requires the **noetl CLI >= 9.19** and
-mikefarah `yq` v4. Output goes to `.noetl/out/` (git-ignored); nothing touches a database unless `--set apply=true` is
-passed on the edge box. Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
+mikefarah `yq` v4. Output goes to `.noetl/out/` (git-ignored; `out_dir` must be a relative path under `.noetl/`);
+nothing touches a database unless `--set apply=true` is passed on the edge box, and an apply is refused before
+anything runs unless it also has `--set mode=edge`, a real inventory (not `config/devices.example.yaml` or a test
+fixture), `--set confirm_apply=apply-to-edge-db` and, for the sweep, non-fixture events and the system clock (no `now`). Generated SQL / JSON / Mermaid never pass through a shell command line (Linux allows 128 KiB
 per argument), and paths that reach a shell (`inventory`, `events_dir`, `event_files`; also `out_dir`) must match
 `[A-Za-z0-9_./-]`.
 
@@ -88,8 +90,8 @@ the edge box and is validated with `--set mode=edge`. Format:
 [data-model.md](specs/001-device-inventory-topology/data-model.md).
 
 Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
-`default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type`, `low_battery_pct`
-(20), `new_device_grace_minutes` (1440 — proposed default; owner decision 2026-12-11: tunable, 0 disables). Within
+`default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes),
+`low_battery_pct` (20, in (0, 100]), `new_device_grace_minutes` (1440 — proposed default; owner decision 2026-12-11: tunable, 0 disables). Within
 the grace period a never-seen device is reported `unmonitored` instead of `offline` (no alert); its registration time
 is its `install_date` (00:00 UTC) or, for devices without one, the sweep input `--set registered_at='{"<device_id>":
 "<ISO-8601>"}'`.

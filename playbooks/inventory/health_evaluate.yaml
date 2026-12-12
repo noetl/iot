@@ -22,7 +22,15 @@
 #   open_alerts        JSON list of {device_id, kind} still open        (default [])
 #   open_tasks         JSON list of {device_id, kind} still open        (default [])
 #   unreachable_clouds comma list of cloud service ids known to be down (default empty)
-#   safety_critical_window_minutes / default_window_minutes / low_battery_pct: override the inventory health_policy
+#   safety_critical_window_minutes / default_window_minutes / low_battery_pct: override the inventory health_policy;
+#                      validated like it (review r4 P2): plain positive decimal minutes, battery in (0, 100]; anything
+#                      else (negative, text, exponent) stops the run before evaluation/output, value not echoed
+#   out_dir            relative path under .noetl/ (no absolute path, no '.'/'..' segment)
+# last_seen_at only moves forward: a later watchdog report ("missing") with an older last_seen_at never rolls back a
+# newer heartbeat. An open device_offline alert is resolved on recovery and SUPERSEDED (resolved, resolution
+# "superseded: <status> ...") when the device becomes unreachable-via-parent / cloud-unreachable / unmonitored.
+# Alerts are keyed (device_id, kind, alert_key='') and alert_raised / alert_resolved events are written only for rows
+# the INSERT / UPDATE touched (RETURNING).
 #   new_device_grace_minutes  override of health_policy.new_device_grace_minutes (non-negative number, 0 disables;
 #                             anything else stops the run without echoing the value)
 #   registered_at      JSON map device_id -> ISO-8601 registration time, for devices without an install_date (later fed
@@ -67,8 +75,9 @@ workflow:
     next: { arcs: [ { step: paths } ] }
 
   - step: paths
-    # Paths that reach the `load_events` shell (events_dir, event_files) and the sink target (out_dir, made absolute:
-    # kind: sink resolves relative paths against the playbook directory) are limited to [A-Za-z0-9_./-].
+    # Paths that reach the `load_events` shell (events_dir, event_files) are limited to [A-Za-z0-9_./-]. The sink target
+    # out_dir must be a relative path under .noetl/ (no absolute path, no '.'/'..' segment; review r4 P2) and is made
+    # absolute (kind: sink resolves relative paths against the playbook directory).
     tool:
       kind: rhai
       code: |
@@ -77,8 +86,14 @@ workflow:
           for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
           true
         }
+        fn safe_out_dir(d) {
+          if !safe_path(d) || !d.starts_with(".noetl/") { return false; }
+          let segs = d.split("/");
+          for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
+          segs.len() >= 2 && segs[1] != ""
+        }
         let d = workload.out_dir;
-        if !safe_path(d) { throw "out_dir must match [A-Za-z0-9_./-]{1,512}"; }
+        if !safe_out_dir(d) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
         let files = [];
         if type_of(workload.event_files) == "string" && workload.event_files != "" {
           for f in workload.event_files.split(",") {
@@ -89,7 +104,7 @@ workflow:
         let dir = workload.events_dir;
         if files.len() == 0 && !safe_path(dir) { throw "events_dir must match [A-Za-z0-9_./-]{1,512}"; }
         let list = ""; for (f, i) in files { if i > 0 { list += " "; } list += f; }
-        #{ out_dir: if d.starts_with("/") { d } else { cwd.result + "/" + d }, event_files: list,
+        #{ out_dir: cwd.result + "/" + d, event_files: list,
            events_dir: if files.len() == 0 { dir } else { "" } }
     next: { arcs: [ { step: topo } ] }
 
@@ -211,18 +226,40 @@ workflow:
           let g = num(ip.new_device_grace_minutes);
           if type_of(g) != "()" && g >= 0 { pol.new_device_grace_minutes = g; }
         }
+        // plain unsigned decimal ("20", "7.5") -> f64, anything else (sign, exponent, inf/nan, text) -> ()
+        fn plain_dec(s) {
+          if s.len() == 0 || s.len() > 12 { return (); }
+          let dots = 0; let digs = 0;
+          for ch in s.chars() { if ch == '.' { dots += 1; } else if ch >= '0' && ch <= '9' { digs += 1; } else { return (); } }
+          if dots > 1 || digs == 0 { return (); }
+          parse_float(s)
+        }
+        fn finite_pos(v) { (type_of(v) == "i64" && v > 0) || (type_of(v) == "f64" && v > 0.0 && v - v == 0.0) }
+        // workload overrides of the windows / battery threshold (review r4 P2): validated like the inventory
+        // health_policy — positive finite minutes, battery threshold in (0, 100]; anything else stops the run before
+        // evaluation or output, and the value is never echoed
         for k in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] {
           let w = workload[k];
-          if type_of(w) == "string" && w != "" { pol[k] = parse_float(w); }
-          else if type_of(w) == "i64" || type_of(w) == "f64" { pol[k] = w; }
+          let x = ();
+          if type_of(w) == "string" { if w == "" { continue; } x = plain_dec(w); }
+          else if type_of(w) == "i64" || type_of(w) == "f64" { x = w; }
+          else if type_of(w) == "()" { continue; }
+          let okv = finite_pos(x) && (k != "low_battery_pct" || x <= 100);
+          if !okv {
+            if k == "low_battery_pct" { throw "health_evaluate: low_battery_pct must be a number in (0, 100]"; }
+            throw "health_evaluate: " + k + " must be a positive number of minutes";
+          }
+          pol[k] = x;
+        }
+        for t in pol.window_minutes_by_type.keys() {
+          if !finite_pos(pol.window_minutes_by_type[t]) { throw "health_evaluate: window_minutes_by_type values must be positive numbers of minutes"; }
         }
         // workload override of the grace period: plain non-negative decimal only; the value is never echoed
         let wg = workload.new_device_grace_minutes;
         if type_of(wg) == "string" && wg != "" {
-          let okg = wg.len() <= 12; let dots = 0; let digs = 0;
-          for ch in wg.chars() { if ch == '.' { dots += 1; } else if ch >= '0' && ch <= '9' { digs += 1; } else { okg = false; } }
-          if !okg || dots > 1 || digs == 0 { throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)"; }
-          pol.new_device_grace_minutes = parse_float(wg);
+          let xg = plain_dec(wg);
+          if type_of(xg) == "()" { throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)"; }
+          pol.new_device_grace_minutes = xg;
         } else if type_of(wg) == "i64" || type_of(wg) == "f64" {
           if !(wg >= 0) { throw "health_evaluate: new_device_grace_minutes must be a non-negative number of minutes (0 disables the grace period)"; }
           pol.new_device_grace_minutes = wg;
@@ -252,11 +289,12 @@ workflow:
           let cur = if dev in obs { obs[dev] } else { #{} };
           let st = if type_of(p.status) == "string" { p.status.to_lower() } else { "" };
           let missing = ev.kind == "heartbeat" && st == "missing";
-          if missing { cur.last_seen_at = p.last_seen_at; }
-          else {
-            let pe = epoch(cur.last_seen_at); let ne = epoch(ev.ts);
-            if type_of(ne) != "()" && (type_of(pe) == "()" || ne >= pe) { cur.last_seen_at = ev.ts; }
-          }
+          // last_seen_at only moves forward (review r4 P2): a sign of life contributes its own ts, a watchdog report
+          // its last_seen_at; the newest valid time wins, so a later watchdog report carrying an older last_seen_at
+          // never rolls back a newer real heartbeat
+          let cand = if missing { p.last_seen_at } else { ev.ts };
+          let pe = epoch(cur.last_seen_at); let ne = epoch(cand);
+          if type_of(ne) != "()" && (type_of(pe) == "()" || ne >= pe) { cur.last_seen_at = cand; }
           let b = if type_of(num(p.battery_pct)) != "()" { p.battery_pct } else { num(p.battery) };
           if type_of(b) != "()" { cur.battery_pct = b; }
           if "cloud_reachable" in p { cur.cloud_reachable = p.cloud_reachable; }
@@ -346,8 +384,15 @@ workflow:
             raise.push(#{ device_id: id, kind: "device_offline", severity: sev, message: msg, correlation_id: corr,
                           details: #{ room_id: st.room_id, reasons: st.reasons, window_minutes: st.window_minutes,
                                       affected: kids, affected_safety_critical: kids_sc } });
-          } else if (nst == "online" || nst == "degraded") && alerts_open.contains(key) {
-            resolve.push(#{ device_id: id, kind: "device_offline", correlation_id: corr, resolution: "auto: heartbeat received" });
+          } else if nst != "offline" && alerts_open.contains(key) {
+            // an open device_offline alert never outlives the offline status (review r4 P2, TC-001-09/16): recovery
+            // resolves it; a move to unreachable-via-parent / cloud-unreachable / unmonitored supersedes it (the parent's
+            // alert or the cloud status now explains the outage), with the transition in the resolution text
+            let res = if nst == "online" || nst == "degraded" { "auto: heartbeat received" }
+              else if nst == "unreachable-via-parent" { "superseded: unreachable-via-parent (upstream " + st.via + " is offline; its alert lists this device)" }
+              else if nst == "cloud-unreachable" { "superseded: cloud-unreachable (" + join(st.reasons, "; ") + ")" }
+              else { "superseded: " + nst + " (" + join(st.reasons, "; ") + ")" };
+            resolve.push(#{ device_id: id, kind: "device_offline", correlation_id: corr, resolution: res, from: old, to: nst });
           }
           let tkey = id + "|replace_battery";
           let b = st.battery_pct;
@@ -389,13 +434,13 @@ workflow:
             "\nON CONFLICT (device_id) DO UPDATE SET\n  since = CASE WHEN h.status IS DISTINCT FROM EXCLUDED.status THEN EXCLUDED.since ELSE h.since END,\n  status = EXCLUDED.status, reasons = EXCLUDED.reasons, via_device_id = EXCLUDED.via_device_id,\n  battery_pct = EXCLUDED.battery_pct, last_seen_at = EXCLUDED.last_seen_at,\n  evaluated_at = EXCLUDED.evaluated_at, correlation_id = EXCLUDED.correlation_id;");
         }
         for t in transitions { sql.push(ev(t.device_id, "health_transition", t.severity, t.correlation_id, #{ from: t.from, to: t.to, reasons: t.reasons })); }
+        // alert identity (device_id, kind, alert_key) with alert_key '' for device_offline; alert_raised / alert_resolved
+        // events only for rows the INSERT / UPDATE actually touched (RETURNING), so re-runs stay idempotent
         for a in raise {
-          sql.push("INSERT INTO iot.alert (device_id, kind, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + lit(a.device_id) + ", " + lit(a.kind) + ", " + lit(a.severity) + ", 'open', " + lit(a.correlation_id) + ", " + at + ", " + lit(a.message) + ", " + jlit(a.details) + ")\nON CONFLICT (device_id, kind) WHERE status <> 'resolved' DO NOTHING;");
-          sql.push(ev(a.device_id, "alert_raised", a.severity, a.correlation_id, #{ kind: a.kind, message: a.message }));
+          sql.push("WITH ins AS (\nINSERT INTO iot.alert (device_id, kind, alert_key, severity, status, correlation_id, opened_at, message, details)\nVALUES (" + lit(a.device_id) + ", " + lit(a.kind) + ", '', " + lit(a.severity) + ", 'open', " + lit(a.correlation_id) + ", " + at + ", " + lit(a.message) + ", " + jlit(a.details) + ")\nON CONFLICT (device_id, kind, alert_key) WHERE status <> 'resolved' DO NOTHING\nRETURNING device_id, kind, alert_key, severity, message)\nINSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_raised', severity, " + lit(a.correlation_id) + ", now(), jsonb_build_object('kind', kind, 'message', message)\nFROM ins;");
         }
         for a in resolve {
-          sql.push("UPDATE iot.alert SET status = 'resolved', resolved_at = " + at + ", resolution = " + lit(a.resolution) + "\nWHERE device_id = " + lit(a.device_id) + " AND kind = " + lit(a.kind) + " AND status <> 'resolved';");
-          sql.push(ev(a.device_id, "alert_resolved", "info", a.correlation_id, #{ kind: a.kind, resolution: a.resolution }));
+          sql.push("WITH upd AS (\nUPDATE iot.alert SET status = 'resolved', resolved_at = " + at + ", resolution = " + lit(a.resolution) + "\nWHERE device_id = " + lit(a.device_id) + " AND kind = " + lit(a.kind) + " AND alert_key = '' AND status <> 'resolved'\nRETURNING device_id, kind)\nINSERT INTO iot.event (device_id, kind, severity, correlation_id, occurred_at, payload)\nSELECT device_id, 'alert_resolved', 'info', " + lit(a.correlation_id) + ", now(), " + jlit(#{ kind: a.kind, resolution: a.resolution, from: a.from, to: a.to }) + "\nFROM upd;");
         }
         for t in t_open {
           sql.push("INSERT INTO iot.maintenance_task (device_id, kind, status, correlation_id, opened_at, details)\nVALUES (" + lit(t.device_id) + ", " + lit(t.kind) + ", 'open', " + lit(t.correlation_id) + ", " + at + ", " + jlit(t.details) + ")\nON CONFLICT (device_id, kind) WHERE status = 'open' DO NOTHING;");

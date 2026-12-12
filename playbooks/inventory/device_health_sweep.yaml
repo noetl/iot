@@ -10,6 +10,13 @@
 #
 # Edge box (apply: "true", never in tests): the same SQL is executed with `kind: postgres` (auth pg_iot) and staff are
 # notified through Home Assistant when the sweep severity is critical.
+#   noetl run playbooks/inventory/device_health_sweep.yaml --runtime local --set mode=edge \
+#     --set inventory=config/devices.yaml --set events_dir=<edge event dir> --set apply=true --set confirm_apply=apply-to-edge-db
+# Apply gate (review r4 P1): the `gate` step runs FIRST and stops the run (non-zero exit, nothing evaluated or
+# written) when apply == "true" and any of these holds: mode != edge; inventory is config/devices.example.yaml, any
+# *example* file or under tests/ or fixtures/; events_dir / event_files under tests/ or fixtures/; `now` is set (an
+# apply always uses the system clock, `date -u`); confirm_apply != "apply-to-edge-db". `now` defaults to empty = the
+# system clock; pass a fixed `now` only for local replays of fixtures.
 # OPEN (tasks.md T034/T041): the DB-backed inputs — previous statuses, open alerts/tasks and last_seen/battery from
 # iot.device — are not read from Postgres yet; pass them as JSON workload values (previous / open_alerts /
 # open_tasks) or events. The 5-minute schedule (SC-002) and the WAN/cloud probe feeding `unreachable_clouds` (010)
@@ -25,7 +32,7 @@ workload:
   mode: git
   events_dir: tests/fixtures/events
   event_files: ""
-  now: "2026-12-09T04:15:00Z"
+  now: ""                                # empty: system clock (required for apply); fixed ISO time for fixture replays
   previous: "{}"
   open_alerts: "[]"
   open_tasks: "[]"
@@ -38,12 +45,51 @@ workload:
   correlation_id: ""
   out_dir: .noetl/out
   apply: "false"
+  confirm_apply: ""                      # must be "apply-to-edge-db" for apply == "true"
   pg_auth: pg_iot
   ha_url: "http://10.0.X.Y:8123"
   notify_service: "notify/<STAFF_NOTIFY_GROUP>"
 workflow:
   - step: start
     tool: { kind: noop }
+    next: { arcs: [ { step: clock } ] }
+
+  - step: clock
+    tool: { kind: shell, command: "date -u +%Y-%m-%dT%H:%M:%SZ" }
+    next: { arcs: [ { step: gate } ] }
+
+  - step: gate
+    # Apply gate (review r4 P1). Always computed (so tests can check it with apply == "false"); throws only when an
+    # apply is requested and a blocker is present. Messages never echo the inputs.
+    tool:
+      kind: rhai
+      code: |
+        fn test_data(p) {
+          if type_of(p) != "string" { return false; }
+          let segs = p.split("/");
+          for s in segs { if s == "tests" || s == "fixtures" { return true; } }
+          segs[segs.len() - 1].contains("example")
+        }
+        let b = [];
+        if workload.mode != "edge" { b.push("mode must be 'edge' (the edge box inventory, real network data)"); }
+        if type_of(workload.inventory) != "string" || workload.inventory == "" || test_data(workload.inventory) {
+          b.push("inventory must be the edge box inventory (not config/devices.example.yaml or a test fixture)");
+        }
+        let ef = if type_of(workload.event_files) == "string" { workload.event_files } else { "" };
+        let fixture_events = false;
+        if ef != "" { for f in ef.split(",") { if test_data(f) { fixture_events = true; } } }
+        else if test_data(workload.events_dir) { fixture_events = true; }
+        if fixture_events { b.push("events must not come from test fixtures (events_dir / event_files)"); }
+        let wn = if type_of(workload.now) == "string" { workload.now } else { "set" };
+        if wn != "" { b.push("now must be empty for an apply (the sweep uses the system clock)"); }
+        if workload.confirm_apply != "apply-to-edge-db" { b.push("confirm_apply must be 'apply-to-edge-db'"); }
+        if workload.apply == "true" && b.len() > 0 {
+          let msg = "device_health_sweep: apply refused:";
+          for x in b { msg += "\n  - " + x; }
+          throw msg;
+        }
+        let clk = clock.result; clk.trim();
+        #{ ok: b.len() == 0, blockers: b, now: if wn == "" { clk } else { wn } }
     next: { arcs: [ { step: sweep } ] }
 
   - step: sweep
@@ -57,7 +103,7 @@ workflow:
         mode: "{{ workload.mode }}"
         events_dir: "{{ workload.events_dir }}"
         event_files: "{{ workload.event_files }}"
-        now: "{{ workload.now }}"
+        now: "{{ gate.now }}"
         previous: "{{ workload.previous }}"
         open_alerts: "{{ workload.open_alerts }}"
         open_tasks: "{{ workload.open_tasks }}"
@@ -71,8 +117,8 @@ workflow:
         out_dir: "{{ workload.out_dir }}"
     next:
       arcs:
-        - { step: apply, when: "{{ workload.apply == 'true' and sweep.valid }}" }
-        - { step: end, when: "{{ not (workload.apply == 'true' and sweep.valid) }}" }
+        - { step: apply, when: "{{ workload.apply == 'true' and gate.ok and sweep.valid }}" }
+        - { step: end, when: "{{ not (workload.apply == 'true' and gate.ok and sweep.valid) }}" }
 
   - step: apply
     tool:

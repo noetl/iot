@@ -19,9 +19,14 @@
 #   - mode "git" (default, anything committed): placeholder-only network data (RFC 5737 192.0.2.x / 198.51.100.x /
 #     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts)
 #     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
+#   - mode "edge" ip: strict IPv4 (the same rule inventory_load stores); IPv6 is rejected in both modes until supported
 #   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
-#     owner decision 2026-12-10)
-#   - health_policy: window/battery fields positive numbers; new_device_grace_minutes (owner decision 2026-12-11,
+#     owner decision 2026-12-10). device_type must be in the controlled DEVICE_TYPES vocabulary (unknown / misspelled
+#     types are errors, so the rule cannot be bypassed by naming); capture = camera / doorbell_camera / microphone type
+#     OR captures_video / captures_audio: true (booleans)
+#   - network_links form a directed tree towards the edge box (`from` child -> `to` parent): the edge box has no
+#     parent, a device has at most one parent link, no parent cycles
+#   - health_policy: window fields positive finite numbers, low_battery_pct in (0, 100]; new_device_grace_minutes (owner decision 2026-12-11,
 #     tunable) a non-negative number, 0 disables the grace period
 #   - install_date: YYYY-MM-DD or a <PLACEHOLDER> (a real date also starts the new-device grace period)
 # Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
@@ -127,7 +132,9 @@ workflow:
           let o = octets(s);
           type_of(o) == "array" && is_doc_octets(o)
         }
-        fn is_ip(s) { type_of(octets(s)) == "array" || s.contains(":") }
+        // strict IPv4 only — the same rule inventory_load uses to fill the inet column (review r4 P3); IPv6 is rejected
+        // explicitly below until it is supported end to end
+        fn is_ip(s) { type_of(octets(s)) == "array" }
         fn norm_mac(s) { let m = s.to_lower(); m.replace("-", ":"); m }
         fn is_valid_mac(s) {
           let m = norm_mac(s);
@@ -173,11 +180,12 @@ workflow:
         }
         fn is_secret_key(k) {
           if type_of(k) != "string" { return false; }
-          let s = snake(k);
+          // same vocabulary as SECRET_FRAGMENTS / SECRET_PARTS in tests/check_repo.py (keep both in sync)
+          let s = snake(k); s.replace("-", "_");
           if s == "credential_alias" { return false; }
           for frag in ["passw", "passphrase", "passcode", "pwd", "secret", "token", "apikey", "api_key", "access_key",
                        "accesskey", "private_key", "privatekey", "psk", "wpa", "wifi_key", "wifikey", "lock_code",
-                       "lockcode", "credential", "otp_seed", "client_key",
+                       "lockcode", "credential", "otp_seed", "client_key", "bearer",
                        // Zigbee / Z-Wave / Thread / BLE key material
                        "network_key", "networkkey", "encryption_key", "encryptionkey", "install_code", "installcode",
                        "link_key", "linkkey"] {
@@ -185,7 +193,7 @@ workflow:
           }
           for part in s.split("_") {
             if ["pw", "pin", "pincode", "passwd"].contains(part) { return true; }
-            // run-together `*pass` tokens: pass, adminpass, wifipass, rootpass (but not bypass / compass)
+            // run-together `*pass` (pass, adminpass, wifipass, rootpass) but not bypass / compass
             if part.ends_with("pass") && part != "bypass" && part != "compass" { return true; }
           }
           false
@@ -325,7 +333,8 @@ workflow:
           }
           [seen, errs]
         }
-        fn is_pos_num(v) { (type_of(v) == "i64" || type_of(v) == "f64") && v > 0 }
+        // positive AND finite (NaN / inf rejected: v - v == 0.0 only for finite floats)
+        fn is_pos_num(v) { (type_of(v) == "i64" && v > 0) || (type_of(v) == "f64" && v > 0.0 && v - v == 0.0) }
 
         // ---------- vocabulary ----------
         let VLAN_NAMES = ["mgmt", "iot", "cameras", "guest"];
@@ -335,6 +344,13 @@ workflow:
         let LINK_MEDIA = ["ethernet", "poe", "wifi", "zigbee", "zwave", "usb", "wired", "wan", "thread", "ble"];
         let ROOM_KINDS = ["guest_room", "common", "utility", "exterior", "staff"];
         let CAPTURE_TYPES = ["camera", "doorbell_camera", "microphone"];
+        // Controlled device-type vocabulary (review r4 P2): an unknown or misspelled type (webcam, camra, ...) is an error,
+        // so the guest-room capture ban cannot be bypassed by naming. A new type is added here deliberately, together
+        // with its capture class (CAPTURE_TYPES) when it records video/audio. Any device may also declare
+        // captures_video / captures_audio: true, which makes it a capture device for the guest-room rule.
+        let DEVICE_TYPES = ["edge_box", "router", "switch", "access_point", "zigbee_coordinator", "zwave_controller",
+                            "io_module", "hvac", "lock", "water_leak", "water_valve", "propane_detector", "gas_valve",
+                            "motion", "window_contact", "energy_monitor", "camera", "doorbell_camera", "microphone"];
         let POWER = ["battery", "mains", "poe", "usb"];
         let SECTIONS = ["version", "zones", "rooms", "vlans", "vlan_routes", "credentials", "cloud_services", "devices",
                         "network_links", "health_policy"];
@@ -432,6 +448,7 @@ workflow:
           for id in dev_ids.keys() { if id in clouds { errs.push(["devices " + show(id), "device_id collides with a cloud_services service_id"]); } }
           let macs = #{};
           let edge_count = 0;
+          let edge_id = ();
           for pair in dents {
             let d = pair[1];
             let l = loc("devices", pair[0], d, "device_id");
@@ -441,11 +458,18 @@ workflow:
             for key in ["device_type", "room_id", "protocol", "safety_critical"] {
               if type_of(d[key]) == "()" || d[key] == "" { errs.push([l, key + (if key == "room_id" { " (room assignment)" } else { "" }) + " is required"]); }
             }
-            if d.device_type == "edge_box" { edge_count += 1; }
+            if d.device_type == "edge_box" { edge_count += 1; edge_id = d.device_id; }
+            if type_of(d.device_type) == "string" && d.device_type != "" && !DEVICE_TYPES.contains(d.device_type) {
+              errs.push([l, "device_type " + show(d.device_type) + " is not a known device type (one of " + join(DEVICE_TYPES, ", ") + ")"]);
+            }
+            for cap in ["captures_video", "captures_audio"] {
+              if cap in d && type_of(d[cap]) != "bool" { errs.push([l, cap + " must be true or false"]); }
+            }
+            let capture = CAPTURE_TYPES.contains(d.device_type) || d.captures_video == true || d.captures_audio == true;
             let room = d.room_id;
             if type_of(room) == "string" && room != "" {
               if !(room in rooms) { errs.push([l, "room_id " + show(room) + " is not a declared room"]); }
-              else if rooms[room].kind == "guest_room" && CAPTURE_TYPES.contains(d.device_type) {
+              else if rooms[room].kind == "guest_room" && capture {
                 errs.push([l, "cameras/audio capture devices are never allowed in a guest room (Constitution III)"]);
               }
             }
@@ -467,8 +491,9 @@ workflow:
             let ip = d.ip;
             if type_of(ip) != "()" {
               if type_of(ip) != "string" { errs.push([l, "ip must be a quoted string"]); }
+              else if !is_angle(ip) && ip.contains(":") { errs.push([l, "IPv6 addresses are not supported yet (use the device's IPv4 address)"]); }
               else if strict && !is_placeholder_ip(ip) { errs.push([l, "ip is not a placeholder (use 192.0.2.x / 198.51.100.x / 203.0.113.x, 10.0.X.Y or <PLACEHOLDER>; real values belong in config/devices.yaml on the edge box)"]); }
-              else if !strict && !(is_ip(ip) || is_placeholder_ip(ip)) { errs.push([l, "ip is not a valid IP address"]); }
+              else if !strict && !(is_ip(ip) || is_placeholder_ip(ip)) { errs.push([l, "ip is not a valid IPv4 address"]); }
               else if type_of(proto) == "string" && !IP_PROTOCOLS.contains(proto) { warns.push([l, "ip set on a non-IP protocol device"]); }
             }
             let mac = d.mac;
@@ -504,6 +529,7 @@ workflow:
           if dents.len() > 0 && edge_count != 1 { errs.push(["devices", "exactly one device_type: edge_box is required (found " + edge_count + ")"]); }
           // links
           let seen_pairs = #{};
+          let up = #{}; let up_idx = #{}; let multi = #{};
           r = entries(inv, "network_links", true); errs += r[1];
           for pair in r[0] {
             let k = pair[1];
@@ -525,13 +551,44 @@ workflow:
             if key in seen_pairs { errs.push([l, "duplicate link (also network_links[" + seen_pairs[key] + "])"]); }
             seen_pairs[key] = pair[0];
             errs += scan(l, k, "", strict, []);
+            // directed tree (review r4 P2): `from` is the child, `to` its parent towards the edge box (device links
+            // only; links to/from cloud services are WAN dependencies, not LAN parents)
+            if type_of(k["from"]) == "string" && type_of(k["to"]) == "string" && k["from"] in dev_ids && k["to"] in dev_ids && a != b {
+              if a == edge_id { errs.push([l, "the edge box has no parent: links point child -> parent (towards the edge box); reverse this link"]); }
+              else if a in up { if !(a in multi) { multi[a] = [up_idx[a]]; } multi[a].push(pair[0]); }
+              else { up[a] = b; up_idx[a] = pair[0]; }
+            }
+          }
+          for pair in dents {
+            let id = pair[1].device_id;
+            if type_of(id) != "string" { continue; }
+            if id in multi {
+              let refs = []; for i in multi[id] { refs.push("network_links[" + i + "]"); }
+              errs.push(["devices " + show(id), "more than one parent link (" + join(refs, ", ") + "); links point child -> parent and must form a tree towards the edge box"]);
+            }
+            // a parent chain that returns to its start is a cycle (never reaches the edge box)
+            let chain = [id]; let cur = id;
+            while cur in up && chain.len() <= dents.len() {
+              cur = up[cur];
+              if cur == id {
+                chain.push(cur);
+                let names = []; for x in chain { names.push(if is_id(x) { x } else { "?" }); }
+                errs.push(["devices " + show(id), "parent chain forms a cycle (" + join(names, " -> ") + ")"]);
+                break;
+              }
+              if chain.contains(cur) { break; }
+              chain.push(cur);
+            }
           }
           // health policy
           let pol = inv.health_policy;
           if type_of(pol) == "map" {
-            for key in ["default_window_minutes", "safety_critical_window_minutes", "low_battery_pct"] {
+            for key in ["default_window_minutes", "safety_critical_window_minutes"] {
               if type_of(pol[key]) != "()" && !is_pos_num(pol[key]) { errs.push(["health_policy", key + " must be a positive number"]); }
             }
+            // same constraint as the health_evaluate workload override (review r4 P2)
+            let lb = pol.low_battery_pct;
+            if type_of(lb) != "()" && !(is_pos_num(lb) && lb <= 100) { errs.push(["health_policy", "low_battery_pct must be a number in (0, 100]"]); }
             let bt = pol.window_minutes_by_type;
             if type_of(bt) != "()" {
               let bad = type_of(bt) != "map";

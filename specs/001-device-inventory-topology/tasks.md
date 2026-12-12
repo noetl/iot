@@ -128,7 +128,7 @@ safety-critical devices; battery tasks; auto-resolve.
 - [X] T035 [US3] Owner decision on heartbeat windows per device class (FR-007). *Decided 2026-12-10: 15 min safety-critical, 60 min otherwise, configurable — implemented as the defaults.*
 - [ ] T036 [US3] Feed `unreachable_clouds` from the spec 010 WAN/cloud probe. *Open: depends on 010.*
 
-**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 42/42 after review round 3, 53/53 with the new-device grace period cases, 2026-12-11); DB runs pending.
+**Checkpoint**: All user stories pass locally (`bash tests/run_local.sh`: 42/42 after review round 3, 53/53 with the new-device grace period cases, 64/64 after review round 4, 2026-12-11); DB runs pending.
 
 ---
 
@@ -168,6 +168,19 @@ review fixes of that round are preserved in the playbooks and covered by suite c
 - [X] R17 Always-true assertion removed; `fail-on-invalid-exits-nonzero-writes-nothing` (child `noetl run`, exit 1, nothing written) and `health-sign-of-life-clears-cloud-unreachable` added
 - [X] R18 Open `segmentation_violation` alerts whose (node, code) is no longer violated are auto-resolved (event + update) before the current set is raised → `segmentation-alerts-auto-resolved-when-gone`
 - [X] R19 Ingest SQL literals are built and quote-escaped in rhai (`normalize.sql.*`) instead of `'{{ x | tojson }}'` → `ingest-sql-literals-escaped-in-rhai`
+
+### Review round 4 (Codex on PR #23, 2026-12-11)
+
+- [X] R20 (P1) Apply gate: `inventory_load` (`load_paths`) and `device_health_sweep` (`gate`) refuse `apply=true` before anything runs (exit 1, nothing written) unless `mode=edge`, the inventory is not `config/devices.example.yaml` / an `*example*` file / under `tests/` or `fixtures/`, `confirm_apply=apply-to-edge-db`, and for the sweep the events are not fixtures and `now` is empty (system clock, `date -u`; the sweep's `now` default is now empty) → `apply-refused-for-example-fixture-or-unconfirmed`, `sweep-apply-refused-for-fixtures-or-fixed-time`, `apply-gate-open-only-for-edge-inputs`
+- [X] R21 (P2) check_repo uses the validator's secret-key vocabulary (`is_secret_key`: psk, pin, lock_code, wifi_key, bearer, `*pass`, radio keys, …) and flags ANY non-placeholder value under such a key regardless of length; scans IPv6 (only 2001:db8::/32, ::1, :: allowed); a built-in self-test pins it. `invalid_literal_secret.yaml` now uses `<DUMMY_CREDENTIAL>` / `<DUMMY_PSK>` (still rejected: secret-named keys reject any value, aliases must be declared) → `reject-literal-secret`, check_repo self-test
+- [X] R22 (P2) Topology links are directed (`from` child → `to` parent); validation rejects a parent for the edge box, multiple parents and cycles (`invalid_topology_direction.yaml`, TC-001-26) → `topology-directed-tree-enforced`
+- [X] R23 (P2) Controlled `device_type` vocabulary + `captures_video` / `captures_audio` capability booleans; the guest-room capture ban uses type OR capability → `reject-capture-via-unknown-type-or-capability`
+- [X] R24 (P2) `last_seen_at` only moves forward (a later watchdog report with an older `last_seen_at` cannot roll back a heartbeat) → `health-later-watchdog-keeps-newer-heartbeat`
+- [X] R25 (P2) An open `device_offline` alert is superseded whenever the status is no longer `offline` (`unreachable-via-parent`, `cloud-unreachable`, `unmonitored`), resolution `superseded: <status> ...` → `health-offline-alert-superseded-by-parent-or-cloud`
+- [X] R26 (P2) Window/battery workload overrides validated like the policy (positive finite minutes, battery in (0, 100], value not echoed); `health_policy.low_battery_pct` also limited to (0, 100] → `health-overrides-validated`
+- [X] R27 (P2) Alert identity `(device_id, kind, alert_key)` (schema: `alert_key` column + `alert_open_key_uniq`, old index dropped); segmentation `alert_key` = code (`:<vlan>` for network-wide); `alert_raised` / `alert_resolved` only via `INSERT/UPDATE … RETURNING` → `segmentation-alert-per-code-raised-event-only-on-insert`
+- [X] R28 (P2) `out_dir` must be a relative path under `.noetl/` (no absolute path, no `.`/`..` segment) in inventory_load, topology_check, health_evaluate → `out-dir-confined-to-noetl-dir`
+- [X] R29 (P3) IPv6 device addresses rejected in both modes until supported; edge-mode `ip` is strict IPv4, the same rule inventory_load stores → `ipv6-rejected-until-supported`
 
 ### Open DRAFT notes
 
