@@ -1,0 +1,2 @@
+# Materials
+Cardboard, ruler, pencil, paper tape, paper tubes, markers, child-safe scissors, small non-breakable weights. Estimated $5–15 if not already available; prices unverified. Adult supervision for cutting.
