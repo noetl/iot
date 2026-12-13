@@ -1,0 +1,2 @@
+# Lesson 01 — Build Your First Explorer
+Ages 10–16; 45–60 minutes. Learn body design, telescoping and balance using cardboard. Read [materials](materials.md), complete [exercise](exercise.md), then use [video outline](script.md). The 42 cm square is a provisional engineering envelope, not a final CAD drawing. No powered parts in this lesson.
