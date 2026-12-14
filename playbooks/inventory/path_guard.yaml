@@ -1,0 +1,130 @@
+# DRAFT — tested locally (tests/run_local.sh, `canonical-*` / `out-dir-*` cases); not yet run on the edge box.
+# Canonical path guard (review r5 P2), shared by inventory_load, topology_check, health_evaluate and
+# device_health_sweep. The lexical checks of the callers (only [A-Za-z0-9_./-], relative, no '.'/'..' segment) are
+# repeated here, then every path is RESOLVED (symlinks followed, `realpath` on the longest existing ancestor; the
+# not-yet-existing tail is appended verbatim — it cannot contain a symlink) and compared canonically:
+#   out_dir    must resolve to a directory beneath the REAL `.noetl/` of the working directory: a `.noetl` that is
+#              itself a symlink, a symlink inside `.noetl/` that leaves it, a dangling symlink on the way, or a symlink /
+#              non-regular file at one of the output file names (`out_files`) is refused. With write == "true" the run
+#              stops (non-zero exit, nothing written); the result `out_dir` is the canonical directory, which the caller
+#              hands to `kind: sink`.
+#   inventory  (apply source, only reported): the edge box inventory must be a regular file DIRECTLY in the real
+#              `<cwd>/config/` directory after resolving symlinks (`config` itself must not be a symlink), its name must
+#              not contain "example", and it must not be a byte-for-byte copy of config/devices.example.yaml or a
+#              tests/fixtures/inventory/* file. A renamed fixture elsewhere (.noetl/test/edge/devices.yaml) or a symlink
+#              config/devices.yaml -> tests/fixtures/... therefore cannot open an apply gate.
+# Messages never echo a path. The shell step only ever receives values that passed the lexical check.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: path_guard
+  path: iot/inventory/path_guard
+  description: Resolve out_dir and the apply-source inventory canonically (symlinks resolved) and check confinement.
+workload:
+  out_dir: .noetl/out
+  out_files: ""          # comma list of plain file names the caller writes into out_dir
+  write: "true"          # "true": an unsafe out_dir stops the run
+  inventory: ""          # apply-source inventory to classify ("" = not checked)
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { arcs: [ { step: lex } ] }
+
+  - step: lex
+    tool:
+      kind: rhai
+      code: |
+        fn safe_path(p) {
+          if type_of(p) != "string" || p.len() == 0 || p.len() > 512 || p.starts_with("-") { return false; }
+          for c in p.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return false; } }
+          true
+        }
+        fn safe_out_dir(d) {
+          if !safe_path(d) || !d.starts_with(".noetl/") { return false; }
+          let segs = d.split("/");
+          for (s, i) in segs { if s == "." || s == ".." || (s == "" && i < segs.len() - 1) { return false; } }
+          segs.len() >= 2 && segs[1] != ""
+        }
+        fn safe_name(n) { safe_path(n) && !n.contains("/") && n != "." && n != ".." }
+        let d = workload.out_dir;
+        if !safe_out_dir(d) { throw "out_dir must be a relative path under .noetl/ (no absolute path, no '.' or '..' segments, only [A-Za-z0-9_./-])"; }
+        while d.ends_with("/") { d = d.sub_string(0, d.len() - 1); }
+        let names = "";
+        let ofs = workload.out_files;
+        if type_of(ofs) == "string" && ofs != "" {
+          for f in ofs.split(",") {
+            if !safe_name(f) { throw "path_guard: out_files entries must be plain file names"; }
+            names += " " + f;
+          }
+        }
+        let inv = workload.inventory;
+        #{ out_dir: d, out_files: names, inventory: if type_of(inv) == "string" && safe_path(inv) { inv } else { "" } }
+    next: { arcs: [ { step: canon } ] }
+
+  - step: canon
+    tool:
+      kind: shell
+      command: |
+        set -u
+        # canonical absolute path: realpath of the longest EXISTING ancestor + the missing tail verbatim (portable to
+        # BSD realpath, which needs an existing path). A dangling symlink anywhere on the way -> "!dangling".
+        canon() {
+          p=$1; rest=""
+          case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+          while [ ! -e "$p" ]; do
+            if [ -L "$p" ]; then printf '!dangling'; return; fi
+            rest="/${p##*/}$rest"; p="${p%/*}"; [ -z "$p" ] && p=/
+          done
+          r=$(realpath "$p" 2>/dev/null) || { printf '!unresolvable'; return; }
+          [ "$r" = / ] && r=""
+          printf '%s%s' "$r" "$rest"
+        }
+        jstr() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+        cwd=$(pwd -P)
+        out=$(canon "{{ lex.out_dir }}")
+        noetl=$(canon .noetl)
+        noetl_link=false; [ -L .noetl ] && noetl_link=true
+        bad_files=0
+        for f in {{ lex.out_files }}; do
+          if [ -L "$out/$f" ] || { [ -e "$out/$f" ] && [ ! -f "$out/$f" ]; }; then bad_files=$((bad_files + 1)); fi
+        done
+        config=$(canon config)
+        inv=""; inv_file=false; inv_copy=false
+        if [ -n "{{ lex.inventory }}" ]; then
+          inv=$(canon "{{ lex.inventory }}")
+          [ -f "{{ lex.inventory }}" ] && inv_file=true
+          for fx in config/devices.example.yaml tests/fixtures/inventory/*.yaml tests/fixtures/inventory/*.yml; do
+            if [ -f "$fx" ] && cmp -s "{{ lex.inventory }}" "$fx"; then inv_copy=true; fi
+          done
+        fi
+        printf '{"cwd":%s,"out":%s,"noetl":%s,"noetl_link":%s,"bad_files":%d,"config":%s,"inventory":%s,"inventory_file":%s,"inventory_fixture_copy":%s}\n' \
+          "$(jstr "$cwd")" "$(jstr "$out")" "$(jstr "$noetl")" "$noetl_link" "$bad_files" "$(jstr "$config")" \
+          "$(jstr "$inv")" "$inv_file" "$inv_copy"
+    next: { arcs: [ { step: result } ] }
+
+  - step: result
+    tool:
+      kind: rhai
+      code: |
+        let c = if type_of(canon.result) == "string" { parse_json(canon.result) } else { canon.data };
+        if type_of(c) != "map" { throw "path_guard: could not resolve paths"; }
+        let real_noetl = c.cwd + "/.noetl";
+        let out_ok = !c.out.starts_with("!") && !c.noetl.starts_with("!") && !c.noetl_link && c.noetl == real_noetl
+                     && c.out.starts_with(real_noetl + "/") && c.bad_files == 0;
+        if workload.write == "true" && !out_ok {
+          throw "out_dir must resolve to a directory under the real .noetl/ of the working directory (symlinks resolved): a symlinked .noetl, a symlink leaving .noetl/, a dangling symlink or a symlink/non-file at an output file is refused";
+        }
+        // apply source: a regular file directly in the real <cwd>/config/, not *example*, not a copy of a fixture
+        let cfg = c.cwd + "/config";
+        let inv = c.inventory;
+        let inv_ok = false;
+        if inv != "" && !inv.starts_with("!") && c.inventory_file && c.config == cfg && inv.starts_with(cfg + "/") {
+          let base = inv.sub_string(cfg.len() + 1);
+          inv_ok = base != "" && !base.contains("/") && !base.contains("example") && !c.inventory_fixture_copy;
+        }
+        #{ out_ok: out_ok, out_dir: if out_ok { c.out } else { "" }, inventory_ok: inv_ok,
+           inventory_fixture_copy: c.inventory_fixture_copy == true }
+    next: { arcs: [ { step: end } ] }
+
+  - step: end
+    tool: { kind: noop }

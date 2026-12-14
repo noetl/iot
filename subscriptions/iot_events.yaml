@@ -1,5 +1,7 @@
-# DRAFT — not yet executed against real devices
-# All device events (iot.events.>) → device_event_ingest playbook.
+# DRAFT — not yet executed against real devices (NATS -> Postgres path unverified, tasks.md T033)
+# All device events (iot.events.>) -> device_event_ingest_subscribe.yaml (review r5 P1): the trusted wrapper binds the
+# message fields and calls device_event_ingest.yaml with apply hard-coded to "true", so every delivered event is
+# persisted and no message field can switch persistence off or choose the DB credential.
 apiVersion: noetl.io/v1
 kind: Subscription
 metadata:
@@ -13,6 +15,6 @@ spec:
   filter_subject: "iot.events.>"   # DRAFT: confirm consumer filter key name
   runtime: { batch: 50, timeout_ms: 3000 }
   dispatch:
-    playbook: ../playbooks/ingest/device_event_ingest.yaml
+    playbook: ../playbooks/ingest/device_event_ingest_subscribe.yaml
     payload_from: message.json
     execution_pool: local

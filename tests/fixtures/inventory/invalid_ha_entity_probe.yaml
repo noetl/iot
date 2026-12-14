@@ -1,0 +1,27 @@
+# Test fixture (spec 001, Constitution III, TC-001-58, Codex PR #23 round 9 / review r12 P1): the EXACT Codex probe.
+# A `device_type: motion` sensor (no capture flags) in a guest room whose Home Assistant entity id is in the
+# `camera` domain (`camera.room_1`). Before review r12 the HA domain was ignored, so the probe validated
+# ({"ok": true, "errors": []}). Expected now: load blocked, exactly 3 errors, all on 'motion_room1_01':
+#   1. capture-specific field(s) ha_entity_id (camera domain) require a capture-capable device
+#   2. ha_entity_id domain 'camera' does not match device_type 'motion' (type/domain inconsistency)
+#   3. cameras/audio capture devices are never allowed in a guest room (Constitution III)
+# topology_check `valid: false` / `blocking: true`, nothing written, the object id never echoed. Placeholders only.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: motion_room1_01, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.36, ha_entity_id: camera.room_1, safety_critical: false }
+network_links:
+  - { from: motion_room1_01, to: edge-box, medium: wifi, vlan: iot }

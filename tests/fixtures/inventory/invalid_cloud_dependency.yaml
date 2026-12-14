@@ -1,0 +1,49 @@
+# Test fixture (spec 001, TC-001-28, owner decision D5 2026-12-10, review r5 P2): only MRCOOL HVAC units may depend on
+# mrcool-cloud and locks on lock-vendor-cloud. Placeholders only. A safety device with a cloud_dependency could turn
+# `cloud-unreachable` instead of `offline` and lose its critical offline alert, so every other combination is rejected:
+#  - leak_kitchen_01 (water_leak) -> mrcool-cloud, propane_utility_01 (propane_detector) -> lock-vendor-cloud
+#  - hvac_room2_01: hvac but not MRCOOL -> mrcool-cloud; lock_room2_01: a lock on mrcool-cloud (wrong cloud)
+# Allowed (no error): hvac_room1_01 (MRCOOL, any case) -> mrcool-cloud, lock_room1_01 -> lock-vendor-cloud.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: room-2, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+cloud_services:
+  - { service_id: mrcool-cloud, name: MRCOOL cloud }
+  - { service_id: lock-vendor-cloud, name: Lock vendor cloud }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: leak_kitchen_01, device_type: water_leak, room_id: kitchen, protocol: zigbee,
+      cloud_dependency: mrcool-cloud, safety_critical: true }
+  - { device_id: propane_utility_01, device_type: propane_detector, room_id: utility, protocol: zigbee,
+      cloud_dependency: lock-vendor-cloud, safety_critical: true }
+  - { device_id: hvac_room1_01, device_type: hvac, vendor: Mrcool, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.33, cloud_dependency: mrcool-cloud, safety_critical: false }
+  - { device_id: hvac_room2_01, device_type: hvac, vendor: "<OTHER_HVAC_VENDOR>", room_id: room-2, protocol: wifi,
+      vlan: iot, ip: 192.0.2.35, cloud_dependency: mrcool-cloud, safety_critical: false }
+  - { device_id: lock_room1_01, device_type: lock, vendor: "<LOCK_VENDOR>", room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.34, cloud_dependency: lock-vendor-cloud, safety_critical: true }
+  - { device_id: lock_room2_01, device_type: lock, vendor: "<LOCK_VENDOR>", room_id: room-2, protocol: wifi, vlan: iot,
+      ip: 192.0.2.36, cloud_dependency: mrcool-cloud, safety_critical: true }
+network_links:
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: leak_kitchen_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: propane_utility_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: hvac_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: hvac_room2_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: lock_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: lock_room2_01, to: edge-box, medium: wifi, vlan: iot }

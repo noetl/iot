@@ -13,6 +13,8 @@ credentials.json
 *.db
 *.duckdb
 *.sqlite
+# local playbook output (generated SQL, topology.{json,mmd}, test report/fixtures)
+.noetl/
 clips/
 recordings/
 logs/

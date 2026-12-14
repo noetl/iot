@@ -1,0 +1,8 @@
+{
+  "device_id": "motion_kitchen_02",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:05:00Z",
+  "correlation_id": "test-corr-0301",
+  "subject": "iot.events.heartbeat.motion_kitchen_02",
+  "payload": { "status": "ok", "battery_pct": 100, "safety_critical": false }
+}

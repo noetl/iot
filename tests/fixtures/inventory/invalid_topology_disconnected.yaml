@@ -1,0 +1,45 @@
+# Test fixture (spec 001, FR-004, TC-001-27, review r5 P2): every device's single parent chain must END at the edge box,
+# and only network infrastructure can be a parent. Placeholders only. Each block breaks that in one way:
+#  - switch-b has no parent link and motion_b hangs off it: a DISCONNECTED component (no cycle, no double parent, no
+#    reversed edge-box link, so the round-4 checks accepted it and topology only warned NO_PATH_TO_EDGE)
+#  - switch-c -> motion_c -> switch-a -> edge-box: the chain reaches the edge box, but the switch's parent is a motion
+#    sensor: a link REVERSED inside the component (the sensor should hang off the switch)
+#  - window_d: no link at all
+# Expected: rejected; errors name switch-b, motion_b and window_d (no chain to the edge box) and the motion_c parent link;
+# no SQL / topology written. switch-a, zigbee-coordinator and motion_a are correct and produce no error.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: switch-a, device_type: switch, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.3, safety_critical: false }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: motion_a, device_type: motion, room_id: kitchen, protocol: zigbee, safety_critical: false }
+  - { device_id: switch-b, device_type: switch, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.4, safety_critical: false }
+  - { device_id: motion_b, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, safety_critical: false }
+  - { device_id: switch-c, device_type: switch, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.5, safety_critical: false }
+  - { device_id: motion_c, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.41, safety_critical: false }
+  - { device_id: window_d, device_type: window_contact, room_id: kitchen, protocol: zigbee, safety_critical: false }
+network_links:
+  - { from: switch-a, to: edge-box, medium: ethernet, vlan: mgmt }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: motion_a, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_b, to: switch-b, medium: wifi, vlan: iot }
+  - { from: switch-c, to: motion_c, medium: ethernet, vlan: mgmt }
+  - { from: motion_c, to: switch-a, medium: wifi, vlan: iot }

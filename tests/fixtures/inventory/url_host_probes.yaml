@@ -1,0 +1,86 @@
+# Test fixture (spec 001, SC-004 / Constitution IV, TC-001-60, Codex PR #23 round 10 / review r13): URL HOSTS in
+# git mode and form-decoded query parameter names. This committed version holds placeholders and documentation-
+# reserved hosts only and is VALID (git and edge mode). tests/playbooks/spec001_suite.yaml (`prep`) builds a run-time
+# variant (never committed) in which
+#   <UH_1..17>  become URLs / host values whose HOST is real-looking (a `.local` name, a look-alike of a reserved name,
+#               a ULA IPv6 literal); placeholders elsewhere in the URL (query, fragment, path, userinfo) never exempt
+#               the host:
+#                 1 https://<real>/live?token=<TOKEN>     (exact Codex probe)   2 //<real>/live      (exact Codex probe)
+#                 3 http://<real>:8080/x                   4 rtsp://<real>:554/s1                  5 ws://<real>/socket
+#                 6 upper-case HTTPS://<REAL>/live         7 https://<USER>:<PASS>@<real>/live (also: userinfo, any mode)
+#                 8 http://[<ULA IPv6>]:80/live (the IPv6 rule reports it)                          9 fragment placeholder
+#                10 path placeholder                     11 a second authority inside text       12 list item (links[1])
+#                13 nested map value (endpoints.primary) 14 bare host field api_host: <real>:8443
+#                15 example.com.<real> (reserved name as a PREFIX)        16 notexample.com     17 <HOST>.<real>
+#   <QN_VALUE>  becomes a short literal value: the six query names api+key, api%2Bkey, api%20key, access+token,
+#               access%2Btoken, access%20token are form-decoded ('+' and %2B / %20 -> space) and rejected in BOTH modes.
+# Expected: git mode exactly 24 errors = 16 "real-looking URL host" (uh1-7, uh9-11, links[1], endpoints.primary,
+# api_host, uh15-17) + 1 IPv6 (uh8: a bracketed IPv6 literal is judged by the IPv6 rule, never twice) + 1 userinfo (uh7)
+# + 6 query names; edge mode exactly 7 errors (uh7 userinfo + 6 query names): real hosts stay allowed on the edge box.
+# Always allowed (not replaced): <HOST>, ${HOST}, REDACTED and 10.0.X.Y hosts, example.com / .net / .org and their
+# subdomains, *.example, *.invalid, *.test, localhost, RFC 5737 IPv4, 127.0.0.0/8, [2001:db8::/32], [::1], gsm://,
+# e-mail addresses, a git ssh remote, '+' in ordinary query values. Placeholders only.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+cloud_services:
+  - service_id: url-host-probes
+    name: URL host probes
+    uh1: "<UH_1>"
+    uh2: "<UH_2>"
+    uh3: "<UH_3>"
+    uh4: "<UH_4>"
+    uh5: "<UH_5>"
+    uh6: "<UH_6>"
+    uh7: "<UH_7>"
+    uh8: "<UH_8>"
+    uh9: "<UH_9>"
+    uh10: "<UH_10>"
+    uh11: "<UH_11>"
+    links: ["https://<HOST>/ok", "<UH_12>"]
+    endpoints: { primary: "<UH_13>", backup: "https://backup.example.net/x" }
+    api_host: "<UH_14>"
+    uh15: "<UH_15>"
+    uh16: "<UH_16>"
+    uh17: "<UH_17>"
+    ok_placeholder: "https://<HOST>/live"
+    ok_placeholder_port: "rtsp://<CAMERA_HOST>:554/s1?token=<TOKEN>"
+    ok_env: "https://${CAM_HOST}/x"
+    ok_redacted: "https://REDACTED/x"
+    ok_ten: "http://10.0.X.Y:8123/api"
+    ok_example: "https://example.com/x"
+    ok_example_sub: "https://cam.example.org:8443/live"
+    ok_reserved: "https://camera.example.invalid/ and //nvr.test/view and http://cam.example/x"
+    ok_doc_ips: "http://192.0.2.10/x http://198.51.100.7:8080/y rtsp://203.0.113.5/z"
+    ok_loopback: "http://localhost:8123/ http://127.0.0.1/x http://[::1]:8123/ http://[2001:db8::10]:8080/x"
+    ok_double_slash: "http://<HOST>//double/slash and a path /var//lib"
+    ok_gsm: "gsm://<GCP_PROJECT>/iot-cam"
+    ok_bare_host: "<HOST>"
+    doc_host: "cam.example.com:8443"
+    ok_plus_value: "https://<HOST>/search?q=a+b&tags=c%2B%2B&page=2"
+    contact: ops+alerts@example.com
+    repo: "git@<GIT_HOST>:org/repo.git"
+  - service_id: query-name-probes
+    name: Query name probes
+    qn1: "https://<HOST>/a?api+key=<QN_VALUE>"
+    qn2: "https://<HOST>/a?api%2Bkey=<QN_VALUE>"
+    qn3: "https://<HOST>/a?api%20key=<QN_VALUE>"
+    qn4: "https://<HOST>/a?access+token=<QN_VALUE>"
+    qn5: "https://<HOST>/a?access%2Btoken=<QN_VALUE>"
+    qn6: "https://<HOST>/a?access%20token=<QN_VALUE>"
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, safety_critical: false }
+network_links:
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }

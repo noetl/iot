@@ -1,0 +1,12 @@
+{
+  "device_id": "leak_kitchen_01",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:10:00Z",
+  "correlation_id": "test-corr-0101",
+  "subject": "iot.events.heartbeat.leak_kitchen_01",
+  "payload": {
+    "status": "ok",
+    "battery_pct": 87,
+    "safety_critical": true
+  }
+}

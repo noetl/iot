@@ -1,0 +1,8 @@
+{
+  "device_id": "zigbee-coordinator",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:10:00Z",
+  "correlation_id": "test-corr-0201",
+  "subject": "iot.events.heartbeat.zigbee-coordinator",
+  "payload": { "status": "ok", "safety_critical": false }
+}

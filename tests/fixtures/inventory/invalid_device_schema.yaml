@@ -1,0 +1,70 @@
+# Test fixture (spec 001, TC-001-53, review r11 P1): the explicit device schema rejects what it does not define.
+# One problem per device (common room unless noted), each exactly ONE error naming the entry and the field, values
+# never echoed (the `<FW_MARKER_7>` value must not appear in any message):
+#   motion_kitchen_01  unknown top-level field `firmware`                       -> unknown field
+#   motion_kitchen_02  retention_days (a capture field) on a non-capture device -> capture field needs a capture device
+#   motion_kitchen_03  notes as a map                                           -> notes must be a string
+#   motion_kitchen_04  tags holding a map                                       -> tags must be a list of strings
+#   motion_kitchen_05  attributes value is a nested map                         -> attributes values must be scalars
+#   motion_kitchen_06  attributes value is a URL                                -> attributes must not hold a URL
+#   motion_kitchen_07  attributes is a list                                     -> attributes must be a mapping
+#   motion_room1_01    guest room: attributes key outside GUEST_ATTRIBUTE_KEYS  -> not allowed on a guest-room device
+#   motion_kitchen_08  SSID field on a motion sensor                            -> SSID fields only on access_point / router
+#   ap-a               radio holding a key other than the SSID maps             -> radio key not allowed
+#   leak_kitchen_01    audio_alarm not a boolean                                -> audio_alarm must be true or false
+#   cam_room1_01       a camera (all schema fields) in a guest room             -> capture device in a guest room (blocks)
+# Expected: exactly 12 errors, nothing written. Placeholders only.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.40,
+      firmware: "<FW_MARKER_7>", safety_critical: false }
+  - { device_id: motion_kitchen_02, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.41,
+      retention_days: 7, safety_critical: false }
+  - { device_id: motion_kitchen_03, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.42,
+      notes: { text: "<NOTE>" }, safety_critical: false }
+  - { device_id: motion_kitchen_04, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.43,
+      tags: [ok_tag, { nested: "<TAG>" }], safety_critical: false }
+  - { device_id: motion_kitchen_05, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.44,
+      attributes: { upstream: { hop: 1 } }, safety_critical: false }
+  - { device_id: motion_kitchen_06, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.45,
+      attributes: { portal: "https://<VENDOR_PORTAL_HOST>/device" }, safety_critical: false }
+  - { device_id: motion_kitchen_07, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.46,
+      attributes: [label], safety_critical: false }
+  - { device_id: motion_room1_01, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot, ip: 192.0.2.47,
+      attributes: { colour: "<COLOUR>" }, safety_critical: false }
+  - { device_id: motion_kitchen_08, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.48,
+      ssid_iot: "<IOT_SSID>", safety_critical: false }
+  - { device_id: ap-a, device_type: access_point, room_id: kitchen, protocol: poe, vlan: mgmt, ip: 192.0.2.5,
+      radio: { ssid_by_band: { b5: "<IOT_SSID>" }, channel_plan: 3 }, safety_critical: false }
+  - { device_id: leak_kitchen_01, device_type: water_leak, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.49,
+      audio_alarm: "yes", safety_critical: true }
+  - { device_id: cam_room1_01, device_type: camera, room_id: room-1, protocol: poe, vlan: cameras, ip: 192.0.2.65,
+      stream_url: "<CAMERA_STREAM_URL>", privacy_masks: ["<MASK_POLYGON>"], safety_critical: false }
+network_links:
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_02, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_03, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_04, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_05, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_06, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_07, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_08, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ap-a, to: edge-box, medium: poe, vlan: mgmt }
+  - { from: leak_kitchen_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: cam_room1_01, to: edge-box, medium: poe, vlan: cameras }

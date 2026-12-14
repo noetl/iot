@@ -1,0 +1,33 @@
+# Test fixture (spec 001, US2-AS2 / FR-005, TC-001-05/14): structurally valid inventory (it loads), but
+# topology validation must flag segmentation violations:
+#  - leak_guest_01: safety-critical sensor on the guest VLAN          -> SAFETY_CRITICAL_ON_GUEST_VLAN
+#  - cam_exterior_01: camera on the guest VLAN                         -> CAMERA_ON_GUEST_VLAN
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+  - { zone_id: exterior, name: Exterior }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: utility, zone_id: utility, kind: utility }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: ap-guest-wing, device_type: access_point, room_id: room-1, protocol: ethernet, vlan: mgmt,
+      trunk_vlans: [iot, guest], ip: 192.0.2.5, safety_critical: false }
+  - { device_id: leak_guest_01, device_type: water_leak, room_id: room-1, protocol: wifi, vlan: guest,
+      ip: 192.0.2.98, safety_critical: true }
+  - { device_id: cam_exterior_01, device_type: camera, room_id: exterior, protocol: wifi, vlan: guest,
+      ip: 192.0.2.99, safety_critical: false }
+network_links:
+  - { from: ap-guest-wing, to: edge-box, medium: ethernet, vlans: [mgmt, iot, guest] }
+  - { from: leak_guest_01, to: ap-guest-wing, medium: wifi, vlan: guest }
+  - { from: cam_exterior_01, to: ap-guest-wing, medium: wifi, vlan: guest }

@@ -1,0 +1,8 @@
+{
+  "device_id": "window_room1_01",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T03:50:00Z",
+  "correlation_id": "test-corr-0204",
+  "subject": "iot.events.heartbeat.window_room1_01",
+  "payload": { "status": "ok", "battery_pct": 80, "safety_critical": false }
+}

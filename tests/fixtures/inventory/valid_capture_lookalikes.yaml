@@ -1,0 +1,37 @@
+# Test fixture (spec 001, TC-001-49/53, review r10 P1/P2, migrated in review r11): keys that merely LOOK like capture
+# keys on non-capture devices. Capture keys are matched as whole names / documented prefixes (never as substrings), a
+# bare container only counts when it holds something (null / false / "" is not evidence), and generic recording
+# settings (recording_interval_seconds, recording_mode, recording_retention_days, ...) are not media evidence on a
+# non-capture device.
+# Review r11 (explicit device schema, owner-approved 2026-12-11): device-specific extras live in the free-form
+# `attributes` map (scalar values only; in a guest room only the documented GUEST_ATTRIBUTE_KEYS). The former nested
+# look-alikes (upstream: {hop}, telemetry: {...}, streams: [], audio: {}, vlan_notes: {...}, recordings: {...}) are no
+# longer schema-valid at all (unknown field / nested attribute value) — see invalid_device_schema.yaml.
+# Expected: valid, 0 errors. Placeholders only.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: motion_room1_01, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.36, attributes: { recording_interval_seconds: 60, report_interval_seconds: 300, sensitivity: 3 },
+      tags: [camera_free, no_audio], safety_critical: false }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.37, attributes: { recording_mode: continuous, recording_retention_days: 7, upstream_hop: 1,
+      downstream_count: 0, micro_usb: true, dynamic_range: 5, event_stream_topic: "<TOPIC>", livestock_area: false,
+      video: false, microphone: false, camera: null, stream: "", has_camera: false }, safety_critical: false }
+network_links:
+  - { from: motion_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }

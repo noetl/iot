@@ -1,0 +1,21 @@
+# Test fixture (spec 001 + Constitution III): a camera assigned to a guest room.
+# Expected: load rejected (no cameras/audio in guest rooms, ever); error names 'cam_room1_01'.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: cam_room1_01, device_type: camera, room_id: room-1, protocol: poe, vlan: cameras,
+      ip: 192.0.2.66, safety_critical: false }
+network_links:
+  - { from: cam_room1_01, to: edge-box, medium: ethernet, vlan: cameras }

@@ -1,0 +1,34 @@
+# Test fixture (spec 001, SC-004): real-looking network data in a git-tracked inventory.
+# Real-looking values are NEVER committed, not even in tests: the @@...@@ tokens are substituted at test time by
+# the `prep` step of tests/playbooks/spec001_suite.yaml (values built with shell arithmetic into .noetl/test/,
+# git-ignored) so tests/check_repo.py keeps scanning this file clean.
+# Expected (mode git, placeholder-only): rejected; errors name 'hvac_room1_01' (ip), 'energy_main_01' (mac) and
+#   'cam_exterior_01' (stream_url host), without echoing the values. Expected (mode edge, real config on the edge
+#   box): accepted.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: utility, name: Utility }
+  - { zone_id: exterior, name: Exterior }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: utility, zone_id: utility, kind: utility }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: hvac_room1_01, device_type: hvac, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: "@@REAL_LOOKING_IP@@", safety_critical: false }
+  - { device_id: energy_main_01, device_type: energy_monitor, room_id: utility, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, mac: "@@REAL_LOOKING_MAC@@", safety_critical: false }
+  - { device_id: cam_exterior_01, device_type: camera, room_id: exterior, protocol: poe, vlan: cameras,
+      ip: 192.0.2.65, stream_url: "rtsp://@@REAL_LOOKING_PUBLIC_IP@@/stream1", safety_critical: false }
+network_links:
+  - { from: hvac_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: energy_main_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: cam_exterior_01, to: edge-box, medium: ethernet, vlan: cameras }

@@ -1,0 +1,29 @@
+# Test fixture (spec 001, FR-002, TC-001-13): broken references. Expected: rejected, each error naming the entry:
+#   rooms[1] 'attic' (unknown zone), devices[1] 'leak_kitchen_01' (unknown protocol, non-boolean safety_critical),
+#   devices[2] 'motion_kitchen_01' (unknown VLAN), devices[3] 'hvac_room1_01' (IP device without VLAN, unknown cloud),
+#   devices[4] 'edge-box-2' (second edge box -> "exactly one device_type: edge_box"), network_links[1] (unknown endpoint).
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: attic, zone_id: no-such-zone, kind: common }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: kitchen, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: leak_kitchen_01, device_type: water_leak, room_id: kitchen, protocol: carrier_pigeon,
+      safety_critical: "yes" }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: lab,
+      ip: 192.0.2.36, safety_critical: false }
+  - { device_id: hvac_room1_01, device_type: hvac, room_id: kitchen, protocol: wifi, ip: 192.0.2.33,
+      cloud_dependency: no-such-cloud, safety_critical: false }
+  - { device_id: edge-box-2, device_type: edge_box, room_id: kitchen, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.3, safety_critical: true }
+network_links:
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: ghost_device_01, to: edge-box, medium: wifi, vlan: iot }

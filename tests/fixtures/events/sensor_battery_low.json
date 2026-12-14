@@ -1,0 +1,12 @@
+{
+  "device_id": "motion_common_01",
+  "kind": "heartbeat",
+  "ts": "2026-12-09T04:00:00Z",
+  "correlation_id": "test-corr-0102",
+  "subject": "iot.events.heartbeat.motion_common_01",
+  "payload": {
+    "status": "ok",
+    "battery_pct": 15,
+    "safety_critical": false
+  }
+}

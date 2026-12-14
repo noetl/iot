@@ -1,0 +1,25 @@
+# Test fixture (spec 001, TC-001-02): device without room_id, plus a device in an unknown room.
+# Expected: load rejected; errors name 'leak_kitchen_01' and 'motion_attic_01'; zero rows written.
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: leak_kitchen_01, device_type: water_leak, protocol: zigbee, safety_critical: true }
+  - { device_id: motion_attic_01, device_type: motion, room_id: attic, protocol: zigbee, safety_critical: false }
+network_links:
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: leak_kitchen_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_attic_01, to: zigbee-coordinator, medium: zigbee }

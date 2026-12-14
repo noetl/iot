@@ -1,0 +1,44 @@
+# Test fixture (spec 001, TC-001-35, Codex PR #23 round 3 P3): install_date must be a REAL calendar date (month
+# lengths + leap years), the same rules as the RFC 3339 parser in health_evaluate.yaml. Placeholders only.
+#   motion_a  2026-02-31  invalid (February has 28 days in 2026)
+#   motion_b  2026-04-31  invalid (April has 30 days)
+#   motion_c  2025-02-29  invalid (2025 is not a leap year)
+#   motion_d  2028-02-29  VALID   (2028 is a leap year)
+#   motion_e  2026-12-31  VALID
+#   motion_f  0000-01-01  invalid (year 0000 does not exist; PostgreSQL `date` rejects it; review r7 P3)
+#   motion_g  0001-01-01  VALID   (lowest allowed year)
+version: 1
+zones:
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+vlan_routes:
+  - { from: guest, to: internet }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb,
+      vlan: iot, safety_critical: false }
+  - { device_id: motion_a, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "2026-02-31", safety_critical: false }
+  - { device_id: motion_b, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "2026-04-31", safety_critical: false }
+  - { device_id: motion_c, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "2025-02-29", safety_critical: false }
+  - { device_id: motion_d, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "2028-02-29", safety_critical: false }
+  - { device_id: motion_e, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "2026-12-31", safety_critical: false }
+  - { device_id: motion_f, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "0000-01-01", safety_critical: false }
+  - { device_id: motion_g, device_type: motion, room_id: kitchen, protocol: zigbee, install_date: "0001-01-01", safety_critical: false }
+network_links:
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: motion_a, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_b, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_c, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_d, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_e, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_f, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_g, to: zigbee-coordinator, medium: zigbee }

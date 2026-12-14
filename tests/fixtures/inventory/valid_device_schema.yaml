@@ -1,0 +1,133 @@
+# Test fixture (spec 001, TC-001-53, review r11 P1): every field of the explicit device schema (data-model.md,
+# "Device entry") used legitimately. Expected: valid in git mode, 0 errors.
+#  - capture fields (stream_url, snapshot_url, fov_tags, privacy_masks, retention_days, record_audio, record_video) on
+#    declared capture devices OUTSIDE guest rooms: a camera (exterior) and a `captures_video: true` motion sensor
+#    (common room)
+#  - SSID fields + `radio` on an access point; `trunk_vlans` on infrastructure
+#  - `audio_alarm: true` (a local siren / buzzer, NOT capture) on a propane detector and a leak sensor IN A GUEST ROOM
+#  - `attributes` (free-form, scalar values only) on a common-room device; on a guest-room device only the documented
+#    guest-room attribute keys (GUEST_ATTRIBUTE_KEYS)
+#  - descriptive fields: vendor, model, ha_entity_id, vendor_device_ref, ieee, notes, tags
+# Placeholders only.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: exterior, name: Exterior }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+credentials:
+  frigate_api: "gsm://<GCP_PROJECT>/iot-frigate-api"
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      trunk_vlans: [mgmt, iot, cameras], ip: 192.0.2.2, mac: "aa:bb:cc:00:00:f0", safety_critical: true }
+  - device_id: ap-guest-wing
+    device_type: access_point
+    room_id: kitchen
+    protocol: poe
+    vlan: mgmt
+    trunk_vlans: [iot, guest]
+    ip: 192.0.2.5
+    mac: "aa:bb:cc:00:00:f4"
+    vendor: "<AP_VENDOR>"
+    model: "<MODEL>"
+    ssid_guest: "<GUEST_SSID>"
+    ssid_iot: "<IOT_SSID>"
+    wifi_ssid: ["<IOT_SSID>"]
+    ssid_map: { "<IOT_SSID>": "<IOT_SSID>" }
+    ssid_by_vlan: { guest: "<GUEST_SSID>", iot: "<IOT_SSID>" }
+    ssid_by_band: { b24: "<IOT_SSID>", b5: ["<IOT_SSID>", "<GUEST_SSID>"] }
+    radio: { ssid_by_band: { b5: "<GUEST_SSID>" } }
+    monitored: false
+    notes: "<NOTE>"
+    tags: [wifi, guest_wing]
+    safety_critical: false
+  - { device_id: zigbee-coordinator, device_type: zigbee_coordinator, room_id: utility, protocol: usb, vlan: iot,
+      safety_critical: false }
+  - device_id: cam_exterior_01
+    device_type: camera
+    room_id: exterior
+    protocol: poe
+    vlan: cameras
+    ip: 192.0.2.65
+    mac: "aa:bb:cc:00:00:20"
+    vendor: "<CAMERA_VENDOR>"
+    model: "<MODEL>"
+    ha_entity_id: camera.exterior_01
+    vendor_device_ref: "<CAMERA_ID>"
+    stream_url: "<CAMERA_STREAM_URL>"
+    snapshot_url: "<CAMERA_SNAPSHOT_URL>"
+    credential_alias: frigate_api
+    fov_tags: [faces_guest_windows]
+    privacy_masks: ["<MASK_POLYGON_GUEST_WING_WINDOWS>"]
+    retention_days: 30
+    record_audio: false
+    record_video: true
+    install_date: "2026-11-30"
+    heartbeat_window_minutes: 30
+    power: poe
+    attributes: { firmware_version: "<FW_VERSION>", channel_count: 2 }
+    safety_critical: false
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot, ip: 192.0.2.40,
+      captures_video: true, stream_url: "<CAMERA_STREAM_URL>", privacy_masks: ["<MASK_POLYGON>"], safety_critical: false }
+  - device_id: motion_kitchen_02
+    device_type: motion
+    room_id: kitchen
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.41
+    attributes:
+      firmware_version: "<FW_VERSION>"
+      downstream_count: 0
+      micro_usb: true
+      dynamic_range: 5
+      event_stream_topic: "<TOPIC>"
+      recording_mode: continuous
+      recording_retention_days: 7
+      video: false
+      microphone: false
+      camera: null
+      stream: ""
+      has_camera: false
+      upstream_hop: 1
+    safety_critical: false
+  - device_id: propane_room1_01
+    device_type: propane_detector
+    room_id: room-1
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.42
+    audio_alarm: true
+    ha_entity_id: sensor.propane_room1_ppm
+    safety_critical: true
+  - { device_id: leak_room1_01, device_type: water_leak, room_id: room-1, protocol: zigbee, ieee: "<ZIGBEE_IEEE_ADDR>",
+      audio_alarm: true, power: battery, safety_critical: true }
+  - device_id: motion_room1_01
+    device_type: motion
+    room_id: room-1
+    protocol: wifi
+    vlan: iot
+    ip: 192.0.2.43
+    attributes: { label: "<LABEL>", recording_interval_seconds: 60, sensitivity: 3, battery_type: "<BATTERY>" }
+    notes: "<NOTE>"
+    tags: [camera_free, no_audio]
+    power: battery
+    safety_critical: false
+network_links:
+  - { from: ap-guest-wing, to: edge-box, medium: poe, vlans: [mgmt, iot, guest] }
+  - { from: zigbee-coordinator, to: edge-box, medium: usb }
+  - { from: cam_exterior_01, to: edge-box, medium: poe, vlan: cameras }
+  - { from: motion_kitchen_01, to: ap-guest-wing, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_02, to: ap-guest-wing, medium: wifi, vlan: iot }
+  - { from: propane_room1_01, to: ap-guest-wing, medium: wifi, vlan: iot }
+  - { from: leak_room1_01, to: zigbee-coordinator, medium: zigbee }
+  - { from: motion_room1_01, to: ap-guest-wing, medium: wifi, vlan: iot }

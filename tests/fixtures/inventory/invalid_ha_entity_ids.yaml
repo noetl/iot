@@ -1,0 +1,81 @@
+# Test fixture (spec 001, Constitution III, TC-001-58, Codex PR #23 round 9 / review r12 P1): ha_entity_id variants
+# around the exact probe (invalid_ha_entity_probe.yaml). ha_entity_id must be a Home Assistant entity id
+# `<domain>.<object_id>` (lowercase letters, digits, underscore; no leading / trailing / double underscore; the object
+# id may be a <PLACEHOLDER>). A CAPTURE domain (camera, image = video / stills; stt, assist_satellite = microphone
+# audio) is capture evidence whatever the device_type; an UPPER-CASE domain is malformed AND still read as capture
+# evidence (fail closed). Expected: exactly 23 errors, the entity id never echoed:
+#   motion_room1_02   guest  Camera.room_1          malformed + capture field + type/domain mismatch + guest room -> 4
+#   lock_room1_01     guest  camera.<...>           capture field + mismatch + guest room                        -> 3
+#   motion_kitchen_01 common image.<...>            capture field + mismatch                                     -> 2
+#   motion_kitchen_02 common stt.<...>              capture field + mismatch                                     -> 2
+#   motion_kitchen_03 common assist_satellite.<...> capture field + mismatch                                     -> 2
+#   mic_exterior_01   microphone with a camera.*    video domain on an audio-only device (mismatch)              -> 1
+#   cam_exterior_01   camera with an stt.*          audio domain on a camera without captures_audio (mismatch)   -> 1
+#   motion_kitchen_04..11  malformed ids (no dot, empty object id, empty domain, two dots, upper-case object id,
+#                          dash, leading underscore, double underscore)                                          -> 8
+# Placeholders only.
+version: 1
+zones:
+  - { zone_id: guest-wing, name: Guest wing }
+  - { zone_id: main-house, name: Main house }
+  - { zone_id: exterior, name: Exterior }
+  - { zone_id: utility, name: Utility }
+rooms:
+  - { room_id: room-1, zone_id: guest-wing, kind: guest_room }
+  - { room_id: kitchen, zone_id: main-house, kind: common }
+  - { room_id: exterior, zone_id: exterior, kind: exterior }
+  - { room_id: utility, zone_id: utility, kind: utility }
+vlans:
+  - { name: mgmt, vlan_id: 10, subnet: "192.0.2.0/27" }
+  - { name: iot, vlan_id: 20, subnet: "192.0.2.32/27" }
+  - { name: cameras, vlan_id: 30, subnet: "192.0.2.64/27" }
+  - { name: guest, vlan_id: 40, subnet: "192.0.2.96/27", isolated: true }
+devices:
+  - { device_id: edge-box, device_type: edge_box, room_id: utility, protocol: ethernet, vlan: mgmt,
+      ip: 192.0.2.2, safety_critical: true }
+  - { device_id: motion_room1_02, device_type: motion, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.36, ha_entity_id: Camera.room_1, safety_critical: false }
+  - { device_id: lock_room1_01, device_type: lock, room_id: room-1, protocol: wifi, vlan: iot,
+      ip: 192.0.2.37, ha_entity_id: camera.room_1_door, safety_critical: false }
+  - { device_id: motion_kitchen_01, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.40, ha_entity_id: image.kitchen_snapshot, safety_critical: false }
+  - { device_id: motion_kitchen_02, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.41, ha_entity_id: stt.kitchen_voice, safety_critical: false }
+  - { device_id: motion_kitchen_03, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.42, ha_entity_id: assist_satellite.kitchen, safety_critical: false }
+  - { device_id: mic_exterior_01, device_type: microphone, room_id: exterior, protocol: poe, vlan: cameras,
+      ip: 192.0.2.66, ha_entity_id: camera.exterior_mic, safety_critical: false }
+  - { device_id: cam_exterior_01, device_type: camera, room_id: exterior, protocol: poe, vlan: cameras,
+      ip: 192.0.2.67, ha_entity_id: stt.exterior_cam, safety_critical: false }
+  - { device_id: motion_kitchen_04, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.43, ha_entity_id: sensor_kitchen_motion, safety_critical: false }
+  - { device_id: motion_kitchen_05, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.44, ha_entity_id: "binary_sensor.", safety_critical: false }
+  - { device_id: motion_kitchen_06, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.45, ha_entity_id: ".kitchen_motion", safety_critical: false }
+  - { device_id: motion_kitchen_07, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.46, ha_entity_id: binary_sensor.kitchen.motion, safety_critical: false }
+  - { device_id: motion_kitchen_08, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.47, ha_entity_id: binary_sensor.Kitchen_Motion, safety_critical: false }
+  - { device_id: motion_kitchen_09, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.48, ha_entity_id: binary_sensor.kitchen-motion, safety_critical: false }
+  - { device_id: motion_kitchen_10, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.49, ha_entity_id: _binary_sensor.kitchen_motion, safety_critical: false }
+  - { device_id: motion_kitchen_11, device_type: motion, room_id: kitchen, protocol: wifi, vlan: iot,
+      ip: 192.0.2.50, ha_entity_id: binary_sensor.kitchen__motion, safety_critical: false }
+network_links:
+  - { from: motion_room1_02, to: edge-box, medium: wifi, vlan: iot }
+  - { from: lock_room1_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_01, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_02, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_03, to: edge-box, medium: wifi, vlan: iot }
+  - { from: mic_exterior_01, to: edge-box, medium: poe, vlan: cameras }
+  - { from: cam_exterior_01, to: edge-box, medium: poe, vlan: cameras }
+  - { from: motion_kitchen_04, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_05, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_06, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_07, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_08, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_09, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_10, to: edge-box, medium: wifi, vlan: iot }
+  - { from: motion_kitchen_11, to: edge-box, medium: wifi, vlan: iot }
