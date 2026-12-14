@@ -118,7 +118,11 @@ raw IPv6 addresses in git mode (2001:db8::/32 allowed). Review r12: secret names
 (`ToKeN`, `aPiKeY`), a placeholder must be the whole value (`<TOKEN>suffix` is a literal), a `user:password@` in any
 URL authority (also scheme-relative `//…`) is rejected, and `ha_entity_id` must be a valid Home Assistant entity id —
 a `camera.*` / `image.*` / `stt.*` / `assist_satellite.*` id makes the device a capture device (blocked in guest
-rooms). Inbound event payloads are limited to 65,536 UTF-8 bytes.
+rooms). Inbound event payloads are limited to 65,536 UTF-8 bytes. Review r13: in git mode every URL HOST (`scheme://` and
+scheme-relative `//` authorities in any value, list or map, plus bare `*_host` fields) must itself be a placeholder or a
+documentation-reserved name / address (example.com, `*.example`, `*.invalid`, `*.test`, RFC 5737, 2001:db8::/32,
+loopback) — a `<TOKEN>` in the query no longer exempts the host; query parameter names are form-decoded
+(`access+token`, `api%2Bkey`).
 
 Health policy (`health_policy` in the inventory, each field overridable per run with `--set <field>=<value>`):
 `default_window_minutes` (60), `safety_critical_window_minutes` (15), `window_minutes_by_type` (positive minutes;

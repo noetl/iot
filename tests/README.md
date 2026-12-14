@@ -63,7 +63,13 @@ parameters / fragments; `prep` turns every `<QS_...>` placeholder into a short l
 `valid_ha_entity_ids` (HA capture domains camera / image / stt / assist_satellite, type/domain consistency, malformed
 ids; ordinary domains and declared capture devices stay valid) and `secret_bypass_probes` (`prep` turns its
 `__SBK_n__` / `<SB_...>` markers into mixed-case secret names, incomplete placeholders and URLs with a literal password
-in the authority in `.noetl/test/secret_bypass_probes_real.yaml`; the committed template is valid). The `mbp` step builds
+in the authority in `.noetl/test/secret_bypass_probes_real.yaml`; the committed template is valid). Review r13 (Codex
+PR #23 round 10): `url_host_probes` (`prep` turns its `<UH_n>` markers into URLs / host values with a real-looking HOST —
+the two exact Codex probes `https://<real>/live?token=<TOKEN>` and `//<real>/live`, http / rtsp / ws / upper-case
+schemes, a port, placeholder userinfo, a ULA IPv6 literal, query / fragment / path placeholders, a second authority in
+text, a list item, a nested map value, a bare `api_host`, reserved-name look-alikes — and `<QN_VALUE>` into a short
+literal behind form-encoded parameter names `api+key`, `api%2Bkey`, `api%20key`, `access+token`, ...; written to
+`.noetl/test/url_host_probes_real.yaml`; the committed template, with every allowed host form, is valid in git mode). The `mbp` step builds
 multibyte payloads (17,000 emoji; exactly 65,536 / 65,537 UTF-8 bytes of 2-, 3- and 4-byte characters; > 64 KiB
 alarm metadata) for the UTF-8 byte-limit cases. Ingest safety cases (trusted
 propane thresholds, malformed propane / leak payloads, valid alarms with invalid / future timestamps) pass their
@@ -114,6 +120,20 @@ expected under the explicit device schema). `nested2` also runs
 `device_health_sweep.yaml` on `invalid_missing_room.yaml` / `invalid_literal_secret.yaml`: non-zero exit, nothing
 written, no value echoed. `tests/check_repo.py` additionally rejects
 `{{ step.sql|data|mermaid|result }}` inside any playbook shell command.
+
+`tests/check_repo.py` scope notes (review r13, Codex PR #23 round 10):
+- **Decoded strings.** YAML / JSON files are scanned as raw text AND every decoded string scalar (keys and values, any
+  depth; `\uXXXX`, `\xXX` and other escapes resolved) gets the same text checks (secret key/value pairs, token shapes,
+  URL userinfo, query / fragment secret parameters, IPv4 / IPv6 / MAC); in other text, escaped JSON string literals
+  on a line are decoded and checked too. A decoded line that appears verbatim in the raw text is not re-reported, and
+  identical decoded findings are reported once.
+- **Query names** are form-decoded (`+`, `%2B`, `%20` → space) before the secret-name match; `+` is part of a name.
+- **URL hosts** (the runtime git-mode rule) are checked ONLY in inventory / config YAML: YAML / JSON under `config/`
+  and `tests/fixtures/inventory/`, plus any inventory-shaped YAML / JSON document elsewhere (a mapping with a `devices`
+  list and a `zones` / `rooms` / `vlans` / `network_links` list). Prose, markdown links (`https://github.com/noetl/...`),
+  playbooks and event fixtures are out of scope. Allowed hosts: complete placeholders, REDACTED, 10.0.X.Y, RFC 5737,
+  127/8, localhost, example.com / .net / .org (+ subdomains), *.example, *.invalid, *.test, bracketed IPv6 left to the
+  IPv6 rule (data-model.md, "Review r13").
 
 ## Rules
 

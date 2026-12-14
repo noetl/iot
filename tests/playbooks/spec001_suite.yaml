@@ -117,11 +117,12 @@ workflow:
         sed -e "s/<QS_[A-Z_]*>/$qlit/g" "$qf" > "{{ workload.out }}/url_query_secrets_real.yaml"
         # review r11 P3: raw IPv6 addresses in arbitrary attributes (git mode), assembled here (never committed)
         x6="{{ workload.fx }}/ipv6_guard.yaml"
-        for t in V6_ULA V6_GLOBAL V6_FULL V6_MAPPED V6_LINK_LOCAL; do grep -q "__${t}__" "$x6"; done
+        for t in V6_ULA V6_GLOBAL V6_FULL V6_MAPPED V6_LINK_LOCAL; do grep -q "__${t}__" "$x6"; done; grep -q "<V6_URL_HOST>" "$x6"
         c=':'
         sed -e "s/__V6_ULA__/fd00$c${c}1/g" -e "s/__V6_GLOBAL__/2001${c}4860$c${c}1/g" \
             -e "s/__V6_FULL__/2001${c}4860${c}4860${c}0${c}0${c}0${c}0${c}8888/g" \
             -e "s/__V6_MAPPED__/$c${c}ffff${c}198.51.100.7/g" -e "s/__V6_LINK_LOCAL__/fe80$c${c}1/g" \
+            -e "s/<V6_URL_HOST>/fd00$c${c}1/g" \
           "$x6" > "{{ workload.out }}/ipv6_guard_real.yaml"
         # review r12 P2 (Codex PR #23 round 9): secret-validation bypasses — mixed-case secret names, placeholders that
         # do not occupy the complete value, userinfo in scheme-relative / bare / any-scheme authorities. Built here from
@@ -137,6 +138,21 @@ workflow:
             -e "s|<SB_URL_3>|admin:${sbl}@cam-gw.local/live|" -e "s|<SB_URL_4>|mqtt://iot:${sbl}@<BROKER_HOST>:1883|" \
             -e "s|<SB_URL_5>|relay at //admin:${sbl}@<RELAY_HOST>/x (old)|" -e "s|<SB_VALUE>|$sbl|g" \
           "$bf" > "{{ workload.out }}/secret_bypass_probes_real.yaml"
+        # review r13 (Codex PR #23 round 10) P2: real-looking URL HOSTS in git mode — a placeholder in the path / query /
+        # fragment / userinfo never exempts the host (the two exact Codex probes first) — and form-decoded query names
+        # (api+key, api%2Bkey, access%20token, ...). Built here from the committed (valid) template, never committed
+        uf="{{ workload.fx }}/url_host_probes.yaml"
+        [ "$(grep -o '<UH_[0-9]*>' "$uf" | sort -u | wc -l | tr -d ' ')" -eq 17 ]
+        [ "$(grep -c '^    qn[1-6]: ".*=<QN_VALUE>"$' "$uf")" -eq 6 ]
+        rh="cam-gw"".local"
+        sed -e "s;<UH_1>;https://$rh/live?token=<TOKEN>;" -e "s|<UH_2>|//$rh/live|" -e "s|<UH_3>|http://$rh:8080/x|" \
+            -e "s|<UH_4>|rtsp://$rh:554/s1|" -e "s|<UH_5>|ws://$rh/socket|" -e "s|<UH_6>|HTTPS://CAM-GW.LOCAL/live|" \
+            -e "s|<UH_7>|https://<USER>:<PASS>@$rh/live|" -e "s|<UH_8>|http://[fd00$c${c}1]:80/live|" \
+            -e "s|<UH_9>|https://$rh/x?a=1#frag=<FRAG>|" -e "s|<UH_10>|https://$rh/<PATH>/live|" \
+            -e "s|<UH_11>|primary https://<HOST>/a, fallback //$rh/b|" -e "s|<UH_12>|https://$rh/x|" \
+            -e "s|<UH_13>|https://$rh/x|" -e "s|<UH_14>|$rh:8443|" -e "s|<UH_15>|https://example.com.$rh/x|" \
+            -e "s|<UH_16>|https://notexample.com/x|" -e "s|<UH_17>|https://<HOST>.$rh/x|" -e "s|<QN_VALUE>|$qlit|g" \
+          "$uf" > "{{ workload.out }}/url_host_probes_real.yaml"
         printf '{"priv":"%s","pub":"%s","mac":"%s","qlit":"%s"}\n' "$priv" "$pub" "$mac" "$qlit"
     next: { arcs: [ { step: nested } ] }
 
@@ -594,7 +610,7 @@ workflow:
                  "$fx/valid_capture_lookalikes.yaml" "$fx/valid_guest_motion_recording_interval.yaml" "$fx/valid_device_schema.yaml" \
                  "$fx/ssid_collections.yaml" "$fx/ssid_context_keys.yaml" "$fx/ssid_map_keys.yaml" "$fx/violation_guest_reaches_mgmt.yaml" \
                  "$fx/violation_guest_vlan_devices.yaml" "$fx/violation_link_vlan_guest.yaml" "$fx/url_query_secrets.yaml" "$fx/ipv6_guard.yaml" \
-                 "$fx/valid_ha_entity_ids.yaml" "$fx/secret_bypass_probes.yaml"; do
+                 "$fx/valid_ha_entity_ids.yaml" "$fx/secret_bypass_probes.yaml" "$fx/url_host_probes.yaml"; do
           "$nb" run playbooks/inventory/inventory_validate.yaml --runtime local --set inventory="$f" --json > "$o/allvalid.json" 2>/dev/null
           v=$(sed -n '/^{/,$p' "$o/allvalid.json" | yq -p=json -r '.step_results.validate // "{}"' 2>/dev/null | yq -p=json -o=json -I=0 '{"ok": .ok, "errors": .errors}' 2>/dev/null)
           printf '%s"%s":%s' "$sep" "${f##*/}" "${v:-null}"; sep=","
@@ -1308,6 +1324,19 @@ workflow:
   - step: v_sb_real_edge
     tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
             args: { inventory: "{{ workload.out }}/secret_bypass_probes_real.yaml", mode: edge } }
+    next: { arcs: [ { step: v_uh_ok_git } ] }
+  # ---- review round 13 (Codex PR #23 round 10) P2: URL hosts in git mode + form-decoded query names ----
+  - step: v_uh_ok_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.fx }}/url_host_probes.yaml", mode: git } }
+    next: { arcs: [ { step: v_uh_real_git } ] }
+  - step: v_uh_real_git
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/url_host_probes_real.yaml", mode: git } }
+    next: { arcs: [ { step: v_uh_real_edge } ] }
+  - step: v_uh_real_edge
+    tool: { kind: playbook, path: ../../playbooks/inventory/inventory_validate.yaml, return_result: true, result_step: validate,
+            args: { inventory: "{{ workload.out }}/url_host_probes_real.yaml", mode: edge } }
     next: { arcs: [ { step: bigp } ] }
   # ---- review round 11 P1: oversized safety events (normalize only; the apply path is in nested4 `bigwrap`) ----
   - step: bigp
@@ -1615,6 +1644,9 @@ workflow:
         j_v_sb_ok_edge: "{{ v_sb_ok_edge.data }}"
         j_v_sb_real_git: "{{ v_sb_real_git.data }}"
         j_v_sb_real_edge: "{{ v_sb_real_edge.data }}"
+        j_v_uh_ok_git: "{{ v_uh_ok_git.data }}"
+        j_v_uh_real_git: "{{ v_uh_real_git.data }}"
+        j_v_uh_real_edge: "{{ v_uh_real_edge.data }}"
         j_mbp: "{{ mbp.data }}"
         j_i_mb_emoji: "{{ i_mb_emoji.data }}"
         j_i_mb_at2: "{{ i_mb_at2.data }}"
@@ -2180,7 +2212,7 @@ workflow:
         // (only the *.yaml keys: the runtime adds its own ok / errors fields to a shell step's parsed output)
         let av = p(j_allvalid); let av_n = 0; let av_bad = []; let av_ok = true;
         for k in av.keys() { if !k.ends_with(".yaml") { continue; } av_n += 1; let x = av[k]; if type_of(x) != "map" || x.ok != true || type_of(x.errors) != "array" || x.errors.len() != 0 { av_ok = false; av_bad.push(k); } }
-        c.push(tc_case("schema-every-committed-valid-inventory-still-validates", "TC-001-53 review r11 P1", av_ok && av_n == 17, to_json(av_bad) + " " + to_json(av)));
+        c.push(tc_case("schema-every-committed-valid-inventory-still-validates", "TC-001-53 review r11 P1", av_ok && av_n == 18, to_json(av_bad) + " " + to_json(av)));
         // P1 (dispatch input): only the validated alarm fields are dispatched; an oversized payload (> 65536 bytes
         // serialized) is reduced for audit (safety alarms: still valid + dispatched, state = the validated fields;
         // other kinds: rejected warning); a malformed oversized safety event is rejected critical
@@ -2285,12 +2317,37 @@ workflow:
         sb_needles.push(LKC + "q_mixed'" + QS + "aPiKeY'");
         for i in 1..7 { sb_needles.push(LKC + "m" + i + "'" + QS + "token'"); }
         for i in 1..6 { sb_needles.push(NVR + "u" + i + "' URL embeds credentials"); }
-        let sb_ok = sbo.ok == true && sbo.errors.len() == 0 && sbg.ok == false && sbg.errors.len() == 19 && sbe.ok == false && sbe.errors.len() == 19
+        // review r13: in git mode the exact Codex probe //admin:<lit>@host/live also has a real-looking URL host (20)
+        let sb_ok = sbo.ok == true && sbo.errors.len() == 0 && sbg.ok == false && sbg.errors.len() == 20 && sbe.ok == false && sbe.errors.len() == 19
+          && has(sbg.errors, NVR + "u1' contains a real-looking URL host") && count(sbg.errors, "real-looking URL host") == 1
+          && count(sbe.errors, "real-looking URL host") == 0
           && type_of(av["secret_bypass_probes.yaml"]) == "map" && av["secret_bypass_probes.yaml"].ok == true;
         for n in sb_needles { if !has(sbg.errors, n) || !has(sbe.errors, n) { sb_ok = false; } }
         for k in ["contact", "repo", "ok_tpl", "DisplayName", "PollIntervalSeconds", "rawPath", "UpsKw", "RegionCode"] { if has(sbg.errors, "field '" + k + "'") { sb_ok = false; } }
         if to_json(sbg).contains(prep_v.qlit) || to_json(sbe).contains(prep_v.qlit) { sb_ok = false; }
         c.push(tc_case("reject-secret-bypasses-mixed-case-partial-placeholders-userinfo", "TC-001-59 review r12 P2", sb_ok, to_json(sbg.errors) + " " + to_json(sbe.errors) + " " + to_json(sbo.errors)));
+        // ---- review round 13 (Codex PR #23 round 10) ----
+        // P2: the URL HOST is validated on its own in git mode — every scheme:// and scheme-relative // authority in any
+        // string (lists / maps included) and bare host fields; a placeholder in the path / query / fragment / userinfo
+        // never exempts it. Edge mode unchanged (real hosts allowed). Query names form-decoded ('+', %2B, %20 -> space)
+        let uho = p(j_v_uh_ok_git); let uhg = p(j_v_uh_real_git); let uhe = p(j_v_uh_real_edge);
+        let UHC = "cloud_services[0] 'url-host-probes': field '"; let QNC = "cloud_services[1] 'query-name-probes': field '";
+        let HOSTM = "' contains a real-looking URL host";
+        let uh_fields = ["uh1", "uh2", "uh3", "uh4", "uh5", "uh6", "uh7", "uh9", "uh10", "uh11", "links[1]", "endpoints.primary", "api_host", "uh15", "uh16", "uh17"];
+        let uh_ok = uho.ok == true && uho.errors.len() == 0 && type_of(av["url_host_probes.yaml"]) == "map" && av["url_host_probes.yaml"].ok == true
+          && uhg.ok == false && uhg.errors.len() == 24 && count(uhg.errors, "real-looking URL host") == 16
+          && has(uhg.errors, UHC + "uh8' contains a real-looking IPv6 address") && count(uhg.errors, UHC + "uh8'") == 1
+          && has(uhg.errors, UHC + "uh7' URL embeds credentials") && count(uhg.errors, UHC + "uh7'") == 2;
+        for f in uh_fields { if !has(uhg.errors, UHC + f + HOSTM) { uh_ok = false; } }
+        for k in ["links[0]", "endpoints.backup", "ok_", "doc_host", "contact", "repo"] { if has(uhg.errors, UHC + k) { uh_ok = false; } }
+        let uhs = to_json(uhg.errors) + to_json(uhe.errors);
+        for leak in ["cam-gw", "CAM-GW", "notexample", "fd00"] { if uhs.contains(leak) { uh_ok = false; } }
+        let uh_edge_ok = uhe.ok == false && uhe.errors.len() == 7 && count(uhe.errors, "real-looking") == 0 && has(uhe.errors, UHC + "uh7' URL embeds credentials");
+        c.push(tc_case("reject-real-url-host-git-mode-placeholder-elsewhere-no-exemption", "TC-001-60 review r13 P2", uh_ok && uh_edge_ok, to_json(uhg.errors) + " " + to_json(uhe.errors) + " " + to_json(uho.errors)));
+        let qn_ok = true;
+        for i in 1..7 { let f = QNC + "qn" + i + "'" + QS; if !has(uhg.errors, f) || !has(uhe.errors, f) { qn_ok = false; } }
+        if count(uhg.errors, QNC) != 6 || count(uhe.errors, QNC) != 6 || uhs.contains(prep_v.qlit) { qn_ok = false; }
+        c.push(tc_case("reject-form-decoded-query-parameter-names", "TC-001-61 review r13 P2", qn_ok, to_json(uhg.errors) + " " + to_json(uhe.errors)));
         // P2: the inbound payload limit counts UTF-8 BYTES (payload_bytes = that exact count); ASCII counts unchanged
         let mb = p(j_mbp);
         let em = p(j_i_mb_emoji);

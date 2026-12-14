@@ -114,13 +114,51 @@ Review r12 P2 (Codex PR #23 round 9), the same in the runtime validator and `tes
   postgres, rtsp, …), `//authority` and the bare form — with the same placeholder exemption for the password part
   (this replaces the old RTSP-only rule; a `rtsp://<USER>:<PASSWORD>@…` placeholder URL is now allowed there).
 
+Review r13 P2 (Codex PR #23 round 10), the same in the runtime validator (git mode) and `tests/check_repo.py`:
+
+- **URL hosts are validated on their own.** Before, a `<…>` anywhere in a value exempted the whole URL
+  (`https://cam-gw.local/live?token=<TOKEN>` passed) and only the first `://` was parsed (`//cam-gw.local/live`
+  passed). Now EVERY `scheme://authority` (any scheme, any letter case) and scheme-relative `//authority` (at the start
+  of a value or after whitespace, a quote, `(` `[` `{` `=` `,` or a backtick — not after a word character, `/`, `>` or
+  `.`, so `<HOST>//double/slash` and `/var//lib` are paths) in ANY string — keys and values, lists and maps at any
+  depth — is parsed: the authority ends at `/ ? #`, whitespace, a quote or `\` (a `{{ … }}` expression is kept whole),
+  userinfo is stripped up to the LAST `@`, a bracketed IPv6 literal is kept whole, then the port is split off. The
+  HOST must be allowed by itself — a placeholder in the path, query, fragment or userinfo never exempts it:
+  a complete placeholder (`<…>`, `${…}`, `{{ … }}`, `REDACTED`), `10.0.X.Y`, RFC 5737 IPv4 (192.0.2/24, 198.51.100/24,
+  203.0.113/24; no leading zeros), loopback 127.0.0.0/8 and `localhost` (loopback is not network data — the IPv4 / IPv6
+  rules already allow it), the RFC 2606 / 6761 reserved names `example.com` / `example.net` / `example.org` and their
+  subdomains, `*.example`, `*.invalid`, `*.test` (a trailing `.` ignored, case-insensitive; `example.com.<real>` and
+  `notexample.com` are NOT reserved). A bracketed IPv6 literal is left to the raw-IPv6 rule (2001:db8::/32, `::1`
+  allowed) so it is reported once; a bracket holding anything else must be a placeholder. The port must be digits (≤ 5)
+  or a placeholder. `gsm://` credential aliases are not hosts. A **bare host field** — `host`, `hostname`, `fqdn`,
+  `*_host`, `*_hostname`, `*_fqdn` (both name forms) whose string value has no `//` — is checked as `host[:port]`
+  (path ignored). Edge mode is unchanged: real hosts are allowed on the edge box. Message: `contains a real-looking URL
+  host (use a <PLACEHOLDER>, 10.0.X.Y, an RFC 5737 address or an example.com / *.example / *.invalid / *.test name)`,
+  the host never echoed.
+- **Static scope (no false positives on documentation links).** `tests/check_repo.py` applies the URL-host rule only
+  to YAML / JSON files under `config/` and `tests/fixtures/inventory/`, and to any other YAML / JSON document that is
+  inventory-shaped (a mapping with a `devices` list and a `zones` / `rooms` / `vlans` / `network_links` list), on every
+  DECODED string. README / spec / docs prose, markdown links (`https://github.com/noetl/...`), playbooks and event
+  fixtures are out of scope.
+- **Decoded strings (static scanner).** A credential may only be visible after YAML / JSON escape decoding
+  (`to\u006ben=…`, `admin:…\u0040host/live`, `\x40`). `tests/check_repo.py` keeps scanning the raw text AND runs the
+  same text checks (secret key/value pairs, token shapes, URL userinfo, query / fragment secret parameters, IPv4 / IPv6
+  / MAC) on every decoded string scalar (keys and values, any depth) of a YAML / JSON file and on every escaped JSON
+  string literal on a line of other text. A decoded line that also appears verbatim in the raw text is skipped (the
+  raw scan already reported it) and identical decoded findings are reported once — no double counting. (The runtime
+  validator always sees decoded values: yq decodes them.)
+- **Form-decoded query names.** A query / fragment parameter name may contain `+` and is decoded as a form field: `+`
+  → space, then percent escapes, then a decoded `+` (`%2B`) → space; the result goes through the usual case /
+  separator normalisation. `access+token`, `access%2Btoken`, `access%20token`, `api+key`, `api%2Bkey`, `api%20key`,
+  `session+id` are secret names. `+` in ordinary values (`?q=a+b`, `c%2B%2B`, `ops+alerts@example.com`) is not.
+
 Review r11 P3: **raw IPv6** in any string / list / map value or key is rejected in git mode, the same rule as
 `tests/check_repo.py`: a run of hex digits / `:` / `.` with at least two colons, not glued to a word character, that
 parses as IPv6 (at most one `::`, 1–4 hex digits per group, 8 groups or fewer with `::`, an optional trailing dotted
 quad) — full, compressed, IPv4-embedded, bracketed in a URL (`[…]:port`) and with a zone id (`%eth0`) included.
 Allowed: the documentation range 2001:db8::/32 (RFC 3849), loopback `::1`, unspecified `::`. MAC addresses, clock
 times (`12:30:45`), ratios and `std::fs`-style scopes are not addresses. A bracketed IPv6 URL host is judged by this
-rule (not the IPv4 URL-host rule). Edge mode is unchanged: real IPv6 values are allowed in attributes there; only the
+rule (the URL-host rule defers to it, review r13). Edge mode is unchanged: real IPv6 values are allowed in attributes there; only the
 `ip` field rejects IPv6 in both modes until it is supported end to end.
 
 Review r8 (Codex PR #23 round 5 P2): **mapping keys are data** under secret- and SSID-named keys, at any depth —

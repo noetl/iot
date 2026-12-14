@@ -17,7 +17,7 @@
 #   - no control characters (newline, tab, CR, NUL, DEL, ...) in any key or string
 #   - the inventory path itself must match [A-Za-z0-9_./-] (it is rendered into the yq shell command)
 #   - mode "git" (default, anything committed): placeholder-only network data (RFC 5737 192.0.2.x / 198.51.100.x /
-#     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts)
+#     203.0.113.x, 10.0.X.Y, <PLACEHOLDER>, aa:bb:cc:xx:xx:xx MACs, <PLACEHOLDER> SSIDs, no real URL hosts — review r13)
 #     mode "edge": real IPs/MACs allowed (config/devices.yaml on the edge box); secrets are rejected in both modes
 #   - mode "edge" ip: strict IPv4 (the same rule inventory_load stores); IPv6 is rejected in both modes until supported
 #   - exactly one edge box; camera/audio capture device in a guest room => error (blocks the load, Constitution III;
@@ -63,6 +63,13 @@
 #     * secrets (P2): names checked camel-to-snake AND lower-cased with separators normalised (ToKeN, aPiKeY);
 #       placeholders must occupy the COMPLETE value (<TOKEN>suffix, ${X}tail, {{ x }}tail are literals); any userinfo
 #       in a scheme:// or scheme-relative // authority, and a bare <user>:<password>@<host>/path, is rejected
+#   - review r13 (Codex PR #23 round 10):
+#     * URL HOSTS (P2, git mode): every scheme:// and scheme-relative // authority in any string (keys, values, lists,
+#       maps) and bare host fields (host, hostname, fqdn, *_host, ...): the host — userinfo and port stripped — must
+#       itself be a complete placeholder, REDACTED, 10.0.X.Y, RFC 5737, loopback / localhost or an RFC 2606 / 6761
+#       name (example.com / .net / .org + subdomains, *.example, *.invalid, *.test); a placeholder in the path / query
+#       / fragment / userinfo never exempts it; bracketed IPv6 -> the IPv6 rule. Edge mode unchanged
+#     * query parameter names (P2) are form-decoded: '+' / %2B / %20 -> space (access+token, api%2Bkey are secrets)
 # Messages name the offending entry (`devices[3] 'lock_room1_01'`) and never echo a value that is not a plain id.
 apiVersion: noetl.io/v2
 kind: Playbook
@@ -141,7 +148,6 @@ workflow:
           let inner = v.sub_string(1, v.len() - 2);
           !(inner.contains("<") || inner.contains(">"))
         }
-        fn has_angle_token(v) { let a = v.index_of("<"); a >= 0 && v.index_of(">") > a + 1 }
         fn octets(s) {
           // [a,b,c,d] as ints if s is a dotted quad, else ()
           let parts = s.split(".");
@@ -390,7 +396,10 @@ workflow:
             for a in part.split("&") { for b in a.split(";") { for seg in b.split("?") {
               let eq = seg.index_of("=");
               if eq <= 0 { continue; }
-              let name = pct_decode(seg.sub_string(0, eq));
+              // review r13 P2: form decoding — '+' is a space, then percent escapes, and a decoded '+' (%2B) is read
+              // as a space too (access+token / access%2Btoken / access%20token -> `access token` -> access_token)
+              let rawn = seg.sub_string(0, eq); rawn.replace("+", " ");
+              let name = pct_decode(rawn); name.replace("+", " ");
               if is_secret_param(name) && !is_query_placeholder(pct_decode(seg.sub_string(eq + 1))) {
                 let lbl = if is_field(name) { name } else { "<param>" };
                 if !names.contains(lbl) { names.push(lbl); }
@@ -509,21 +518,138 @@ workflow:
             }
             tok = "";
           }
-          // URL hosts
-          let at = v.index_of("://");
-          // a bracketed IPv6 literal host (`http://[2001:db8::10]:8080/`) is judged by the IPv6 rule above (review r11 P3)
-          if at > 0 && !v.starts_with("gsm://") && !has_angle_token(v) && !v.sub_string(at + 3).starts_with("[") {
-            let host = v.sub_string(at + 3);
-            for sep in ["/", " ", "?", "#"] { let i = host.index_of(sep); if i >= 0 { host = host.sub_string(0, i); } }
-            let atsign = host.index_of("@");
-            if atsign >= 0 { host = host.sub_string(atsign + 1); }
-            let colon = host.index_of(":");
-            if colon >= 0 { host = host.sub_string(0, colon); }
-            if !(is_placeholder_ip(host) || host == "localhost") {
-              p.push("contains a real-looking URL host (use a <PLACEHOLDER> or 10.0.X.Y)");
+          // URL hosts (review r13 P2): EVERY scheme:// and scheme-relative // authority, the host judged on its own —
+          // a placeholder elsewhere in the value (path, query, fragment, userinfo) no longer exempts it
+          if url_host_bad(v) { p.push(host_msg()); }
+          p
+        }
+        // review r13 P2 (Codex PR #23 round 10): URL HOSTS in git mode. Before, a <...> ANYWHERE in the value exempted
+        // the whole URL (https://cam-gw.local/live?token=<TOKEN> passed) and only the first `://` was read (//host/x
+        // passed). Now every `scheme://authority` and scheme-relative `//authority` (at the start or after whitespace,
+        // a quote, ( [ { = , or a backtick; not after a word character, '/', '>' or '.') in ANY string — keys and
+        // values, lists / maps at any depth — is parsed: userinfo (up to the LAST '@') and the port are stripped, a
+        // bracketed IPv6 literal kept whole, and the HOST must be allowed on its own:
+        //   a complete placeholder (<...>, ${...}, {{ ... }}, REDACTED), 10.0.X.Y, RFC 5737 IPv4 (no leading zeros),
+        //   loopback 127.0.0.0/8 and localhost, the RFC 2606 / 6761 names example.com / .net / .org and their
+        //   subdomains, *.example, *.invalid, *.test; a bracketed IPv6 literal is left to the IPv6 rule above
+        //   (2001:db8::/32, ::1 allowed) so it is never reported twice; the port must be digits or a placeholder.
+        // gsm:// credential aliases are not hosts. A bare host field (host, hostname, fqdn, *_host, *_hostname, *_fqdn;
+        // both name forms) without `//` is checked as host[:port] (scan below). Edge mode: not applied (real hosts
+        // are allowed on the edge box). Same rule as url_host_bad / bare_host_bad in tests/check_repo.py.
+        fn host_msg() { "contains a real-looking URL host (use a <PLACEHOLDER>, 10.0.X.Y, an RFC 5737 address or an example.com / *.example / *.invalid / *.test name)" }
+        fn is_alnum(c) { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) }
+        fn url_authorities(v) {
+          let out = [];
+          let lb = "{" + "{"; let rb = "}" + "}";
+          let n = v.len();
+          let pos = v.index_of("//");
+          while pos >= 0 {
+            let ok = pos == 0;
+            let scheme = "";
+            if pos > 0 {
+              let pc = v[pos - 1];
+              if pc == ':' {
+                let j = pos - 2;
+                while j >= 0 && (is_alnum(v[j]) || v[j] == '+' || v[j] == '.' || v[j] == '-') { j -= 1; }
+                let st = j + 1;
+                if st <= pos - 2 && ((v[st] >= 'a' && v[st] <= 'z') || (v[st] >= 'A' && v[st] <= 'Z')) {
+                  ok = true; scheme = v.sub_string(st, pos - 1 - st); scheme.make_lower();
+                }
+              } else if [' ', '\t', '\n', '"', '\'', '(', '[', '{', '=', ',', '`'].contains(pc) { ok = true; }
+            }
+            if ok && scheme != "gsm" {
+              let a = pos + 2; let e = a;
+              while e < n {
+                if e + 1 < n && v.sub_string(e, 2) == lb {
+                  let k = v.index_of(rb, e + 2);
+                  if k < 0 { e = n; break; }
+                  e = k + 2; continue;
+                }
+                let c = v[e];
+                if ['/', '?', '#', ' ', '\t', '\n', '"', '\'', '`', '\\'].contains(c) { break; }
+                e += 1;
+              }
+              out.push(v.sub_string(a, e - a));
+              pos = v.index_of("//", if e > pos + 2 { e } else { pos + 2 });
+            } else {
+              pos = v.index_of("//", pos + 2);
             }
           }
-          p
+          out
+        }
+        fn split_host(hp) {
+          let lb = "{" + "{"; let rb = "}" + "}";
+          if hp.starts_with("[") {
+            let e = hp.index_of("]");
+            if e >= 0 { return [hp.sub_string(0, e + 1), hp.sub_string(e + 1)]; }
+            return [hp, ""];
+          }
+          for oc in [["<", ">"], ["${", "}"], [lb, rb]] {
+            if hp.starts_with(oc[0]) {
+              let e = hp.index_of(oc[1], oc[0].len());
+              if e >= 0 { let k = e + oc[1].len(); return [hp.sub_string(0, k), hp.sub_string(k)]; }
+            }
+          }
+          let i = hp.index_of(":");
+          if i < 0 { [hp, ""] } else { [hp.sub_string(0, i), hp.sub_string(i)] }
+        }
+        fn port_tail_ok(t) {
+          if t == "" { return true; }
+          if !t.starts_with(":") { return false; }
+          let r = t.sub_string(1);
+          if r == "" { return true; }
+          if is_full_placeholder(r) { return !r.starts_with("gsm://"); }
+          if r.len() > 5 { return false; }
+          for c in r.chars() { if !is_digit(c) { return false; } }
+          true
+        }
+        fn host_allowed(h) {
+          if h == "" || is_full_placeholder(h) { return true; }
+          if h.starts_with("[") && h.ends_with("]") {
+            let inner = h.sub_string(1, h.len() - 2);
+            if is_full_placeholder(inner) { return true; }
+            let z = inner.index_of("%");
+            if z >= 0 { inner = inner.sub_string(0, z); }
+            return type_of(v6_groups(inner)) == "array";
+          }
+          if is_ten_zero(h) { return true; }
+          let l = h.to_lower();
+          while l.ends_with(".") { l = l.sub_string(0, l.len() - 1); }
+          let o = octets(l);
+          if type_of(o) == "array" { return !has_leading_zero(l) && (is_doc_octets(o) || o[0] == 127); }
+          if ["localhost", "example.com", "example.net", "example.org", "example", "invalid", "test"].contains(l) { return true; }
+          for suf in [".example.com", ".example.net", ".example.org", ".example", ".invalid", ".test"] { if l.ends_with(suf) { return true; } }
+          false
+        }
+        fn hostport_ok(hp) {
+          let at = -1; let k = hp.index_of("@");
+          while k >= 0 { at = k; k = hp.index_of("@", k + 1); }
+          let rest = if at >= 0 { hp.sub_string(at + 1) } else { hp };
+          let ht = split_host(rest);
+          host_allowed(ht[0]) && port_tail_ok(ht[1])
+        }
+        fn url_host_bad(v) {
+          for auth in url_authorities(v) {
+            let a = auth;
+            while a.len() > 0 && [',', ';', ')'].contains(a[a.len() - 1]) { a = a.sub_string(0, a.len() - 1); }
+            if a.ends_with("]") && !a.contains("[") { a = a.sub_string(0, a.len() - 1); }
+            if a.len() > 0 && !hostport_ok(a) { return true; }
+          }
+          false
+        }
+        fn is_host_key(k) {
+          if type_of(k) != "string" { return false; }
+          for n in [norm_seps(snake(k)), norm_seps(k.to_lower())] {
+            if n == "host" || n == "hostname" || n == "fqdn" || n.ends_with("_host") || n.ends_with("_hostname") || n.ends_with("_fqdn") { return true; }
+          }
+          false
+        }
+        fn bare_host_bad(v) {
+          let t = v; t.trim();
+          if t == "" || t.contains("//") || is_full_placeholder(t) { return false; }
+          let sl = t.index_of("/");
+          if sl >= 0 { t = t.sub_string(0, sl); }
+          !hostport_ok(t)
         }
         // true if any leaf below an SSID-named key is not a <PLACEHOLDER> string (null / empty collections are fine;
         // numbers, booleans and real-looking strings are not). Review r8 P2 (Codex PR #23 round 5): mapping KEYS are
@@ -570,6 +696,10 @@ workflow:
               if strict && k.to_lower().contains("ssid") && ssid_leaves_bad(v, k, meta.vlans, meta.bands) {
                 errs.push([location, "field '" + sub + "' must be a <PLACEHOLDER> SSID in git (every value and map key, also inside lists / maps)"]);
                 continue;
+              }
+              // review r13 P2: a bare host field (api_host: <host>:8443) in git mode
+              if strict && type_of(v) == "string" && is_host_key(k) && bare_host_bad(v) {
+                errs.push([location, "field '" + sub + "' " + host_msg()]);
               }
               errs += scan(location, v, sub, strict, [], meta);
             }

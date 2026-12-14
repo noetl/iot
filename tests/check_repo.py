@@ -21,6 +21,11 @@
   statefully (review r7 P2): a whole-line `key:` with a sequence at the same indentation, an indented block, or a
   flow collection opening on that / the next line and closing lines later, and keys inside a line (JSON) whose value
   continues on following lines; the secret / SSID context is kept through nested lists and maps.
+- Review r13 (Codex PR #23 round 10): every DECODED string scalar of a YAML/JSON file (and every escaped JSON string
+  literal in other text) gets the same text checks as a raw line; query parameter names are form-decoded ('+', %2B,
+  %20 -> space). URL HOSTS in inventory / config YAML only (config/**, tests/fixtures/inventory/**, inventory-shaped
+  documents): every scheme:// and // authority and bare *_host fields must name a placeholder or a documentation-
+  reserved host (see host_allowed); prose and doc links elsewhere are out of scope.
 - SSIDs (SC-004): any value under an SSID-named key (ssid, wifi_ssid, ssid_guest, wifiSsid, ...) must be a
   placeholder: <...>, ${...}, {{ ... }}, example-/placeholder-/dummy- prefixed names or REDACTED (structural + line).
   A built-in self-test pins the scanner on bad/good samples built at run time.
@@ -29,10 +34,11 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 try:
     import yaml
@@ -267,7 +273,8 @@ IPV6 = re.compile(r"(?<![0-9A-Za-z_:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,
 # SAME rule as query_secret_params in playbooks/inventory/inventory_validate.yaml (keep both in sync): a secret-named
 # parameter (is_secret_key vocabulary + QUERY_SECRET_NAMES + *_sig / *_signature; case-insensitive, '-' read as '_',
 # percent-decoded) whose value is not an approved placeholder is reported by NAME, never by value.
-QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%\[\]-]{1,64})=(\{\{.*?\}\}[^&#;?\s\"'`]*|[^&#;?\s\"'`]*)")
+# Review r13 P2 (Codex PR #23 round 10): '+' belongs to a parameter name, and names are FORM-decoded (form_name)
+QUERY_PARAM = re.compile(r"[?#&;]([A-Za-z0-9_.%+\[\]-]{1,64})=(\{\{.*?\}\}[^&#;?\s\"'`]*|[^&#;?\s\"'`]*)")
 QUERY_SECRET_NAMES = frozenset({
     "key", "sig", "signature", "auth", "authorization", "session", "sessionid", "session_id", "sid", "pass", "passwd",
     "pwd", "credential", "credentials", "bearer", "secret", "password"})
@@ -275,8 +282,15 @@ QUERY_PLACEHOLDER_PREFIXES = ("example-", "example_", "placeholder-", "placehold
 FIELD_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def form_name(name: str) -> str:
+    """A query parameter name as a form decoder reads it (review r13 P2): '+' is a space, percent escapes decoded, and
+    a decoded '+' (%2B) is read as a space too — `access+token`, `access%2Btoken`, `access%20token` all become
+    `access token`, which key_forms normalises to `access_token`."""
+    return unquote_plus(name).replace("+", " ")
+
+
 def is_secret_param(name: str) -> bool:
-    raw = unquote(name).replace("[]", "")
+    raw = form_name(name).replace("[]", "")
     if not raw:
         return False
     return is_secret_key(raw) or any(n in QUERY_SECRET_NAMES or n.endswith(("_sig", "_signature")) for n in key_forms(raw))
@@ -324,7 +338,7 @@ def query_secret_params(line: str) -> list[str]:
         return []
     names: list[str] = []
     for m in QUERY_PARAM.finditer(line, min(starts)):
-        name = unquote(m.group(1))
+        name = form_name(m.group(1))
         if is_secret_param(name) and not is_query_placeholder(m.group(2)):
             label = name if FIELD_NAME.match(name) else "<param>"
             if label not in names:
@@ -734,18 +748,208 @@ def continuation_problems(lines: list[str], i: int) -> list[str]:
     return out
 
 
-def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
+# --- decoded string scalars (review r13 P2, Codex PR #23 round 10) ------------------------------------------------
+# A credential may only be visible AFTER YAML / JSON escape decoding (`to\u006ben=...`, `admin:...\u0040host/`). Every
+# decoded string scalar (keys and values, any depth) of a YAML / JSON file — and every escaped JSON string literal on a
+# line of other text — gets the same text checks as a raw line (scan_line: secret key/value pairs, token shapes, URL
+# userinfo, query / fragment secret parameters, IPv4 / IPv6 / MAC). Raw-text scanning is kept. A decoded line that
+# also appears verbatim in the raw text was already scanned there and is skipped, and identical decoded findings are
+# reported once, so a value is never double counted.
+JSON_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def iter_strings(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(k, str):
+                yield k
+            yield from iter_strings(v)
+    elif isinstance(node, list):
+        for x in node:
+            yield from iter_strings(x)
+    elif isinstance(node, str):
+        yield node
+
+
+def escaped_literals(line: str):
+    """Decoded JSON (or YAML double-quoted) string literals on a line of non-structured text that hold an escape."""
+    if "\\" not in line:
+        return
+    for m in JSON_STRING.finditer(line):
+        if "\\" not in m.group(1):
+            continue
+        try:
+            val = json.loads(m.group(0))
+        except ValueError:
+            try:
+                val = yaml.safe_load(m.group(0))
+            except yaml.YAMLError:
+                continue
+        if isinstance(val, str):
+            yield val
+
+
+def decoded_problems(strings, text: str, aliases: frozenset) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for s in strings:
+        for ln in s.splitlines():
+            t = ln.strip()
+            if not t or t in text:
+                continue
+            for p in scan_line(t, aliases):
+                msg = p + " (decoded string value)"
+                if msg not in seen:
+                    seen.add(msg)
+                    out.append((0, msg))
+    return out
+
+
+# --- URL hosts in inventory / config YAML (review r13 P2, Codex PR #23 round 10) ------------------------------------
+# The same rule as url_host_problems in playbooks/inventory/inventory_validate.yaml (git mode). SCOPE (no false
+# positives on documentation links): YAML / JSON files under config/ and tests/fixtures/inventory/, and any other
+# YAML / JSON document that is inventory-shaped (a mapping with a `devices` list and a zones / rooms / vlans /
+# network_links list). README / spec / docs prose, playbooks and event fixtures are out of scope (github.com links stay
+# fine there). In scope, every decoded string (keys and values, lists / maps at any depth) is searched for
+# `scheme://authority` and scheme-relative `//authority` (at the start or after whitespace, a quote, ( [ { = ,); the
+# HOST — userinfo and port stripped, IPv6 brackets kept — must be allowed on its own: a placeholder in the path /
+# query / fragment / userinfo never exempts it. Bare host fields (host, hostname, fqdn, *_host, *_hostname, *_fqdn)
+# without `//` are checked as host[:port]. gsm:// credential aliases are not hosts.
+# Allowed hosts: a complete placeholder (<...>, ${...}, {{ ... }}, REDACTED), 10.0.X.Y, RFC 5737 IPv4 (no leading
+# zeros), loopback 127.0.0.0/8 and localhost, RFC 2606 / 6761 names (example.com / .net / .org and subdomains,
+# *.example, *.invalid, *.test), a bracketed IPv6 literal (judged by the IPv6 rule: 2001:db8::/32, ::1 — never twice).
+HOST_SCOPE_DIRS = ("config/", "tests/fixtures/inventory/")
+HOST_AUTHORITY = re.compile(r"(?:(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*):|^|(?<=[\s\"'(\[{=,`]))//"
+                            r"((?:\{\{(?:(?!\}\}).)*\}\}|[^/?#\s\"'`\\])*)")
+PORT_TAIL = re.compile(r"^(?::(?:\d{0,5}|<[^<>]+>|\$\{[^{}]+\}|\{\{(?:(?!\}\}).)*\}\}))?$")
+TEN_X = re.compile(r"^10\.0\.[A-Za-z]+\.[A-Za-z]+$")
+DOTTED_QUAD = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+RESERVED_HOSTS = frozenset({"localhost", "example.com", "example.net", "example.org", "example", "invalid", "test"})
+RESERVED_SUFFIXES = (".example.com", ".example.net", ".example.org", ".example", ".invalid", ".test")
+HOST_KEYS = frozenset({"host", "hostname", "fqdn"})
+
+
+def split_host(hp: str) -> tuple[str, str]:
+    """host[:port] (userinfo already removed) -> (host, ':port' tail)."""
+    if hp.startswith("["):
+        e = hp.find("]")
+        return (hp[:e + 1], hp[e + 1:]) if e >= 0 else (hp, "")
+    for o, c in (("<", ">"), ("${", "}"), ("{{", "}}")):
+        if hp.startswith(o):
+            e = hp.find(c, len(o))
+            if e >= 0:
+                return hp[:e + len(c)], hp[e + len(c):]
+    i = hp.find(":")
+    return (hp, "") if i < 0 else (hp[:i], hp[i:])
+
+
+def host_allowed(h: str) -> bool:
+    if h == "" or is_full_placeholder(h):
+        return True
+    if h.startswith("[") and h.endswith("]"):
+        inner = h[1:-1]
+        if is_full_placeholder(inner):
+            return True
+        try:
+            ipaddress.IPv6Address(inner.split("%")[0])
+        except ValueError:
+            return False
+        return True  # an IPv6 literal: the IPv6 rule decides (2001:db8::/32, ::1), never reported twice
+    if TEN_X.match(h):
+        return True
+    low = h.lower().rstrip(".")
+    if DOTTED_QUAD.match(low):
+        parts = low.split(".")
+        octs = [int(x) for x in parts]
+        if any(len(x) > 1 and x[0] == "0" for x in parts) or any(n > 255 for n in octs):
+            return False
+        return tuple(octs[:3]) in DOC_PREFIXES or octs[0] == 127
+    return low in RESERVED_HOSTS or low.endswith(RESERVED_SUFFIXES)
+
+
+def hostport_ok(hp: str) -> bool:
+    at = hp.rfind("@")
+    host, tail = split_host(hp[at + 1:] if at >= 0 else hp)
+    return host_allowed(host) and bool(PORT_TAIL.match(tail))
+
+
+def url_host_bad(s: str) -> bool:
+    for m in HOST_AUTHORITY.finditer(s):
+        if m.group(1) and m.group(1).lower() == "gsm":
+            continue
+        auth = m.group(2).rstrip(",;)")
+        if auth.endswith("]") and "[" not in auth:
+            auth = auth[:-1]
+        if auth and not hostport_ok(auth):
+            return True
+    return False
+
+
+def is_host_key(k: str) -> bool:
+    return any(n in HOST_KEYS or n.endswith(("_host", "_hostname", "_fqdn")) for n in key_forms(k))
+
+
+def bare_host_bad(v: str) -> bool:
+    t = v.strip()
+    if not t or "//" in t or is_full_placeholder(t):
+        return False
+    return not hostport_ok(t.split("/", 1)[0])
+
+
+def is_inventory_doc(d) -> bool:
+    return isinstance(d, dict) and isinstance(d.get("devices"), list) and any(
+        isinstance(d.get(k), list) for k in ("zones", "rooms", "vlans", "network_links"))
+
+
+def host_scope_for(rel: str, docs) -> bool:
+    if not rel.endswith(tuple(STRUCTURED_SUFFIXES)):
+        return False
+    return rel.startswith(HOST_SCOPE_DIRS) or any(is_inventory_doc(d) for d in docs)
+
+
+HOST_MESSAGE = ("real-looking URL host at `{}` (inventory/config scope: use <HOST>, ${{HOST}}, 10.0.X.Y, example.com / "
+                "*.example / *.invalid / *.test names or RFC 5737 / 2001:db8:: addresses)")
+
+
+def host_problems(doc) -> list[str]:
+    out: list[str] = []
+
+    def label(k) -> str:
+        return k if isinstance(k, str) and FIELD_NAME.match(k) else ("<key>" if not isinstance(k, int) else str(k))
+
+    def walk(node, path, key):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kp = path + (label(k),)
+                if isinstance(k, str) and url_host_bad(k):
+                    out.append(HOST_MESSAGE.format(dotted(kp)) + " (key)")
+                walk(v, kp, k)
+        elif isinstance(node, list):
+            for i, x in enumerate(node):
+                walk(x, path + (i,), key)
+        elif isinstance(node, str):
+            if url_host_bad(node) or (isinstance(key, str) and is_host_key(key) and bare_host_bad(node)):
+                out.append(HOST_MESSAGE.format(dotted(path)))
+
+    walk(doc, (), None)
+    return out
+
+
+def scan_text(text: str, structured: bool, host_scope: bool = False, rel: str | None = None) -> list[tuple[int, str]]:
     """(line, problem) for one file; line 0 = structural finding. YAML/JSON files are parsed (structural rule) and also
     scanned line by line (comments, embedded scripts, token shapes, IPs, MACs); other text is scanned line by line,
-    including block / collection values under secret-named keys."""
+    including block / collection values under secret-named keys. Review r13: decoded string scalars get the line
+    checks too (decoded_problems); in host scope (`rel` -> host_scope_for, or host_scope=True) URL hosts are checked."""
     out: list[tuple[int, str]] = []
     lines = text.splitlines()
     aliases: frozenset = frozenset()
+    docs: list = []
     if structured:
         try:
             docs = list(yaml.safe_load_all(text))
         except yaml.YAMLError:
             structured = False
+            docs = []
         else:
             seen: set[str] = set()
             for doc in docs:
@@ -761,6 +965,15 @@ def scan_text(text: str, structured: bool) -> list[tuple[int, str]]:
             # lines, both for whole-line `key:` (YAML-ish) and keys inside a line (JSON / flow text)
             for problem in block_problems(lines, i) + continuation_problems(lines, i):
                 out.append((i + 1, problem))
+    if structured:
+        out += decoded_problems((s for d in docs for s in iter_strings(d)), text, aliases)
+    else:
+        out += decoded_problems((s for ln in lines for s in escaped_literals(ln)), text, aliases)
+    if rel is not None:
+        host_scope = host_scope_for(rel, docs)
+    if host_scope and structured:
+        for d in docs:
+            out += [(0, p) for p in host_problems(d)]
     return out
 
 
@@ -873,12 +1086,6 @@ def selftest_scanner() -> int:
         "notes: 2001:db8::1", "u: http://[2001:db8::10]:8080/x", "mac: aa:bb:cc:00:00:01", "at 12:30:45", "ratio 16:9",
         "lo ::1", "see std::fs", "tag: 2001:db8:0:0:0:0:0:1",
     ]
-    for i, line in enumerate(bad):
-        if not scan_line(line):
-            errors.append(f"tests/check_repo.py self-test: scanner missed bad sample #{i}")
-    for line in good:
-        if scan_line(line):
-            errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
     # review r5 P2: structural (YAML/JSON, True) and line-mode (False) block / collection / alias-location samples
     alias = "ha_" + "token"
     ssid = "Ranch" + "Wifi"
@@ -974,13 +1181,95 @@ def selftest_scanner() -> int:
         ('{"token": {"ref": "gsm://<GCP_PROJECT>/t", "version": "<V>"}}\n', True),
         ("ssid_map:\n  '<IOT_SSID>': '<IOT_SSID>'\n", True),
     ]
+    # review r13 P2 (Codex PR #23 round 10): query parameter names are FORM-decoded ('+', %2B and %20 read as a space,
+    # then the usual case / separator normalisation) and '+' is part of a name; ordinary '+' in values stays allowed
+    bad += [f"u: {host}/x?{n}={lit}" for n in (
+        "access+token", "access%2Btoken", "access%2btoken", "access%20token", "api+key", "api%2Bkey", "api%20key",
+        "client+secret", "Access+Token", "session+id")]
+    good += ["u: https://<H>/search?q=a+b&page=2", "u: https://<H>/s?tags=c%2B%2B&x=a+b", "note: c++ and a+b=c",
+             "contact: ops+alerts@example.com", "u: https://<H>/a?api+key=<API_KEY>", "u: https://<H>/a?access+token=${T}",
+             "u: https://<H>/a?page+size=20"]
+    # review r13 P2: generic credential checks also on DECODED YAML / JSON string scalars (escapes) — the exact Codex
+    # probes first — and on JSON string literals inside other text; raw-text scanning is kept
+    rh = "cam-gw" + ".local"
+    bad_docs += [
+        ('u: "https://<H>/x?to\\u006ben=%s"\n' % lit, True), ('note: "to\\u006ben=%s"\n' % lit, True),
+        ('u: "admin:%s\\u0040%s/live"\n' % (lit, rh), True), ('u: "https://admin:%s\\u0040<H>/x"\n' % lit, True),
+        ('u: "//admin:%s\\x40<H>/x"\n' % lit, True), ('{"u": "https://<H>/x?to\\u006ben=%s"}\n' % lit, True),
+        ('u: "https://<H>/x?access+token=%s"\n' % lit, True), ('items: ["https://<H>/x?api\\u002bkey=%s"]\n' % lit, True),
+        ('See `{"u": "//admin:%s\\u0040<H>/x"}` in the log.\n' % lit, False),
+        ('payload = {"u": "https://<H>/x?to\\u006ben=%s"}\n' % lit, False),
+    ]
+    good_docs += [
+        ('contact: "ops\\u0040example.com"\n', True), ('repo: "git\\u0040<GIT_HOST>:org/repo.git"\n', True),
+        ('u: "https://<H>/search?q=a+b&page=2"\n', True), ('{"u": "https://<H>/x?to\\u006ben=<TOKEN>"}\n', True),
+        ('msg: "line one\\nline two: ok"\n', True), ('See `{"note": "caf\\u00e9 + tea"}` here.\n', False),
+    ]
+    # a decoded string that also appears verbatim in the raw text is reported ONCE (by the raw line scan); an escaped
+    # duplicate of a raw finding is its own finding (2), never more
+    dup_one = scan_text('u: "https://<H>/x?token=%s"\n' % lit, True)
+    dup_two = scan_text('a: "https://<H>/x?token=%s"\nb: "https://<H>/y?to\\u006ben=%s"\n' % (lit, lit), True)
+    if len(dup_one) != 1 or len(dup_two) != 2:
+        errors.append(f"tests/check_repo.py self-test: decoded-vs-raw duplicates counted {len(dup_one)} / {len(dup_two)}, want 1 / 2")
+    # review r13 P2: URL HOSTS in inventory / config YAML (host_scope): every scheme:// and // authority in any decoded
+    # string (lists / maps included) and bare host fields; a placeholder in the path / query / fragment / userinfo never
+    # exempts the host. Out of scope (README / spec prose, playbooks, events) real hosts in doc links stay allowed.
+    host_bad = [
+        f'u: "https://{rh}/live?token=<TOKEN>"', f'u: "//{rh}/live"', f'u: "http://{rh}:8080/x"', f'u: "rtsp://{rh}:554/s1"',
+        f'u: "ws://{rh}/socket"', f'u: "HTTPS://{rh.upper()}/live"', f'u: "https://<USER>:<PASS>@{rh}/live"',
+        f'u: "https://{rh}/x?a=1#frag=<FRAG>"', f'u: "https://{rh}/<PATH>/live"', f'u: "primary https://<H>/a, fallback //{rh}/b"',
+        f'links: ["https://<H>/ok", "https://{rh}/x"]', f'endpoints: {{primary: "https://{rh}/x"}}', f'api_host: "{rh}:8443"',
+        f'hostname: {rh}', f'u: "https://example.com.{rh}/x"', 'u: "https://notexample.com/x"', f'u: "https://<HOST>.{rh}/x"',
+        'u: "http://[' + ":".join(["fd00", "", "1"]) + ']:80/live"', 'u: "https://cam-gw\\u002elocal/x"',
+        f'u: "mqtt://{rh}:1883"', f'u: "https://{q(8, 8, 4, 4)}/x?token=<TOKEN>"',
+        f'u: "https://[<H>].{rh}/x"',
+    ]
+    host_good = [
+        'u: "https://<HOST>/live"', 'u: "https://example.com/x"', 'u: "https://camera.example.invalid/"',
+        'u: "http://192.0.2.10/x http://198.51.100.7:8080/y rtsp://203.0.113.5/z"', 'api_host: "<HOST>"',
+        'u: "https://cam.example.org:8443/x and http://cam.example/y and //nvr.test/z and https://a.example.net"',
+        'u: "http://localhost:8123/ http://127.0.0.1/ http://[::1]:8123/ http://[2001:db8::10]:8080/x"',
+        'u: "https://${CAM_HOST}/x"', 'u: "https://REDACTED/x"', 'u: "http://10.0.X.Y:8123/api"', "u: 'https://{{ workload.host }}/x'",
+        'u: "gsm://<GCP_PROJECT>/iot-cam"', 'u: "http://<HOST>//double/slash and a path /var//lib"', 'contact: ops@example.com',
+        'repo: "git@<GIT_HOST>:org/repo.git"', 'u: "rtsp://<USER>:<PASS>@<CAMERA_HOST>:554/s1"', 'host: cam.example.com:8443',
+        'u: "https://<H>/search?q=a+b"', 'note: "a // comment"', 'u: "https://EXAMPLE.COM./x"',
+    ]
+    for s in host_bad:
+        if not scan_text(s + "\n", True, host_scope=True):
+            errors.append(f"tests/check_repo.py self-test: URL-host rule missed {s!r}")
+    for s in host_good:
+        if scan_text(s + "\n", True, host_scope=True):
+            errors.append(f"tests/check_repo.py self-test: URL-host false positive on {s!r}: {scan_text(s + chr(10), True, host_scope=True)}")
+    # out of scope: the same real host in prose / doc links / non-inventory YAML is not a URL-host finding
+    out_scope = [(f'url: "https://{rh}/live?token=<TOKEN>"\n', True), (f"See https://{rh}/live and //{rh}/x\n", False),
+                 ("Upstream: https://github.com/noetl/noetl and [docs](https://noetl.io/docs)\n", False),
+                 ('repo: "https://github.com/noetl/noetl"\n', True)]
+    for text, structured in out_scope:
+        if scan_text(text, structured):
+            errors.append(f"tests/check_repo.py self-test: URL-host rule applied out of scope to {text!r}")
+    inv_doc = {"devices": [], "vlans": []}
+    scope_cases = [("config/devices.example.yaml", [None], True), ("config/x.json", [{}], True),
+                   ("tests/fixtures/inventory/a.yaml", [{}], True), ("docs/site/inventory.yaml", [inv_doc], True),
+                   ("playbooks/inventory/inventory_validate.yaml", [{"workflow": []}], False),
+                   ("tests/fixtures/events/e.json", [{"device_id": "x"}], False), ("README.md", [], False),
+                   ("specs/001-device-inventory-topology/spec.md", [], False), ("docs/notes.yaml", [{"devices": "x"}], False)]
+    for rel, docs, want in scope_cases:
+        if host_scope_for(rel, docs) != want:
+            errors.append(f"tests/check_repo.py self-test: host_scope_for({rel!r}) != {want}")
+    n_host = len(host_bad) + len(host_good) + len(out_scope) + len(scope_cases) + 2
+    for i, line in enumerate(bad):
+        if not scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: scanner missed bad sample #{i}")
+    for line in good:
+        if scan_line(line):
+            errors.append(f"tests/check_repo.py self-test: false positive on {line!r}: {scan_line(line)}")
     for i, (text, structured) in enumerate(bad_docs):
         if not scan_text(text, structured):
             errors.append(f"tests/check_repo.py self-test: scanner missed bad document #{i}")
     for text, structured in good_docs:
         if scan_text(text, structured):
-            errors.append(f"tests/check_repo.py self-test: false positive on document {text!r}")
-    return len(bad) + len(good) + len(bad_docs) + len(good_docs)
+            errors.append(f"tests/check_repo.py self-test: false positive on document {text!r}: {scan_text(text, structured)}")
+    return len(bad) + len(good) + len(bad_docs) + len(good_docs) + n_host
 
 
 def scan_secrets() -> int:
@@ -995,7 +1284,8 @@ def scan_secrets() -> int:
         except UnicodeDecodeError:
             continue
         n += 1
-        for lineno, problem in scan_text(text, path.suffix in STRUCTURED_SUFFIXES):
+        rel = path.relative_to(ROOT).as_posix()
+        for lineno, problem in scan_text(text, path.suffix in STRUCTURED_SUFFIXES, rel=rel):
             err(path, f"line {lineno}: {problem}" if lineno else problem)
     return n
 
