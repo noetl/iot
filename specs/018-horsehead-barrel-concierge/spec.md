@@ -1,6 +1,6 @@
 # Feature Specification: Mount Shasta Ranch B&B Horsehead Barrel Concierge
 
-**Feature Branch**: `002-horsehead-barrel-concierge`
+**Feature Branch**: `018-horsehead-barrel-concierge`
 
 **Created**: 2026-12-17
 
@@ -13,10 +13,7 @@ camera-free front-desk screen for general info and staff pings. A knee-high roam
 and battery-swap docks is an optional Phase 2. No drones, per-room robots, parrots, camera rods, floor-projected arrows,
 night-only holograms or tribal imagery. All orchestration as NoETL playbooks; secrets via `gsm://`."
 
-> **Numbering & relationship note**: `specs/002-mrcool-hvac` already exists on `main`. This draft uses the
-> owner-requested path `specs/002-horsehead-barrel-concierge` (test IDs `TC-002-xx` therefore overlap with the HVAC
-> acceptance file); **confirm numbering before merge** (e.g. renumber to the next free `NNN`).
-> This feature builds on and relates to:
+> **Relationship note**: This feature builds on and relates to:
 > - **001 Device Inventory & Topology** — the Horsehead Barrel station (head, ID scanner, payment terminal), the
 >   Front-Desk Screen and the optional Phase 2 roaming unit and docks are registered there, with heartbeats, health
 >   and VLAN placement.
@@ -355,7 +352,7 @@ rail-fault event and verify the unit stops, the rail halts and staff are alerted
     `battery_dock`.
   - Validation that a `camera` capability on any concierge-station device fails inventory load.
 
-  FR-002, FR-012, FR-013, US3-AS4 and TC-002-11/13/17/21 cannot pass until this amendment lands. Equivalent field
+  FR-002, FR-012, FR-013, US3-AS4 and TC-018-11/13/17/21 cannot pass until this amendment lands. Equivalent field
   names are acceptable if 001 chooses them.
 - **Credential alias `payment_processor_mock`**: tests use a mock alias that resolves to a local mock processor (no
   `gsm://` secret, no real API key). It must be documented with `payment_processor` in `config/credentials.example.md`
